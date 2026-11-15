@@ -6,6 +6,7 @@
 //! network consumer. The module owns no global client and performs no request
 //! at import time; every HTTP call happens inside a `BandcampSource` method.
 
+use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::config::{BandcampCredentials, Config, Credentials, DownloadConfig};
-use crate::fetch::{ProgressSink, http_client};
+use crate::fetch::{ProgressSink, download_to_file, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
+use crate::probe::probe;
+use crate::quality::compare_quality;
 use crate::sources::{AuthState, Capabilities, Query, Source};
 
 /// Which kind of tralbum page a Bandcamp id pair describes.
@@ -671,6 +674,222 @@ pub fn format_quality(fmt: &str) -> Option<Quality> {
     })
 }
 
+/// One redownload format key of a purchased Bandcamp item.
+///
+/// The order of [`BandcampFormat::all`] is the order a purchase is tried:
+/// lossless containers first, then the lossy ladders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BandcampFormat {
+    Flac,
+    Wav,
+    Aiff,
+    Alac,
+    Mp3V0,
+    Mp3_320,
+    AacHi,
+    Vorbis,
+}
+
+impl BandcampFormat {
+    /// Every redownload format, in preference order.
+    pub fn all() -> &'static [BandcampFormat] {
+        &[
+            BandcampFormat::Flac,
+            BandcampFormat::Wav,
+            BandcampFormat::Aiff,
+            BandcampFormat::Alac,
+            BandcampFormat::Mp3V0,
+            BandcampFormat::Mp3_320,
+            BandcampFormat::AacHi,
+            BandcampFormat::Vorbis,
+        ]
+    }
+
+    /// The `downloads` key Bandcamp uses for the format.
+    pub fn encoding_key(&self) -> &'static str {
+        match self {
+            BandcampFormat::Flac => "flac",
+            BandcampFormat::Wav => "wav",
+            BandcampFormat::Aiff => "aiff",
+            BandcampFormat::Alac => "alac",
+            BandcampFormat::Mp3V0 => "mp3-v0",
+            BandcampFormat::Mp3_320 => "mp3-320",
+            BandcampFormat::AacHi => "aac-hi",
+            BandcampFormat::Vorbis => "vorbis",
+        }
+    }
+}
+
+/// The format a `downloads` key names, if the key is one of the eight.
+fn format_by_key(key: &str) -> Option<BandcampFormat> {
+    match key {
+        "flac" => Some(BandcampFormat::Flac),
+        "wav" => Some(BandcampFormat::Wav),
+        "aiff" => Some(BandcampFormat::Aiff),
+        "alac" => Some(BandcampFormat::Alac),
+        "mp3-v0" => Some(BandcampFormat::Mp3V0),
+        "mp3-320" => Some(BandcampFormat::Mp3_320),
+        "aac-hi" => Some(BandcampFormat::AacHi),
+        "vorbis" => Some(BandcampFormat::Vorbis),
+        _ => None,
+    }
+}
+
+/// One format offered on the purchase page of a Bandcamp item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadFormat {
+    pub key: String,
+    pub url: String,
+    pub size_mb: Option<f64>,
+    pub encoding_name: Option<String>,
+}
+
+/// Parses the eight-format ladder of a Bandcamp purchase page.
+///
+/// The formats are read from the `data-blob` attribute of `#pagedata`, so the
+/// function works on the HTML exactly as the server sent it. A page without the
+/// blob yields an empty list; malformed JSON inside the blob is an error.
+pub fn parse_download_page(html: &str) -> anyhow::Result<Vec<DownloadFormat>> {
+    let Some(offset) = pagedata_attribute_offset(html) else {
+        return Ok(Vec::new());
+    };
+    let Some(blob) = pagedata_blob(&html[offset..]) else {
+        return Ok(Vec::new());
+    };
+    let value: Value = serde_json::from_str(&blob)
+        .context("Bandcamp: не удалось разобрать data-blob страницы загрузки")?;
+    let Some(downloads) = value
+        .get("digital_items")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("downloads"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut formats = Vec::new();
+    for format in BandcampFormat::all() {
+        let key = format.encoding_key();
+        let Some(entry) = downloads.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(url) = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let size_mb = entry.get("size_mb").and_then(Value::as_f64);
+        let encoding_name = entry
+            .get("encoding_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if size_mb == Some(0.0) && encoding_name.as_deref().unwrap_or("").is_empty() {
+            continue;
+        }
+        formats.push(DownloadFormat {
+            key: key.to_owned(),
+            url: url.to_owned(),
+            size_mb,
+            encoding_name,
+        });
+    }
+    Ok(formats)
+}
+
+/// The byte offset just past the `id="pagedata"` marker of an HTML page.
+fn pagedata_attribute_offset(html: &str) -> Option<usize> {
+    const DOUBLE_QUOTED: &str = "id=\"pagedata\"";
+    const SINGLE_QUOTED: &str = "id='pagedata'";
+    if let Some(index) = html.find(DOUBLE_QUOTED) {
+        return Some(index + DOUBLE_QUOTED.len());
+    }
+    html.find(SINGLE_QUOTED)
+        .map(|index| index + SINGLE_QUOTED.len())
+}
+
+/// The unescaped value of the next `data-blob` attribute in `html`.
+fn pagedata_blob(html: &str) -> Option<String> {
+    const ATTRIBUTE: &str = "data-blob=";
+    let after_name = &html[html.find(ATTRIBUTE)? + ATTRIBUTE.len()..];
+    let after_name = after_name.trim_start();
+    let quote = after_name.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let body = &after_name[quote.len_utf8()..];
+    let end = body.find(quote)?;
+    Some(
+        body[..end]
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+fn bit_depth_regex() -> &'static Regex {
+    static BIT_DEPTH: OnceLock<Regex> = OnceLock::new();
+    BIT_DEPTH.get_or_init(|| Regex::new(r"(\d{1,2})\s*bit").expect("bit depth pattern is valid"))
+}
+
+fn sample_rate_regex() -> &'static Regex {
+    static SAMPLE_RATE: OnceLock<Regex> = OnceLock::new();
+    SAMPLE_RATE
+        .get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*kHz").expect("sample rate pattern is valid"))
+}
+
+/// The bit depth and sample rate an `encoding_name` declares.
+///
+/// Bandcamp writes them as `FLAC 24bit/44.1kHz`; a name without a depth yields
+/// two `None`s so the caller never invents a depth from the container alone.
+fn declared_depth_and_rate(encoding_name: &str) -> (Option<u8>, Option<u32>) {
+    let Some(depth) = bit_depth_regex()
+        .captures(encoding_name)
+        .and_then(|captures| captures.get(1))
+        .and_then(|capture| capture.as_str().parse().ok())
+    else {
+        return (None, None);
+    };
+    let rate = sample_rate_regex()
+        .captures(encoding_name)
+        .and_then(|captures| captures.get(1))
+        .and_then(|capture| capture.as_str().parse::<f64>().ok())
+        .map(|khz| (khz * 1000.0).round() as u32);
+    (Some(depth), rate)
+}
+
+/// The quality a redownload format stands for.
+///
+/// Lossless formats take their bit depth and sample rate from `encoding_name`
+/// and never carry a bitrate; lossy formats carry the bitrate their key implies
+/// and no depth at all.
+pub fn quality_of_format(format: BandcampFormat, encoding_name: Option<&str>) -> Quality {
+    let (container, bitrate_kbps) = match format {
+        BandcampFormat::Flac => (Container::Flac, None),
+        BandcampFormat::Wav => (Container::Wav, None),
+        BandcampFormat::Aiff => (Container::Aiff, None),
+        BandcampFormat::Alac => (Container::Alac, None),
+        BandcampFormat::Mp3V0 => (Container::Mp3, None),
+        BandcampFormat::Mp3_320 => (Container::Mp3, Some(320)),
+        BandcampFormat::AacHi => (Container::M4aAac, None),
+        BandcampFormat::Vorbis => (Container::Opus, None),
+    };
+    let lossless = container.is_lossless();
+    let (bit_depth, sample_rate) = if lossless {
+        declared_depth_and_rate(encoding_name.unwrap_or(""))
+    } else {
+        (None, None)
+    };
+    Quality {
+        lossless,
+        container,
+        bit_depth,
+        sample_rate,
+        bitrate_kbps,
+    }
+}
+
 /// One file extracted from a Bandcamp promo archive.
 ///
 /// `member` is the member name inside the ZIP, `path` is where the file was
@@ -858,6 +1077,138 @@ pub fn track_number_from_stem(stem: &str) -> Option<u32> {
         None
     } else {
         digits.parse().ok()
+    }
+}
+
+fn track_prefix_regex() -> &'static Regex {
+    static TRACK_PREFIX: OnceLock<Regex> = OnceLock::new();
+    TRACK_PREFIX
+        .get_or_init(|| Regex::new(r"^\d{1,3}[\s._-]+").expect("track prefix pattern is valid"))
+}
+
+/// The member stem without its leading track number.
+fn stem_without_prefix(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    track_prefix_regex().replace(stem, "").into_owned()
+}
+
+/// The track number a member stem starts with, if any.
+fn stem_number(path: &Path) -> Option<u32> {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(track_number_from_stem)
+}
+
+/// Whether an extension names an audio file.
+fn is_audio_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_lowercase().as_str(),
+        "flac" | "wav" | "aiff" | "aif" | "m4a" | "mp3" | "ogg" | "opus"
+    )
+}
+
+/// Matches archive members to track titles by normalized title.
+///
+/// Each pair is the member name and the 1-based index of the title it matches.
+/// A member whose title matches nothing is skipped rather than guessed, and
+/// non-audio members (`cover.jpg`, `__MACOSX/...`) are ignored outright.
+pub fn match_album_members(members: &[&str], track_titles: &[&str]) -> Vec<(String, u32)> {
+    let titles: Vec<String> = track_titles
+        .iter()
+        .map(|title| crate::matching::norm(title))
+        .collect();
+    let mut matched = Vec::new();
+    for member in members {
+        let path = Path::new(member);
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            continue;
+        };
+        if !is_audio_extension(extension) {
+            continue;
+        }
+        let key = crate::matching::norm(&stem_without_prefix(path));
+        if key.is_empty() {
+            continue;
+        }
+        if let Some((index, _)) = titles
+            .iter()
+            .enumerate()
+            .find(|(_, title)| !title.is_empty() && **title == key)
+        {
+            matched.push(((*member).to_owned(), index as u32 + 1));
+        }
+    }
+    matched
+}
+
+/// Measures a downloaded file and forgets a claim it cannot back.
+///
+/// When the measurement is strictly worse than `claimed` the file is deleted
+/// and `None` comes back, so the pipeline stores neither the file nor the claim.
+/// An unreadable file cannot be proven false: it is logged, kept on disk and
+/// reported as `None`.
+pub fn verify_purchased_quality(path: &Path, claimed: &Quality) -> anyhow::Result<Option<Quality>> {
+    let measured = match probe(path) {
+        Ok(measured) => measured,
+        Err(error) => {
+            tracing::warn!("Bandcamp: файл {} не измерен: {error}", path.display());
+            return Ok(None);
+        }
+    };
+    let quality = Quality {
+        lossless: measured.container.is_lossless(),
+        container: measured.container,
+        bit_depth: measured.bit_depth,
+        sample_rate: measured.sample_rate,
+        bitrate_kbps: measured.bitrate_kbps,
+    };
+    let measured_candidate = dummy_candidate(quality.clone());
+    let claimed_candidate = dummy_candidate(claimed.clone());
+    if compare_quality(&measured_candidate, &claimed_candidate) == Ordering::Less {
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!("Bandcamp: не удалось удалить {}: {error}", path.display());
+        }
+        return Ok(None);
+    }
+    Ok(Some(quality))
+}
+
+/// A candidate carrying only a quality, for the quality comparison.
+fn dummy_candidate(quality: Quality) -> Candidate {
+    Candidate {
+        source: SourceId::Bandcamp,
+        release: Release {
+            title: String::new(),
+            artist: String::new(),
+            album: None,
+            track_no: None,
+            duration_sec: None,
+            isrc: None,
+            year: None,
+            source: SourceId::Bandcamp,
+            source_item_id: String::new(),
+        },
+        quality,
+        size_bytes: None,
+        locator: Locator::Bandcamp {
+            url: String::new(),
+            encoding: String::new(),
+        },
+    }
+}
+
+/// Whether a source item id is a purchase rather than a catalog page.
+///
+/// A purchase id is a sale item type letter followed by digits (`a345678901`);
+/// a catalog id is the page URL plus a track id and never has that shape.
+fn is_redownload_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_digit()),
+        _ => false,
     }
 }
 
@@ -1460,6 +1811,211 @@ impl BandcampSource {
             .find(|entry| entry.member == name)
             .map(|entry| entry.path))
     }
+
+    /// The purchase candidates of one redownload entry and its download page.
+    ///
+    /// A page that offers lossless formats yields only those; a page with none
+    /// falls back to every lossy format it lists. One candidate per format,
+    /// in [`BandcampFormat::all`] order, each pointing at its own download URL.
+    pub fn download_candidates(
+        &self,
+        entry: &RedownloadEntry,
+        page_html: &str,
+    ) -> anyhow::Result<Vec<Candidate>> {
+        let formats = parse_download_page(page_html)?;
+        let mut lossless = Vec::new();
+        let mut lossy = Vec::new();
+        for format in formats {
+            let Some(parsed) = format_by_key(&format.key) else {
+                continue;
+            };
+            let quality = quality_of_format(parsed, format.encoding_name.as_deref());
+            if quality.lossless {
+                lossless.push((format, quality));
+            } else {
+                lossy.push((format, quality));
+            }
+        }
+        let kept = if lossless.is_empty() { lossy } else { lossless };
+        let mut candidates = Vec::new();
+        for (format, quality) in kept {
+            candidates.push(Candidate {
+                source: SourceId::Bandcamp,
+                release: Release {
+                    title: entry.album_title.clone(),
+                    artist: String::new(),
+                    album: None,
+                    track_no: None,
+                    duration_sec: None,
+                    isrc: None,
+                    year: None,
+                    source: SourceId::Bandcamp,
+                    source_item_id: format!("{}{}", entry.sale_item_type, entry.sale_item_id),
+                },
+                quality,
+                size_bytes: format.size_mb.map(|mb| (mb * 1024.0 * 1024.0) as u64),
+                locator: Locator::Bandcamp {
+                    url: format.url,
+                    encoding: format.key,
+                },
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Unpacks the audio members of an album archive under `dest_dir`.
+    ///
+    /// Members are written in archive order and the written paths come back in
+    /// that same order. Directories, non-audio members and any member that
+    /// would escape `dest_dir` are skipped rather than treated as errors.
+    pub fn unpack_album_zip(
+        &self,
+        zip_path: &Path,
+        dest_dir: &Path,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        std::fs::create_dir_all(dest_dir)?;
+        let mut archive = zip::ZipArchive::new(File::open(zip_path)?)?;
+        let mut written = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let member = entry.name()?.into_owned();
+            if member.starts_with("__MACOSX/") || member == ".DS_Store" {
+                continue;
+            }
+            if member.contains("..") || member.starts_with('/') {
+                tracing::warn!("Bandcamp: пропущен небезопасный путь в архиве: {member}");
+                continue;
+            }
+            let Some(extension) = Path::new(&member).extension().and_then(|ext| ext.to_str())
+            else {
+                continue;
+            };
+            if !is_audio_extension(extension) {
+                continue;
+            }
+            let relative: PathBuf = member
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .map(crate::library::sanitize_component)
+                .collect();
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let path = dest_dir.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(&path)?;
+            copy(&mut entry, &mut out)?;
+            written.push(path);
+        }
+        Ok(written)
+    }
+
+    /// Downloads the album archive of a candidate and unpacks it under `dest_dir`.
+    pub async fn download_zip(
+        &self,
+        candidate: &Candidate,
+        dest_dir: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        let Some(target) = parse_locator(&candidate.locator) else {
+            anyhow::bail!("некорректный локатор Bandcamp");
+        };
+        let url = target.request_url;
+        let temp = tempfile::Builder::new()
+            .prefix("bandcamp-")
+            .suffix(".zip")
+            .tempfile_in(dest_dir)
+            .with_context(|| format!("создание временного архива в {}", dest_dir.display()))?;
+        let path = temp.path().to_path_buf();
+        download_to_file(&self.client, &url, &path, sink)
+            .await
+            .with_context(|| format!("Bandcamp: не удалось получить ZIP-архив альбома: {url}"))?;
+        self.unpack_album_zip(&path, dest_dir)
+            .with_context(|| format!("Bandcamp: полученный файл не является ZIP-архивом: {url}"))
+    }
+
+    /// The purchased-album branch of [`Source::download`].
+    ///
+    /// The archive is unpacked into a scratch directory beside `dest`, every
+    /// member is measured against the candidate's claim, and the survivors are
+    /// written out: one file onto `dest` for a single-track candidate, one file
+    /// per member inside the `dest` directory for a whole album.
+    async fn download_purchased(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        let scratch = if dest.is_dir() {
+            dest
+        } else {
+            dest.parent().unwrap_or_else(|| Path::new("."))
+        };
+        let dir = tempfile::Builder::new()
+            .prefix(".bandcamp-")
+            .tempdir_in(scratch)
+            .with_context(|| format!("создание временного каталога в {}", scratch.display()))?;
+        let members = self.download_zip(candidate, dir.path(), sink).await?;
+        let mut written_bytes = 0u64;
+        match candidate.release.track_no {
+            Some(no) => {
+                let chosen = members
+                    .iter()
+                    .find(|path| stem_number(path) == Some(no))
+                    .or_else(|| {
+                        let title = crate::matching::norm(&candidate.release.title);
+                        members.iter().find(|path| {
+                            !title.is_empty()
+                                && crate::matching::norm(&stem_without_prefix(path)) == title
+                        })
+                    });
+                let Some(chosen) = chosen else {
+                    anyhow::bail!("Bandcamp: в архиве нет трека {no}");
+                };
+                verify_purchased_quality(chosen, &candidate.quality)?;
+                if chosen.exists() {
+                    if let Some(parent) = dest.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)
+                            .with_context(|| format!("создание каталога {}", parent.display()))?;
+                    }
+                    std::fs::copy(chosen, dest).with_context(|| {
+                        format!("копирование {} в {}", chosen.display(), dest.display())
+                    })?;
+                    written_bytes = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+                }
+            }
+            None => {
+                std::fs::create_dir_all(dest)
+                    .with_context(|| format!("создание каталога {}", dest.display()))?;
+                for path in &members {
+                    verify_purchased_quality(path, &candidate.quality)?;
+                    if !path.exists() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name() else {
+                        tracing::warn!("Bandcamp: файл без имени в архиве: {}", path.display());
+                        continue;
+                    };
+                    let target = dest.join(name);
+                    std::fs::copy(path, &target).with_context(|| {
+                        format!("копирование {} в {}", path.display(), target.display())
+                    })?;
+                    written_bytes += std::fs::metadata(&target)
+                        .map(|meta| meta.len())
+                        .unwrap_or(0);
+                }
+            }
+        }
+        sink.on_finished(written_bytes);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1711,6 +2267,9 @@ impl Source for BandcampSource {
         let Some(target) = parse_locator(&candidate.locator) else {
             anyhow::bail!("некорректный локатор Bandcamp");
         };
+        if is_redownload_id(&candidate.release.source_item_id) {
+            return self.download_purchased(candidate, dest, sink).await;
+        }
 
         let source_file = if let Some(name) = target.member.as_deref() {
             match self.member_file(&target, name).await? {
