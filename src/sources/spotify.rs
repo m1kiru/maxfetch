@@ -8,13 +8,14 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
 use rspotify::clients::BaseClient as _;
 use rspotify::model::{AlbumId, PlaylistId, SearchType, TrackId};
 
+use crate::config::SpotifyCredentials;
 use crate::fetch::ProgressSink;
 use crate::matching::match_key;
 use crate::model::{Candidate, Release, SourceId};
@@ -31,6 +32,51 @@ pub trait SpotifyApi: Send + Sync + std::fmt::Debug {
 
 /// The one string shared by the token parser, the log line and the UI wording.
 pub const SPOTIFY_KEYS_REJECTED: &str = "ключи Spotify отклонены";
+
+/// Which Spotify mode the source is in: the catalogue or a user token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpotifyMode {
+    ClientCredentials,
+    User,
+}
+
+/// The one wording for "the refresh token is dead, log in again".
+pub const REAUTH_MESSAGE: &str = "нужна повторная авторизация";
+
+/// The `accounts.spotify.com/api/token` response body.
+#[derive(Debug, serde::Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub expires_in: u32,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+/// The pure refresh: rotates `refresh_token` when the response carries one.
+///
+/// `exchange` receives the endpoint and the already encoded form body, so the
+/// network stays outside this function and a test can answer it directly.
+pub fn apply_refresh(
+    base_url: &str,
+    creds: &SpotifyCredentials,
+    exchange: impl FnOnce(&str, &str) -> anyhow::Result<TokenResponse>,
+) -> anyhow::Result<SpotifyCredentials> {
+    let body = crate::oauth::form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", creds.refresh_token.as_str()),
+        ("client_id", creds.client_id.as_str()),
+        ("client_secret", creds.client_secret.as_str()),
+    ]);
+    let response = exchange(base_url, &body)?;
+    let rotated = response
+        .refresh_token
+        .filter(|token| !token.is_empty())
+        .unwrap_or_else(|| creds.refresh_token.clone());
+    Ok(SpotifyCredentials {
+        refresh_token: rotated,
+        ..creds.clone()
+    })
+}
 
 /// The ISRC of a track, from `external_ids.isrc`; an empty value is no value.
 pub fn isrc(track: &serde_json::Value) -> Option<String> {
@@ -145,21 +191,51 @@ impl SpotifyApi for UnconfiguredApi {
     }
 }
 
+/// The refresh seam: given the credentials, return the rotated pair.
+///
+/// Synchronous by design (the production hook bridges its HTTP call itself),
+/// so the source never holds a lock across an `await`.
+pub type RefreshHook =
+    dyn Fn(&SpotifyCredentials) -> anyhow::Result<SpotifyCredentials> + Send + Sync;
+
 /// Spotify as a metadata-only catalogue; see [`Source`] for its behaviour.
 #[derive(Clone)]
 pub struct SpotifySource {
     api: Arc<dyn SpotifyApi>,
-    client_id: String,
-    client_secret: String,
+    creds: Arc<Mutex<SpotifyCredentials>>,
+    reauth: Arc<Mutex<Option<String>>>,
+    refresh_hook: Option<Arc<RefreshHook>>,
+}
+
+/// Locks a mutex, recovering the data when a previous holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// Masks `client_secret` so a logged or formatted source never leaks it.
 impl std::fmt::Debug for SpotifySource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let creds = lock(&self.creds);
         f.debug_struct("SpotifySource")
             .field("api", &self.api)
-            .field("client_id", &self.client_id)
+            .field("client_id", &creds.client_id)
             .field("client_secret", &"***")
+            .field(
+                "refresh_token",
+                &if creds.refresh_token.is_empty() {
+                    "<none>"
+                } else {
+                    "***"
+                },
+            )
+            .field("reauth", &*lock(&self.reauth))
+            .field(
+                "refresh_hook",
+                &match self.refresh_hook {
+                    Some(_) => "Some(..)",
+                    None => "None",
+                },
+            )
             .finish()
     }
 }
@@ -172,9 +248,74 @@ impl SpotifySource {
     ) -> SpotifySource {
         SpotifySource {
             api,
-            client_id,
-            client_secret,
+            creds: Arc::new(Mutex::new(SpotifyCredentials {
+                client_id,
+                client_secret,
+                refresh_token: String::new(),
+            })),
+            reauth: Arc::new(Mutex::new(None)),
+            refresh_hook: None,
         }
+    }
+
+    /// Builds the source from a credentials section; picks the API like `registry` does.
+    pub fn with_credentials(creds: SpotifyCredentials) -> SpotifySource {
+        SpotifySource {
+            api: api_for(&creds),
+            creds: Arc::new(Mutex::new(creds)),
+            reauth: Arc::new(Mutex::new(None)),
+            refresh_hook: Some(Arc::new(http_refresh_hook)),
+        }
+    }
+
+    /// The test seam: the refresh is whatever `hook` says it is.
+    pub fn with_refresh_hook(creds: SpotifyCredentials, hook: Box<RefreshHook>) -> SpotifySource {
+        SpotifySource {
+            api: api_for(&creds),
+            creds: Arc::new(Mutex::new(creds)),
+            reauth: Arc::new(Mutex::new(None)),
+            refresh_hook: Some(Arc::from(hook)),
+        }
+    }
+
+    /// `User` only while a refresh token is present and not revoked.
+    pub fn mode(&self) -> SpotifyMode {
+        let creds = lock(&self.creds);
+        let reauth = lock(&self.reauth);
+        if !creds.refresh_token.is_empty() && reauth.is_none() {
+            SpotifyMode::User
+        } else {
+            SpotifyMode::ClientCredentials
+        }
+    }
+
+    /// Runs the hook once; only `invalid_grant` counts as a revocation.
+    pub async fn refresh_user_token(&self) -> anyhow::Result<SpotifyMode> {
+        let snapshot = lock(&self.creds).clone();
+        if snapshot.refresh_token.is_empty() {
+            return Ok(SpotifyMode::ClientCredentials);
+        }
+        let Some(hook) = self.refresh_hook.clone() else {
+            anyhow::bail!("у источника Spotify нет обработчика обновления токена");
+        };
+
+        match hook(&snapshot) {
+            Ok(updated) => {
+                *lock(&self.creds) = updated;
+                *lock(&self.reauth) = None;
+                Ok(SpotifyMode::User)
+            }
+            Err(error) if error.to_string().contains("invalid_grant") => {
+                *lock(&self.reauth) = Some(REAUTH_MESSAGE.to_string());
+                Ok(SpotifyMode::ClientCredentials)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The "log in again" line, once a refresh has been refused.
+    pub fn reauth_hint(&self) -> Option<String> {
+        lock(&self.reauth).clone()
     }
 
     /// Maps the JSON records that carry an id, dropping the rest with a log.
@@ -196,6 +337,46 @@ impl SpotifySource {
             })
             .collect()
     }
+}
+
+/// Picks the API the way the registry does: a full key pair or the stub.
+fn api_for(creds: &SpotifyCredentials) -> Arc<dyn SpotifyApi> {
+    if creds.client_id.is_empty() || creds.client_secret.is_empty() {
+        Arc::new(UnconfiguredApi)
+    } else {
+        Arc::new(RspotifyApi::new(
+            creds.client_id.clone(),
+            creds.client_secret.clone(),
+        ))
+    }
+}
+
+/// POSTs the refresh form and parses [`TokenResponse`]; blocking by design.
+///
+/// The hook is synchronous, so the HTTP call is bridged through
+/// `block_in_place` exactly like [`RspotifyApi::block`], which keeps the
+/// multi-thread runtime requirement in one place. The response body is part of
+/// the error, so an `invalid_grant` stays recognisable upstream.
+fn http_refresh_hook(creds: &SpotifyCredentials) -> anyhow::Result<SpotifyCredentials> {
+    apply_refresh(crate::auth::SPOTIFY_TOKEN_ENDPOINT, creds, |url, body| {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let client = crate::fetch::http_client(crate::auth::TOKEN_TIMEOUT_SEC)?;
+                let response = client
+                    .post(url)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body.to_string())
+                    .send()
+                    .await?;
+                let status = response.status();
+                let text = response.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("{status} {text}");
+                }
+                Ok(serde_json::from_str::<TokenResponse>(&text)?)
+            })
+        })
+    })
 }
 
 /// The one wording for "Spotify playlists need user auth, which stage 2 brings".
@@ -240,7 +421,8 @@ impl Source for SpotifySource {
     }
 
     fn auth_state(&self) -> AuthState {
-        if self.client_id.is_empty() || self.client_secret.is_empty() {
+        let creds = lock(&self.creds);
+        if creds.client_id.is_empty() || creds.client_secret.is_empty() {
             AuthState::Missing
         } else {
             AuthState::Ok

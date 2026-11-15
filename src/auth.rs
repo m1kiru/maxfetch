@@ -1,13 +1,132 @@
-//! Per-source authorisation status and the login stubs.
+//! Per-source authorisation status and the login flows.
 //!
-//! The core build ships no source implementations, so `login` is a stub: the
-//! stage plans replace each branch with the real flow.
+//! Only Spotify has a real flow (PKCE over a loopback redirect); the other
+//! sources answer with a hint or the "not implemented" error.
+
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 
 use crate::config::{self, Credentials};
 use crate::model::SourceId;
+use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
+use crate::sources::spotify::TokenResponse;
 use crate::sources::{AuthState, Capabilities, SourceStatus};
+
+/// Spotify's authorization endpoint (spec section 8.4).
+pub const SPOTIFY_AUTH_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
+
+/// Spotify's token endpoint, used by the code exchange and by the refresh hook.
+pub const SPOTIFY_TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
+
+/// The scopes the login asks for: private and collaborative playlist reads.
+pub const SPOTIFY_SCOPE: &str = "playlist-read-private playlist-read-collaborative";
+
+/// The line printed while the loopback server waits for the redirect.
+pub const WAIT_MESSAGE: &str = "откройте ссылку в браузере и подтвердите доступ";
+
+/// How long the token endpoint may take before the exchange gives up.
+pub const TOKEN_TIMEOUT_SEC: u64 = 30;
+
+/// How long the loopback server waits for the browser redirect.
+const CALLBACK_TIMEOUT_SEC: u64 = 300;
+
+/// The URL of the login currently waiting for its redirect.
+static LAST_LOGIN_URL: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Serialises every write of the shared [`Credentials`] cell.
+static CREDS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The shared `Credentials` cell with one serialised writer.
+///
+/// `path` is the directory [`Credentials::save_to`] writes `credentials.toml`
+/// into, not the file itself.
+pub struct PersistedCredentials {
+    inner: Arc<tokio::sync::RwLock<Credentials>>,
+    path: PathBuf,
+}
+
+impl PersistedCredentials {
+    /// Loads from `config::config_dir()`.
+    pub fn load() -> Result<PersistedCredentials> {
+        let path = config::config_dir();
+        let credentials = Credentials::load_from(&path)?;
+        Ok(PersistedCredentials {
+            inner: Arc::new(tokio::sync::RwLock::new(credentials)),
+            path,
+        })
+    }
+
+    pub async fn get(&self) -> Credentials {
+        self.inner.read().await.clone()
+    }
+
+    pub async fn update(&self, f: impl FnOnce(&mut Credentials) + Send) -> Result<()> {
+        let _writer = CREDS_WRITE.lock().await;
+        let mut credentials = self.inner.write().await;
+        f(&mut credentials);
+        credentials.save_to(&self.path)
+    }
+}
+
+/// Exchanges an authorization code for a token pair.
+pub async fn exchange_spotify_code(
+    token_endpoint: &str,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<TokenResponse> {
+    let body = form_body(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client_id),
+        ("code_verifier", verifier),
+    ]);
+    let client = crate::fetch::http_client(TOKEN_TIMEOUT_SEC)?;
+    let response = client
+        .post(token_endpoint)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("обмен кода не удался: {status}");
+    }
+    Ok(response.json::<TokenResponse>().await?)
+}
+
+/// The URL the current `login` is waiting on.
+pub fn last_login_url() -> Option<String> {
+    LAST_LOGIN_URL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Per-call overrides; `Default` is production behaviour.
+#[derive(Clone, Debug)]
+pub struct LoginOptions {
+    pub dir: PathBuf,
+    pub token_endpoint: Option<String>,
+    pub auth_endpoint: Option<String>,
+    pub port_range: std::ops::RangeInclusive<u16>,
+}
+
+impl Default for LoginOptions {
+    fn default() -> LoginOptions {
+        LoginOptions {
+            dir: config::config_dir(),
+            token_endpoint: None,
+            auth_endpoint: None,
+            port_range: 42424..=42427,
+        }
+    }
+}
 
 /// Every source this build knows, in the order of [`SourceId::as_str`].
 const ALL: [SourceId; 9] = [
@@ -168,15 +287,109 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
 
 /// Performs the interactive login of `source` and stores the result.
 ///
-/// The Stage 1b sources answer with a Russian hint about Stage 2; everything
-/// else still fails with the "not implemented" error until its stage plan
-/// fills in the real flow.
+/// The Stage 1b sources answer with a Russian hint about Stage 2; Spotify runs
+/// the PKCE loopback flow; everything else still fails with the "not
+/// implemented" error until its stage plan fills in the real flow.
 pub async fn login(source: &str, credentials: &mut Credentials) -> Result<()> {
+    login_with(source, credentials, LoginOptions::default()).await
+}
+
+/// [`login`] with the endpoints and directories a test needs to move.
+pub async fn login_with(
+    source: &str,
+    credentials: &mut Credentials,
+    options: LoginOptions,
+) -> Result<()> {
     if let Some(hint) = stage1b_login_hint(source) {
         anyhow::bail!(hint);
     }
-    let _ = credentials; // no store yet; the stage plans use it.
+    if source == "spotify" {
+        return login_spotify(credentials, options).await;
+    }
     anyhow::bail!("login for {source} is not implemented in the core build")
+}
+
+/// The PKCE loopback flow: authorise in the browser, then exchange the code.
+async fn login_spotify(credentials: &mut Credentials, options: LoginOptions) -> Result<()> {
+    let Some(spotify) = credentials.spotify.as_ref() else {
+        anyhow::bail!("нет секции [spotify] в credentials.toml: нужны client_id и client_secret");
+    };
+    if spotify.client_id.is_empty() || spotify.client_secret.is_empty() {
+        anyhow::bail!(
+            "нет client_id/client_secret Spotify: добавьте секцию [spotify] в credentials.toml"
+        );
+    }
+    let client_id = spotify.client_id.clone();
+
+    let mut server = None;
+    for port in options.port_range.clone() {
+        if let Ok(bound) = LoopbackServer::bind(port) {
+            server = Some(bound);
+            break;
+        }
+    }
+    let Some(mut server) = server else {
+        anyhow::bail!(
+            "нет свободного порта для входа Spotify в диапазоне {}..={}",
+            options.port_range.start(),
+            options.port_range.end()
+        );
+    };
+
+    let pkce = Pkce::generate();
+    let state = Pkce::generate().verifier;
+    server.expect_state(&state);
+    let redirect_uri = server.redirect_uri();
+    let auth_endpoint = options
+        .auth_endpoint
+        .clone()
+        .unwrap_or_else(|| SPOTIFY_AUTH_ENDPOINT.to_string());
+    let url = authorization_url(
+        &auth_endpoint,
+        &client_id,
+        &redirect_uri,
+        SPOTIFY_SCOPE,
+        &state,
+        &pkce,
+    );
+    store_login_url(Some(url.clone()));
+    tracing::info!("{WAIT_MESSAGE}: {url}");
+
+    let exchange = async {
+        let code = server
+            .wait_for_code(Duration::from_secs(CALLBACK_TIMEOUT_SEC))
+            .await?;
+        let token_endpoint = options
+            .token_endpoint
+            .clone()
+            .unwrap_or_else(|| SPOTIFY_TOKEN_ENDPOINT.to_string());
+        exchange_spotify_code(
+            &token_endpoint,
+            &client_id,
+            &code,
+            &redirect_uri,
+            &pkce.verifier,
+        )
+        .await
+    };
+    let result = exchange.await;
+    store_login_url(None);
+    let response = result?;
+
+    if let Some(spotify) = credentials.spotify.as_mut()
+        && let Some(rotated) = response.refresh_token.filter(|token| !token.is_empty())
+    {
+        spotify.refresh_token = rotated;
+    }
+    credentials.save_to(&options.dir)?;
+    Ok(())
+}
+
+/// Publishes the waiting URL, ignoring a poisoned lock.
+fn store_login_url(url: Option<String>) {
+    *LAST_LOGIN_URL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = url;
 }
 
 /// Writes `credentials` to `$XDG_CONFIG_HOME/maxfetch/credentials.toml` (0600).

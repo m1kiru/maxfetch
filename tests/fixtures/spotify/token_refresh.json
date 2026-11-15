@@ -1,0 +1,1 @@
+{ "access_token": "new-access", "token_type": "Bearer", "expires_in": 3600, "scope": "playlist-read-private", "refresh_token": "rotated-refresh" }

@@ -57,7 +57,7 @@ fn status_reports_present_credentials() {
 #[tokio::test]
 async fn login_is_not_implemented_in_the_core_build() {
     let mut creds = Credentials::default();
-    let err = login("spotify", &mut creds).await.unwrap_err();
+    let err = login("tidal", &mut creds).await.unwrap_err();
     assert!(format!("{err}").contains("not implemented"));
 }
 
