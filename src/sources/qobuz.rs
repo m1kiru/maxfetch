@@ -1,17 +1,29 @@
-//! Qobuz offline helpers: app credential scraping and the format ladder.
+//! Qobuz: offline credential scraping and format ladder, plus the live source.
 //!
-//! This module is network-free. It maps Qobuz `format_id` values onto the
-//! crate [`Quality`] model (spec §8.5: 5 = MP3 320, 6 = FLAC-CD,
-//! 7 = FLAC 24/96, 27 = FLAC 24/192) and extracts the `app_id`/`app_secret`
-//! pair embedded in the minified Qobuz web bundle. No `qobuz-api`
-//! dependency in this task.
+//! The helpers at the top are network-free. They map Qobuz `format_id` values
+//! onto the crate [`Quality`] model (spec §8.5: 5 = MP3 320, 6 = FLAC-CD,
+//! 7 = FLAC 24/96, 27 = FLAC 24/192) and extract the `app_id`/`app_secret`
+//! pair embedded in the minified Qobuz web bundle. [`HttpQobuzClient`] is the
+//! only code in the crate that talks to the Qobuz web API; [`QobuzSource`]
+//! layers the key-refresh policy, the session cache and the honest quality
+//! ceiling on top of it.
 
 use std::cmp::Ordering;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, anyhow, bail};
+use async_trait::async_trait;
+use md5::{Digest, Md5};
 use regex::Regex;
+use serde_json::Value;
 
-use crate::model::{Container, Quality};
+use crate::config::{Credentials, QobuzCredentials};
+use crate::fetch::{self, ProgressSink};
+use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
+use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 
 /// The rungs of the Qobuz ladder.
 ///
@@ -190,5 +202,650 @@ fn lossless_flac(bit_depth: u8, sample_rate: u32) -> Quality {
         bit_depth: Some(bit_depth),
         sample_rate: Some(sample_rate),
         bitrate_kbps: None,
+    }
+}
+
+/// The request timeout used by [`QobuzSource::from_credentials`] (WD9): the
+/// same 60 s that `config::default_timeout_sec` puts in a default `config.toml`.
+const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
+
+/// A logged-in Qobuz session: the credential pair that produced it plus the
+/// account tier the server reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QobuzSession {
+    pub app_id: String,
+    pub app_secret: String,
+    pub user_token: String,
+    /// The account may stream hi-res (Qobuz "Studio").
+    pub studio: bool,
+}
+
+/// One track as the catalogue describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QobuzTrack {
+    pub id: String,
+    pub title: String,
+    pub performer: String,
+    pub album: Option<String>,
+    pub isrc: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub year: Option<i32>,
+    /// The best rung the track itself offers, before the account tier caps it.
+    pub max_format: QobuzFormat,
+}
+
+/// The four operations `QobuzSource` needs from a Qobuz backend.
+///
+/// Exactly these four: the tests implement the trait by hand, so an extra
+/// required method would break every implementation.
+#[async_trait]
+pub trait QobuzClient: Send + Sync {
+    /// Exchanges e-mail and password for a user token.
+    async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        app_id: &str,
+        app_secret: &str,
+    ) -> anyhow::Result<QobuzSession>;
+
+    /// Fetches the web bundle `app_id`/`app_secret` are scraped out of.
+    async fn fetch_bundle(&self) -> anyhow::Result<String>;
+
+    /// Reads one track from the catalogue.
+    async fn track(&self, session: &QobuzSession, track_id: &str) -> anyhow::Result<QobuzTrack>;
+
+    /// Asks for a signed download URL at `format`.
+    async fn stream_url(
+        &self,
+        session: &QobuzSession,
+        track_id: &str,
+        format: QobuzFormat,
+    ) -> anyhow::Result<String>;
+}
+
+/// How long a key refresh blocks further scrapes, so a rejected pair cannot
+/// turn every resolve into a bundle download.
+pub const KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// The base every endpoint hangs off. `api.qobuz.com`, the host the plan
+/// named, does not resolve: the web API lives under the `www` host (WD12).
+const API_BASE: &str = "https://www.qobuz.com/api.json/0.2/";
+
+/// The production [`QobuzClient`]: the only code that talks to the Qobuz API.
+///
+/// `qobuz-api` was declined (GPL-3.0-or-later, blocking `&mut` login that hides
+/// the raw bundle), so the requests and the MD5 request signature are spelled
+/// out here. Untested by design: the live endpoints are unreachable offline.
+pub struct HttpQobuzClient {
+    http: reqwest::Client,
+}
+
+impl HttpQobuzClient {
+    /// Builds a client with the crate's browser User-Agent and `timeout_sec`.
+    pub fn new(timeout_sec: u64) -> HttpQobuzClient {
+        let http = fetch::http_client(timeout_sec).unwrap_or_else(|_| reqwest::Client::new());
+        HttpQobuzClient { http }
+    }
+
+    /// GETs `path` (a suffix of [`API_BASE`]) with `query` and parses JSON.
+    async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> anyhow::Result<Value> {
+        let url = format!("{API_BASE}{path}");
+        // `RequestBuilder::query` sits behind an optional reqwest feature; the
+        // crate enables `json`/`stream`/`rustls`/`cookies` only, so the query
+        // pairs are appended to the URL instead of widening the dependency.
+        let mut parsed =
+            reqwest::Url::parse(&url).with_context(|| format!("Qobuz: {url} не разобран"))?;
+        parsed.query_pairs_mut().extend_pairs(query.iter().copied());
+        let response = self
+            .http
+            .get(parsed)
+            .send()
+            .await
+            .with_context(|| format!("Qobuz: запрос {url} не удался"))?;
+        let response = response
+            .error_for_status()
+            .with_context(|| format!("Qobuz: сервер отверг запрос {url}"))?;
+        response
+            .json::<Value>()
+            .await
+            .with_context(|| format!("Qobuz: ответ {url} не разобран"))
+    }
+}
+
+#[async_trait]
+impl QobuzClient for HttpQobuzClient {
+    async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        app_id: &str,
+        app_secret: &str,
+    ) -> anyhow::Result<QobuzSession> {
+        let value = self
+            .get_json(
+                "user/login",
+                &[
+                    ("email", email),
+                    ("password", password),
+                    ("app_id", app_id),
+                    ("app_secret", app_secret),
+                ],
+            )
+            .await?;
+        let user_token = value
+            .get("user_auth_token")
+            .and_then(Value::as_str)
+            .context("Qobuz: в ответе входа нет user_auth_token")?
+            .to_string();
+        // `hires` marks the Studio tier; older responses only carry `lossless`.
+        let parameters = &value["user"]["credential"]["parameters"];
+        let studio = parameters
+            .get("hires")
+            .and_then(Value::as_bool)
+            .or_else(|| parameters.get("lossless").and_then(Value::as_bool))
+            .unwrap_or(false);
+        Ok(QobuzSession {
+            app_id: app_id.to_string(),
+            app_secret: app_secret.to_string(),
+            user_token,
+            studio,
+        })
+    }
+
+    async fn fetch_bundle(&self) -> anyhow::Result<String> {
+        let response = self
+            .http
+            .get("https://play.qobuz.com/bundle.js")
+            .send()
+            .await
+            .context("Qobuz: запрос bundle.js не удался")?;
+        response
+            .error_for_status()
+            .context("Qobuz: сервер отверг запрос bundle.js")?
+            .text()
+            .await
+            .context("Qobuz: тело bundle.js не прочитано")
+    }
+
+    async fn track(&self, session: &QobuzSession, track_id: &str) -> anyhow::Result<QobuzTrack> {
+        let value = self
+            .get_json(
+                "track/get",
+                &[
+                    ("app_id", &session.app_id),
+                    ("user_auth_token", &session.user_token),
+                    ("track_id", track_id),
+                ],
+            )
+            .await?;
+        let album = &value["album"];
+        let id = match value.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(Value::Number(id)) => id.to_string(),
+            _ => track_id.to_string(),
+        };
+        Ok(QobuzTrack {
+            id,
+            title: opt_str(value.get("title")).unwrap_or_default(),
+            performer: opt_str(value.get("performer").and_then(|p| p.get("name")))
+                .unwrap_or_default(),
+            album: opt_str(album.get("title")),
+            isrc: opt_str(value.get("isrc")),
+            duration_sec: value.get("duration").and_then(Value::as_f64),
+            year: opt_str(album.get("release_date_original"))
+                .and_then(|date| date.get(..4).and_then(|year| year.parse().ok())),
+            // The album's best rung, not the track's own: Qobuz reports the
+            // catalogue maximum per album and the stream request decides later.
+            max_format: album_max_format(album),
+        })
+    }
+
+    async fn stream_url(
+        &self,
+        session: &QobuzSession,
+        track_id: &str,
+        format: QobuzFormat,
+    ) -> anyhow::Result<String> {
+        let format_id = format.format_id().to_string();
+        let request_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .to_string();
+        // The signature is MD5 over bare concatenation with literal prefixes
+        // and no separators (`track`+`getFileUrl`+`format_id`+…) — the shape
+        // qobuz-api, streamrip and qobuz-dl all produce (WD11).
+        let request_sig = md5_hex(&format!(
+            "trackgetFileUrlformat_id{format_id}intentstreamtrack_id{track_id}{request_ts}{}",
+            session.app_secret
+        ));
+        let value = self
+            .get_json(
+                "track/getFileUrl",
+                &[
+                    ("app_id", &session.app_id),
+                    ("user_auth_token", &session.user_token),
+                    ("track_id", track_id),
+                    ("format_id", &format_id),
+                    ("intent", "stream"),
+                    ("request_ts", &request_ts),
+                    ("request_sig", &request_sig),
+                ],
+            )
+            .await?;
+        value
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .context("Qobuz: в ответе нет ссылки на поток")
+    }
+}
+
+fn opt_str(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_string)
+}
+
+fn md5_hex(payload: &str) -> String {
+    use std::fmt::Write as _;
+
+    let digest = Md5::digest(payload.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Maps an album's catalogue limits onto the best [`QobuzFormat`] rung.
+///
+/// The API carries no `max_format_id`; it reports `maximum_bit_depth`,
+/// `maximum_sampling_rate` and a `hires` flag instead (WD13). Anything above
+/// CD resolution counts as hi-res (`Studio`, 27); the rest is `FlacCd` (6).
+/// The rate arrives in kHz on the live API and in Hz in some fixtures, so
+/// anything at or below 1000 is treated as kHz.
+fn album_max_format(album: &Value) -> QobuzFormat {
+    let bit_depth = album.get("maximum_bit_depth").and_then(Value::as_u64);
+    let sample_rate_hz = album
+        .get("maximum_sampling_rate")
+        .and_then(Value::as_f64)
+        .map(|rate| {
+            if rate <= 1_000.0 {
+                rate * 1_000.0
+            } else {
+                rate
+            }
+        });
+    let hires = album.get("hires").and_then(Value::as_bool).unwrap_or(false);
+    let above_cd = hires
+        || bit_depth.is_some_and(|depth| depth > 16)
+        || sample_rate_hz.is_some_and(|rate| rate > 44_100.0);
+    if above_cd {
+        QobuzFormat::FlacHiRes192
+    } else {
+        QobuzFormat::FlacCd
+    }
+}
+
+/// The live Qobuz source: session cache, key refresh and an honest ceiling.
+pub struct QobuzSource {
+    client: Box<dyn QobuzClient>,
+    /// The credential pair, updated in memory by every scrape. A plain
+    /// `std::sync::Mutex` because `auth_state`/`status` read it without I/O.
+    creds: Mutex<Option<QobuzCredentials>>,
+    /// Where `credentials.toml` lives; `None` for a source that never persists.
+    dir: Option<PathBuf>,
+    session: tokio::sync::Mutex<Option<QobuzSession>>,
+    last_key_refresh: tokio::sync::Mutex<Option<Instant>>,
+    last_error: tokio::sync::Mutex<Option<String>>,
+    refreshed: AtomicBool,
+    /// Used by [`Source::download`], which owns a `reqwest::Client` only here:
+    /// the [`QobuzClient`] trait is pinned to four methods (WD3).
+    http: reqwest::Client,
+    /// The last resolved track's own ceiling, for the status detail (WD3).
+    last_max_format: tokio::sync::Mutex<Option<QobuzFormat>>,
+}
+
+impl QobuzSource {
+    /// Builds a source that never persists: the stored pair is dropped while
+    /// the source is constructed, so the first login always starts with a
+    /// scrape and the scraped pair stays in memory only (WD4).
+    pub fn new(client: Box<dyn QobuzClient>, creds: Option<QobuzCredentials>) -> QobuzSource {
+        QobuzSource::build(client, creds, None, true)
+    }
+
+    /// Builds a source that persists a scraped pair into `dir` and reuses a
+    /// stored one when both fields are non-empty.
+    pub fn with_dir(
+        client: Box<dyn QobuzClient>,
+        creds: Option<QobuzCredentials>,
+        dir: &Path,
+    ) -> QobuzSource {
+        QobuzSource::build(client, creds, Some(dir), false)
+    }
+
+    /// The production constructor: [`QobuzSource::with_dir`] over
+    /// [`HttpQobuzClient`] with the default timeout.
+    pub fn from_credentials(creds: &QobuzCredentials, dir: &Path) -> QobuzSource {
+        QobuzSource::with_dir(
+            Box::new(HttpQobuzClient::new(DEFAULT_HTTP_TIMEOUT_SEC)),
+            Some(creds.clone()),
+            dir,
+        )
+    }
+
+    fn build(
+        client: Box<dyn QobuzClient>,
+        creds: Option<QobuzCredentials>,
+        dir: Option<&Path>,
+        drop_pair: bool,
+    ) -> QobuzSource {
+        let mut creds = creds;
+        if drop_pair && let Some(creds) = creds.as_mut() {
+            creds.app_id.clear();
+            creds.app_secret.clear();
+        }
+        let http =
+            fetch::http_client(DEFAULT_HTTP_TIMEOUT_SEC).unwrap_or_else(|_| reqwest::Client::new());
+        QobuzSource {
+            client,
+            creds: Mutex::new(creds),
+            dir: dir.map(Path::to_path_buf),
+            session: tokio::sync::Mutex::new(None),
+            last_key_refresh: tokio::sync::Mutex::new(None),
+            last_error: tokio::sync::Mutex::new(None),
+            refreshed: AtomicBool::new(false),
+            http,
+            last_max_format: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Logs in, scraping the bundle first when the pair is missing and once
+    /// more when the server answers 401.
+    ///
+    /// The scrape is the only source of a fresh pair; the cooldown in
+    /// [`KEY_REFRESH_COOLDOWN`] keeps a rejected pair from re-scraping on every
+    /// call, and the marker is set before the second login so a double failure
+    /// still arms it (WD5).
+    async fn login_with_key_refresh(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> anyhow::Result<QobuzSession> {
+        let mut pair = match self.creds.lock() {
+            Ok(creds) => match creds.as_ref() {
+                Some(creds) => (creds.app_id.clone(), creds.app_secret.clone()),
+                None => bail!("Qobuz: нет учётных данных"),
+            },
+            Err(poisoned) => match poisoned.into_inner().as_ref() {
+                Some(creds) => (creds.app_id.clone(), creds.app_secret.clone()),
+                None => bail!("Qobuz: нет учётных данных"),
+            },
+        };
+
+        if pair.0.is_empty() || pair.1.is_empty() {
+            pair = self.scrape_pair().await?;
+            self.remember_pair(&pair).await?;
+        }
+
+        let first = self.client.login(email, password, &pair.0, &pair.1).await;
+        let first = match first {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        if !first.to_string().contains("401") {
+            return Err(first);
+        }
+        if self.key_refresh_is_cooling().await {
+            return Err(first);
+        }
+
+        let fresh = match self.scrape_pair().await {
+            Ok(pair) => pair,
+            Err(_) => bail!("Qobuz: ключи протухли, обновить не удалось: {first}"),
+        };
+        self.remember_pair(&fresh).await?;
+        *self.last_key_refresh.lock().await = Some(Instant::now());
+
+        match self.client.login(email, password, &fresh.0, &fresh.1).await {
+            Ok(session) => {
+                self.refreshed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(session)
+            }
+            Err(second) => bail!("Qobuz: ключи протухли, повторный вход не удался: {second}"),
+        }
+    }
+
+    async fn scrape_pair(&self) -> anyhow::Result<(String, String)> {
+        let bundle = self
+            .client
+            .fetch_bundle()
+            .await
+            .context("Qobuz: не удалось получить app_id из bundle.js")?;
+        scrape_app_credentials(&bundle)
+            .ok_or_else(|| anyhow!("Qobuz: не удалось получить app_id из bundle.js"))
+    }
+
+    /// Stores `pair` in the in-memory credentials and, when a directory is
+    /// known, in the `[qobuz]` section of `credentials.toml`.
+    async fn remember_pair(&self, pair: &(String, String)) -> anyhow::Result<()> {
+        let snapshot = {
+            let mut guard = self
+                .creds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(creds) = guard.as_mut() else {
+                bail!("Qobuz: нет учётных данных");
+            };
+            creds.app_id = pair.0.clone();
+            creds.app_secret = pair.1.clone();
+            creds.clone()
+        };
+        if let Some(dir) = &self.dir {
+            // Reload first so a section this source does not own survives.
+            let mut all = Credentials::load_from(dir).unwrap_or_default();
+            all.qobuz = Some(snapshot);
+            all.save_to(dir)
+                .with_context(|| format!("Qobuz: не удалось сохранить {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    async fn key_refresh_is_cooling(&self) -> bool {
+        match *self.last_key_refresh.lock().await {
+            Some(refreshed_at) => refreshed_at.elapsed() < KEY_REFRESH_COOLDOWN,
+            None => false,
+        }
+    }
+
+    /// Returns the cached session, logging in on a miss and recording failures.
+    async fn session(&self) -> anyhow::Result<QobuzSession> {
+        let cached = self.session.lock().await.clone();
+        if let Some(session) = cached {
+            return Ok(session);
+        }
+        let credentials = {
+            let guard = self
+                .creds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .map(|creds| (creds.email.clone(), creds.password.clone()))
+        };
+        let Some(credentials) = credentials else {
+            let message = "Qobuz: нет учётных данных".to_string();
+            *self.last_error.lock().await = Some(message.clone());
+            bail!(message)
+        };
+        match self
+            .login_with_key_refresh(&credentials.0, &credentials.1)
+            .await
+        {
+            Ok(session) => {
+                *self.session.lock().await = Some(session.clone());
+                *self.last_error.lock().await = None;
+                Ok(session)
+            }
+            Err(error) => {
+                *self.last_error.lock().await = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// The diagnosis [`Source::status`] reports, in priority order: missing
+    /// credentials, the last failure, a fresh key refresh, the last ceiling.
+    fn status_detail(&self) -> Option<String> {
+        let has_creds = self
+            .creds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !has_creds {
+            return Some("нет учётных данных".to_string());
+        }
+        if let Ok(last_error) = self.last_error.try_lock()
+            && let Some(error) = last_error.as_ref()
+        {
+            return Some(error.clone());
+        }
+        if self.refreshed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some("ключи протухли, обновлены".to_string());
+        }
+        let max_format = self
+            .last_max_format
+            .try_lock()
+            .ok()
+            .and_then(|format| *format);
+        if let (Some(max_format), Ok(session)) = (max_format, self.session.try_lock())
+            && let Some(session) = session.as_ref()
+        {
+            return ceiling_from_limits(max_format, session.studio).reason;
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl Source for QobuzSource {
+    fn id(&self) -> SourceId {
+        SourceId::Qobuz
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: true,
+        }
+    }
+
+    fn auth_state(&self) -> AuthState {
+        let has_creds = self
+            .creds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !has_creds {
+            return AuthState::Missing;
+        }
+        if matches!(self.session.try_lock().as_deref(), Ok(Some(_))) {
+            return AuthState::Ok;
+        }
+        let failed = self
+            .last_error
+            .try_lock()
+            .ok()
+            .is_some_and(|error| error.is_some());
+        if failed {
+            AuthState::Expired
+        } else {
+            AuthState::Ok
+        }
+    }
+
+    fn status(&self) -> SourceStatus {
+        SourceStatus {
+            id: SourceId::Qobuz,
+            capabilities: self.capabilities(),
+            auth: self.auth_state(),
+            detail: self.status_detail(),
+        }
+    }
+
+    /// Free-text search is not supported yet: the source is addressed by
+    /// explicit items only (WD6).
+    async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        Ok(vec![])
+    }
+
+    async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
+        let mut releases = Vec::new();
+        for item in &q.items {
+            let QueryItem::Track {
+                source: SourceId::Qobuz,
+                id,
+            } = item
+            else {
+                continue;
+            };
+            let session = self.session().await?;
+            let track = self.client.track(&session, id).await?;
+            *self.last_max_format.lock().await = Some(track.max_format);
+            releases.push(Release {
+                title: track.title,
+                artist: track.performer,
+                album: track.album,
+                track_no: None,
+                duration_sec: track.duration_sec,
+                isrc: track.isrc,
+                year: track.year,
+                source: SourceId::Qobuz,
+                source_item_id: track.id,
+            });
+        }
+        Ok(releases)
+    }
+
+    async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        let session = self.session().await?;
+        let track = self.client.track(&session, &release.source_item_id).await?;
+        let ceiling = ceiling_from_limits(track.max_format, session.studio);
+        let chosen = best_format_within(&ceiling, track.max_format);
+        *self.last_max_format.lock().await = Some(track.max_format);
+        Ok(vec![Candidate {
+            source: SourceId::Qobuz,
+            release: release.clone(),
+            quality: quality_of(chosen),
+            // Qobuz advertises no size before the transfer.
+            size_bytes: None,
+            locator: Locator::Qobuz {
+                track_id: track.id,
+                format_id: chosen.format_id(),
+            },
+        }])
+    }
+
+    async fn download(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        let Locator::Qobuz {
+            track_id,
+            format_id,
+        } = &candidate.locator
+        else {
+            bail!("qobuz: локатор не принадлежит этому источнику");
+        };
+        let format = QobuzFormat::from_format_id(*format_id)
+            .ok_or_else(|| anyhow!("qobuz: неизвестный format_id {format_id}"))?;
+        let session = self.session().await?;
+        let url = self.client.stream_url(&session, track_id, format).await?;
+        fetch::download_to_file(&self.http, &url, dest, sink).await
     }
 }

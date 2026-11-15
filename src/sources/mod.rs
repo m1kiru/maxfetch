@@ -105,6 +105,20 @@ pub trait Source: Send + Sync {
         None
     }
 
+    /// Reports the source's state as one value; must not touch the network.
+    ///
+    /// Defaults to the three plain accessors above with no diagnosis. A source
+    /// overrides it when its diagnosis depends on more than [`Source::detail`]
+    /// can say (for example a freshly renewed key pair).
+    fn status(&self) -> SourceStatus {
+        SourceStatus {
+            id: self.id(),
+            capabilities: self.capabilities(),
+            auth: self.auth_state(),
+            detail: None,
+        }
+    }
+
     /// Searches by free text, URL or explicit items.
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>>;
 
