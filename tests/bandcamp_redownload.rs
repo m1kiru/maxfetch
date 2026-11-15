@@ -1,11 +1,11 @@
 use std::io::Write;
 
-use maxfetch::fetch::NoopSink;
+use maxfetch::fetch::{NoopSink, ProgressSink};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::sources::Source;
 use maxfetch::sources::bandcamp::{
-    BandcampFormat, BandcampSource, RedownloadEntry, match_album_members, parse_download_page,
-    quality_of_format, verify_purchased_quality,
+    BandcampFormat, BandcampSource, RedownloadEntry, is_redownload_id, match_album_members,
+    parse_download_page, quality_of_format, verify_purchased_quality,
 };
 
 fn fixture() -> String {
@@ -331,4 +331,215 @@ async fn a_file_below_its_claimed_quality_is_rejected_and_deleted() {
         verify_purchased_quality(&file2, &honest).unwrap().is_some(),
         "an honest claim passes and is kept"
     );
+}
+
+fn flac_fixture() -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/probe/sine_44100_s16.flac",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+fn serving(zip_bytes: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        req.respond(tiny_http::Response::from_data(zip_bytes))
+            .unwrap();
+    });
+    (port, handle)
+}
+
+fn as_track(mut cand: Candidate, no: u32) -> Candidate {
+    cand.release.title = "Get Lucky".into();
+    cand.release.track_no = Some(no);
+    cand
+}
+
+#[derive(Default)]
+struct CountingSink {
+    finishes: std::sync::Mutex<Vec<u64>>,
+}
+
+impl ProgressSink for CountingSink {
+    fn on_progress(&self, _transferred: u64, _total: Option<u64>) {}
+
+    fn on_finished(&self, transferred: u64) {
+        self.finishes.lock().unwrap().push(transferred);
+    }
+}
+
+#[tokio::test]
+async fn a_track_that_fails_the_quality_gate_is_an_error_not_a_silent_success() {
+    let zip_bytes = album_zip(&[("01 Get Lucky.flac", flac_fixture().as_slice())]);
+    let (port, handle) = serving(zip_bytes);
+    // The member measures 16/44.1 while the candidate claims 24/96.
+    let cand = as_track(
+        purchased_candidate(
+            format!("http://127.0.0.1:{port}/album.zip"),
+            "flac",
+            24,
+            96000,
+        ),
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let err = BandcampSource::without_credentials()
+        .download(&cand, &dest, &NoopSink)
+        .await
+        .expect_err("a gate rejection must fail the candidate, not succeed without a file");
+    assert!(
+        format!("{err}").contains("проверку качества"),
+        "the error names the gate: {err}"
+    );
+    assert!(!dest.exists(), "no file survives a rejected claim");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn an_album_whose_members_all_fail_the_gate_is_an_error() {
+    let flac = flac_fixture();
+    let zip_bytes = album_zip(&[
+        ("01 Get Lucky.flac", flac.as_slice()),
+        ("02 Instant Crush.flac", flac.as_slice()),
+    ]);
+    let (port, handle) = serving(zip_bytes);
+    let cand = purchased_candidate(
+        format!("http://127.0.0.1:{port}/album.zip"),
+        "flac",
+        24,
+        96000,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("album");
+    let err = BandcampSource::without_credentials()
+        .download(&cand, &dest, &NoopSink)
+        .await
+        .expect_err("an album with no surviving member must fail");
+    assert!(
+        format!("{err}").contains("проверку качества"),
+        "the error names the gate: {err}"
+    );
+    let written = std::fs::read_dir(&dest).map(|dir| dir.count()).unwrap_or(0);
+    assert_eq!(written, 0, "nothing is stored under a rejected claim");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_purchased_download_reports_finished_once_with_the_written_size() {
+    let flac = flac_fixture();
+    let zip_bytes = album_zip(&[("01 Get Lucky.flac", flac.as_slice())]);
+    let (port, handle) = serving(zip_bytes);
+    let cand = as_track(
+        purchased_candidate(
+            format!("http://127.0.0.1:{port}/album.zip"),
+            "flac",
+            16,
+            44100,
+        ),
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let sink = CountingSink::default();
+    BandcampSource::without_credentials()
+        .download(&cand, &dest, &sink)
+        .await
+        .unwrap();
+    let finishes = sink.finishes.lock().unwrap().clone();
+    assert_eq!(
+        finishes,
+        vec![flac.len() as u64],
+        "on_finished fires once, with the written file size, never with the archive size"
+    );
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn download_zip_creates_a_missing_destination_directory() {
+    let zip_bytes = album_zip(&[("01 Get Lucky.flac", flac_fixture().as_slice())]);
+    let (port, handle) = serving(zip_bytes);
+    let cand = purchased_candidate(
+        format!("http://127.0.0.1:{port}/album.zip"),
+        "flac",
+        16,
+        44100,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("nested").join("missing");
+    let written = BandcampSource::without_credentials()
+        .download_zip(&cand, &dest, &NoopSink)
+        .await
+        .unwrap();
+    assert_eq!(
+        written.len(),
+        1,
+        "the archive unpacks into the fresh directory"
+    );
+    assert!(dest.join("01 Get Lucky.flac").is_file());
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_bare_sale_item_letter_is_not_a_redownload_id() {
+    assert!(is_redownload_id("a345678901"));
+    assert!(is_redownload_id("t7"));
+    assert!(
+        !is_redownload_id("a"),
+        "a bare type letter is not a purchase id"
+    );
+    assert!(!is_redownload_id("a12b"));
+    assert!(!is_redownload_id(""));
+    assert!(!is_redownload_id("123"));
+}
+
+#[test]
+fn a_data_blob_outside_the_pagedata_element_is_still_read() {
+    let html = concat!(
+        "<html><body>",
+        "<div class=\"inline\" data-blob='{\"digital_items\":[{\"downloads\":",
+        "{\"flac\":{\"url\":\"https://p4.bcbits.com/download/album/1?enc=flac\",",
+        "\"size_mb\":412.5,\"encoding_name\":\"FLAC 24bit/44.1kHz\"}}}]}'></div>",
+        "<div id=\"pagedata\"></div>",
+        "</body></html>"
+    );
+    let formats = parse_download_page(html).unwrap();
+    assert_eq!(
+        formats.len(),
+        1,
+        "the blob is found without a pagedata match"
+    );
+    assert_eq!(formats[0].key, "flac");
+    assert_eq!(formats[0].size_mb, Some(412.5));
+}
+
+#[tokio::test]
+async fn duplicate_member_names_from_different_folders_are_not_overwritten() {
+    let flac = flac_fixture();
+    let zip_bytes = album_zip(&[
+        ("disc1/01 Get Lucky.flac", flac.as_slice()),
+        ("disc2/01 Get Lucky.flac", flac.as_slice()),
+    ]);
+    let (port, handle) = serving(zip_bytes);
+    let cand = purchased_candidate(
+        format!("http://127.0.0.1:{port}/album.zip"),
+        "flac",
+        16,
+        44100,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("album");
+    BandcampSource::without_credentials()
+        .download(&cand, &dest, &NoopSink)
+        .await
+        .unwrap();
+    assert!(dest.join("01 Get Lucky.flac").is_file());
+    assert!(
+        dest.join("01 Get Lucky (2).flac").is_file(),
+        "a colliding basename gets a suffix instead of overwriting its sibling"
+    );
+    handle.join().unwrap();
 }

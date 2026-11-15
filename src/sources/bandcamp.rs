@@ -7,6 +7,7 @@
 //! at import time; every HTTP call happens inside a `BandcampSource` method.
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
@@ -750,10 +751,7 @@ pub struct DownloadFormat {
 /// function works on the HTML exactly as the server sent it. A page without the
 /// blob yields an empty list; malformed JSON inside the blob is an error.
 pub fn parse_download_page(html: &str) -> anyhow::Result<Vec<DownloadFormat>> {
-    let Some(offset) = pagedata_attribute_offset(html) else {
-        return Ok(Vec::new());
-    };
-    let Some(blob) = pagedata_blob(&html[offset..]) else {
+    let Some(blob) = pagedata_blob_of(html) else {
         return Ok(Vec::new());
     };
     let value: Value = serde_json::from_str(&blob)
@@ -807,6 +805,22 @@ fn pagedata_attribute_offset(html: &str) -> Option<usize> {
     }
     html.find(SINGLE_QUOTED)
         .map(|index| index + SINGLE_QUOTED.len())
+}
+
+/// The unescaped `data-blob` value of the `#pagedata` element.
+///
+/// The attribute is looked for inside the tag that carries `id="pagedata"`
+/// first; a page that keeps the blob in some other element falls back to the
+/// first `data-blob` attribute of the document.
+fn pagedata_blob_of(html: &str) -> Option<String> {
+    if let Some(offset) = pagedata_attribute_offset(html) {
+        let rest = &html[offset..];
+        let tag_end = rest.find('>').unwrap_or(rest.len());
+        if let Some(blob) = pagedata_blob(&rest[..tag_end]) {
+            return Some(blob);
+        }
+    }
+    pagedata_blob(html)
 }
 
 /// The unescaped value of the next `data-blob` attribute in `html`.
@@ -1204,12 +1218,16 @@ fn dummy_candidate(quality: Quality) -> Candidate {
 ///
 /// A purchase id is a sale item type letter followed by digits (`a345678901`);
 /// a catalog id is the page URL plus a track id and never has that shape.
-fn is_redownload_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_digit()),
-        _ => false,
+pub fn is_redownload_id(id: &str) -> bool {
+    let mut chars = id.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
     }
+    let rest = &id[first.len_utf8()..];
+    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether a release offers a free promo download.
@@ -1926,6 +1944,8 @@ impl BandcampSource {
             anyhow::bail!("некорректный локатор Bandcamp");
         };
         let url = target.request_url;
+        std::fs::create_dir_all(dest_dir)
+            .with_context(|| format!("создание каталога {}", dest_dir.display()))?;
         let temp = tempfile::Builder::new()
             .prefix("bandcamp-")
             .suffix(".zip")
@@ -1945,6 +1965,13 @@ impl BandcampSource {
     /// member is measured against the candidate's claim, and the survivors are
     /// written out: one file onto `dest` for a single-track candidate, one file
     /// per member inside the `dest` directory for a whole album.
+    ///
+    /// A file the quality gate rejects is deleted by
+    /// [`verify_purchased_quality`]; this branch then fails with an error rather
+    /// than reporting success without a file, so the pipeline can try the next
+    /// candidate. The archive transfer reports to a no-op sink: the caller's
+    /// sink hears exactly one [`ProgressSink::on_finished`], with the bytes
+    /// actually written after unpacking, never the archive size.
     async fn download_purchased(
         &self,
         candidate: &Candidate,
@@ -1960,7 +1987,9 @@ impl BandcampSource {
             .prefix(".bandcamp-")
             .tempdir_in(scratch)
             .with_context(|| format!("создание временного каталога в {}", scratch.display()))?;
-        let members = self.download_zip(candidate, dir.path(), sink).await?;
+        let members = self
+            .download_zip(candidate, dir.path(), &ArchiveSink)
+            .await?;
         let mut written_bytes = 0u64;
         match candidate.release.track_no {
             Some(no) => {
@@ -1977,33 +2006,47 @@ impl BandcampSource {
                 let Some(chosen) = chosen else {
                     anyhow::bail!("Bandcamp: в архиве нет трека {no}");
                 };
-                verify_purchased_quality(chosen, &candidate.quality)?;
-                if chosen.exists() {
-                    if let Some(parent) = dest.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        std::fs::create_dir_all(parent)
-                            .with_context(|| format!("создание каталога {}", parent.display()))?;
-                    }
-                    std::fs::copy(chosen, dest).with_context(|| {
-                        format!("копирование {} в {}", chosen.display(), dest.display())
-                    })?;
-                    written_bytes = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+                if verify_purchased_quality(chosen, &candidate.quality)?.is_none()
+                    && !chosen.exists()
+                {
+                    anyhow::bail!(
+                        "Bandcamp: файл не прошёл проверку качества: {}",
+                        chosen.display()
+                    );
+                }
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("создание каталога {}", parent.display()))?;
+                }
+                std::fs::copy(chosen, dest).with_context(|| {
+                    format!("копирование {} в {}", chosen.display(), dest.display())
+                })?;
+                written_bytes = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+                if written_bytes == 0 {
+                    anyhow::bail!("Bandcamp: скопированный файл пуст: {}", dest.display());
                 }
             }
             None => {
                 std::fs::create_dir_all(dest)
                     .with_context(|| format!("создание каталога {}", dest.display()))?;
+                let mut rejected = 0usize;
                 for path in &members {
-                    verify_purchased_quality(path, &candidate.quality)?;
-                    if !path.exists() {
+                    let verdict = verify_purchased_quality(path, &candidate.quality)?;
+                    if verdict.is_none() && !path.exists() {
+                        rejected += 1;
+                        tracing::warn!(
+                            "Bandcamp: файл не прошёл проверку качества: {}",
+                            path.display()
+                        );
                         continue;
                     }
                     let Some(name) = path.file_name() else {
                         tracing::warn!("Bandcamp: файл без имени в архиве: {}", path.display());
                         continue;
                     };
-                    let target = dest.join(name);
+                    let target = unique_target(dest, name);
                     std::fs::copy(path, &target).with_context(|| {
                         format!("копирование {} в {}", path.display(), target.display())
                     })?;
@@ -2011,11 +2054,58 @@ impl BandcampSource {
                         .map(|meta| meta.len())
                         .unwrap_or(0);
                 }
+                if written_bytes == 0 {
+                    if rejected > 0 {
+                        anyhow::bail!(
+                            "Bandcamp: ни один файл альбома не прошёл проверку качества ({rejected} отклонено)"
+                        );
+                    }
+                    anyhow::bail!("Bandcamp: в архиве нет файлов для сохранения");
+                }
             }
         }
         sink.on_finished(written_bytes);
         Ok(())
     }
+}
+
+/// A [`ProgressSink`] for an intermediate transfer whose bytes are not the
+/// download's result; the caller reports the unpacked size instead.
+struct ArchiveSink;
+
+impl ProgressSink for ArchiveSink {
+    fn on_progress(&self, _transferred: u64, _total: Option<u64>) {}
+
+    fn on_finished(&self, _transferred: u64) {}
+}
+
+/// A free path under `dir` for `name`, suffixing `(2)`, `(3)`, ... on collision.
+///
+/// Members of a whole-album archive are flattened into one directory, so two
+/// tracks with the same basename in different subdirectories must not overwrite
+/// each other.
+fn unique_target(dir: &Path, name: &OsStr) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    for suffix in 2u32.. {
+        let candidate = match extension {
+            Some(extension) => format!("{stem} ({suffix}).{extension}"),
+            None => format!("{stem} ({suffix})"),
+        };
+        let candidate = dir.join(candidate);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the suffix space is unbounded")
 }
 
 #[async_trait]
