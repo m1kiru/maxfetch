@@ -3,8 +3,9 @@
 //! The pure mappers take the JSON that the Spotify Web API returns, so they are
 //! testable without a network. `SpotifyApi` is the one seam the real client and
 //! the unconfigured stub share. [`SpotifySource`] is catalogue-only: it lists no
-//! candidates, refuses to download, and turns a playlist request away before any
-//! call, because playlists need user auth that stage 2 brings.
+//! candidates and refuses to download. Playlists are readable only in
+//! [`SpotifyMode::User`], where [`SpotifySource::fetch_playlist`] pages through
+//! `GET /v1/playlists/{id}/items` with the user's access token.
 
 use std::future::Future;
 use std::path::Path;
@@ -42,6 +43,27 @@ pub enum SpotifyMode {
 
 /// The one wording for "the refresh token is dead, log in again".
 pub const REAUTH_MESSAGE: &str = "нужна повторная авторизация";
+
+/// The production API host; tests point the reader elsewhere.
+const API_BASE: &str = "https://api.spotify.com";
+
+/// The playlist page size, and the hard cap on pages read in one call.
+const PLAYLIST_PAGE_SIZE: usize = 100;
+const PLAYLIST_MAX_PAGES: usize = 100;
+
+/// The playlist read timeout: a page must never hang a search.
+const PLAYLIST_TIMEOUT_SEC: u64 = 10;
+
+/// One entry of a Spotify playlist, mapped from the Web API JSON.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistItem {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub isrc: Option<String>,
+}
 
 /// The `accounts.spotify.com/api/token` response body.
 #[derive(Debug, serde::Deserialize)]
@@ -205,6 +227,9 @@ pub struct SpotifySource {
     creds: Arc<Mutex<SpotifyCredentials>>,
     reauth: Arc<Mutex<Option<String>>>,
     refresh_hook: Option<Arc<RefreshHook>>,
+    api_base: String,
+    access_token: Arc<Mutex<String>>,
+    http: reqwest::Client,
 }
 
 /// Locks a mutex, recovering the data when a previous holder panicked.
@@ -236,6 +261,15 @@ impl std::fmt::Debug for SpotifySource {
                     None => "None",
                 },
             )
+            .field("api_base", &self.api_base)
+            .field(
+                "access_token",
+                &if lock(&self.access_token).is_empty() {
+                    "<none>"
+                } else {
+                    "***"
+                },
+            )
             .finish()
     }
 }
@@ -255,6 +289,9 @@ impl SpotifySource {
             })),
             reauth: Arc::new(Mutex::new(None)),
             refresh_hook: None,
+            api_base: API_BASE.to_string(),
+            access_token: Arc::new(Mutex::new(String::new())),
+            http: playlist_client(),
         }
     }
 
@@ -265,6 +302,9 @@ impl SpotifySource {
             creds: Arc::new(Mutex::new(creds)),
             reauth: Arc::new(Mutex::new(None)),
             refresh_hook: Some(Arc::new(http_refresh_hook)),
+            api_base: API_BASE.to_string(),
+            access_token: Arc::new(Mutex::new(String::new())),
+            http: playlist_client(),
         }
     }
 
@@ -275,6 +315,26 @@ impl SpotifySource {
             creds: Arc::new(Mutex::new(creds)),
             reauth: Arc::new(Mutex::new(None)),
             refresh_hook: Some(Arc::from(hook)),
+            api_base: API_BASE.to_string(),
+            access_token: Arc::new(Mutex::new(String::new())),
+            http: playlist_client(),
+        }
+    }
+
+    /// The test constructor: a fixed base URL and a pre-issued token.
+    pub fn with_api_base(
+        creds: SpotifyCredentials,
+        base: String,
+        access_token: &str,
+    ) -> SpotifySource {
+        SpotifySource {
+            api: api_for(&creds),
+            creds: Arc::new(Mutex::new(creds)),
+            reauth: Arc::new(Mutex::new(None)),
+            refresh_hook: Some(Arc::new(http_refresh_hook)),
+            api_base: base,
+            access_token: Arc::new(Mutex::new(access_token.to_string())),
+            http: playlist_client(),
         }
     }
 
@@ -318,6 +378,102 @@ impl SpotifySource {
         lock(&self.reauth).clone()
     }
 
+    /// Parses the `items` of a `GET /v1/playlists/{id}/items` page.
+    ///
+    /// Both wrapper shapes are accepted (`items[].item` and `items[].track`),
+    /// because the Web API renamed the field. Nothing is invented: an entry
+    /// without a track, an id or a name is dropped, and a root without `items`
+    /// is an error rather than an empty playlist.
+    pub fn parse_playlist_items(json: &str) -> anyhow::Result<Vec<PlaylistItem>> {
+        let root: serde_json::Value = serde_json::from_str(json)
+            .map_err(|error| anyhow!("Spotify: страница плейлиста не разобрана: {error}"))?;
+        let entries = root
+            .get("items")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| anyhow!("Spotify: в ответе плейлиста нет поля items"))?;
+        Ok(entries.iter().filter_map(playlist_item).collect())
+    }
+
+    /// Reads every page of the playlist; needs a user token.
+    pub async fn fetch_playlist(&self, playlist_id: &str) -> anyhow::Result<Vec<PlaylistItem>> {
+        if self.mode() != SpotifyMode::User {
+            anyhow::bail!("{REAUTH_MESSAGE}: плейлисты Spotify требуют авторизации");
+        }
+        if lock(&self.access_token).is_empty() {
+            anyhow::bail!("Spotify: нет access_token Spotify: выполните вход заново");
+        }
+
+        let mut items = Vec::new();
+        let mut offset = 0;
+        for _ in 0..PLAYLIST_MAX_PAGES {
+            let url = format!(
+                "{}/v1/playlists/{playlist_id}/items?limit={PLAYLIST_PAGE_SIZE}&offset={offset}",
+                self.api_base.trim_end_matches('/')
+            );
+            let page = self.playlist_page(&url).await?;
+            let entries = page
+                .get("items")
+                .and_then(|value| value.as_array())
+                .ok_or_else(|| anyhow!("Spotify: в ответе плейлиста нет поля items"))?;
+
+            let received = entries.len();
+            let next = page.get("next").is_some_and(|value| !value.is_null());
+            items.extend(entries.iter().filter_map(playlist_item));
+            if received < PLAYLIST_PAGE_SIZE || !next {
+                break;
+            }
+            offset += PLAYLIST_PAGE_SIZE;
+        }
+        Ok(items)
+    }
+
+    /// One [`Release`] per readable item; `track_no` and `year` stay `None`.
+    pub async fn playlist_releases(&self, playlist_id: &str) -> anyhow::Result<Vec<Release>> {
+        Ok(self
+            .fetch_playlist(playlist_id)
+            .await?
+            .into_iter()
+            .map(release_from_playlist_item)
+            .collect())
+    }
+
+    /// GETs one playlist page; refreshes the token once on a 401.
+    async fn playlist_page(&self, url: &str) -> anyhow::Result<serde_json::Value> {
+        let (mut status, mut body) = self.playlist_response(url).await?;
+        if status == 401 {
+            if self.refresh_user_token().await? != SpotifyMode::User {
+                anyhow::bail!("Spotify: {REAUTH_MESSAGE}: плейлисты Spotify требуют авторизации");
+            }
+            (status, body) = self.playlist_response(url).await?;
+            if status == 401 {
+                anyhow::bail!("Spotify: {REAUTH_MESSAGE}: токен плейлиста отклонён");
+            }
+        }
+        if !(200..300).contains(&status) {
+            anyhow::bail!("Spotify: плейлист вернул статус {status}");
+        }
+        serde_json::from_str(&body)
+            .map_err(|error| anyhow!("Spotify: страница плейлиста не разобрана: {error}"))
+    }
+
+    /// One GET with the current bearer token: the status and the raw body.
+    async fn playlist_response(&self, url: &str) -> anyhow::Result<(u16, String)> {
+        let token = lock(&self.access_token).clone();
+        let response = self
+            .http
+            .get(url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|error| anyhow!("Spotify: запрос плейлиста не удался: {error}"))?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| anyhow!("Spotify: ответ плейлиста не прочитан: {error}"))?;
+        Ok((status, body))
+    }
+
     /// Maps the JSON records that carry an id, dropping the rest with a log.
     fn releases_from(records: &[serde_json::Value]) -> Vec<Release> {
         records
@@ -348,6 +504,73 @@ fn api_for(creds: &SpotifyCredentials) -> Arc<dyn SpotifyApi> {
             creds.client_id.clone(),
             creds.client_secret.clone(),
         ))
+    }
+}
+
+/// The HTTP client for playlist pages; a failed build keeps a plain client.
+fn playlist_client() -> reqwest::Client {
+    crate::fetch::http_client(PLAYLIST_TIMEOUT_SEC).unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "spotify: playlist client fell back to defaults");
+        reqwest::Client::new()
+    })
+}
+
+/// Maps one playlist entry, accepting both wrapper shapes the API uses.
+///
+/// A `null` track (the API does that for local files and deleted tracks), a
+/// missing id or a missing name drops the entry instead of inventing one.
+fn playlist_item(entry: &serde_json::Value) -> Option<PlaylistItem> {
+    let track = entry.get("item").or_else(|| entry.get("track"))?;
+    if track.is_null() {
+        return None;
+    }
+    let track_id = track
+        .get("id")
+        .and_then(|value| value.as_str())?
+        .to_string();
+    let title = track
+        .get("name")
+        .and_then(|value| value.as_str())?
+        .to_string();
+
+    let artist = track
+        .get("artists")
+        .and_then(|value| value.as_array())
+        .and_then(|artists| artists.first())
+        .and_then(|artist| artist.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+
+    Some(PlaylistItem {
+        track_id,
+        title,
+        artist,
+        album: track
+            .get("album")
+            .and_then(|value| value.get("name"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        duration_ms: track.get("duration_ms").and_then(|value| value.as_u64()),
+        isrc: isrc(track),
+    })
+}
+
+/// Turns one playlist entry into a [`Release`].
+///
+/// `year` stays `None`: a playlist page carries no `album.release_date`, and a
+/// guessed year would poison the match keys downstream.
+fn release_from_playlist_item(item: PlaylistItem) -> Release {
+    Release {
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        track_no: None,
+        duration_sec: item.duration_ms.map(|ms| ms as f64 / 1000.0),
+        isrc: item.isrc,
+        year: None,
+        source: SourceId::Spotify,
+        source_item_id: item.track_id,
     }
 }
 
@@ -421,8 +644,16 @@ impl Source for SpotifySource {
     }
 
     fn auth_state(&self) -> AuthState {
+        // Hybrid semantics: the client pair is self-sufficient for search and
+        // metadata, so it alone means `Ok`. A revoked user token only counts as
+        // `Expired` when nothing else can answer.
         let creds = lock(&self.creds);
-        if creds.client_id.is_empty() || creds.client_secret.is_empty() {
+        let reauth = lock(&self.reauth);
+        if !creds.client_id.is_empty() && !creds.client_secret.is_empty() {
+            AuthState::Ok
+        } else if reauth.is_some() {
+            AuthState::Expired
+        } else if creds.refresh_token.is_empty() {
             AuthState::Missing
         } else {
             AuthState::Ok
@@ -444,14 +675,16 @@ impl Source for SpotifySource {
     }
 
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
-        // Refused before the API is touched: playlists need user auth.
-        for item in &q.items {
-            if let QueryItem::Playlist {
-                source: SourceId::Spotify,
-                ..
-            } = item
-            {
-                return Err(anyhow!("{}", playlist_requires_auth_message()));
+        // Turned away before the API is touched: playlists need a user token.
+        if self.mode() != SpotifyMode::User {
+            for item in &q.items {
+                if let QueryItem::Playlist {
+                    source: SourceId::Spotify,
+                    ..
+                } = item
+                {
+                    return Err(anyhow!("{}", playlist_requires_auth_message()));
+                }
             }
         }
 
@@ -472,6 +705,10 @@ impl Source for SpotifySource {
                     let tracks = self.api.album(id)?;
                     releases.extend(Self::releases_from(&tracks));
                 }
+                QueryItem::Playlist {
+                    source: SourceId::Spotify,
+                    id,
+                } => releases.extend(self.playlist_releases(id).await?),
                 _ => {}
             }
         }
