@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow};
@@ -18,7 +18,7 @@ use chrono::Datelike;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::config::{Config, Credentials, DownloadConfig};
+use crate::config::{BandcampCredentials, Config, Credentials, DownloadConfig};
 use crate::fetch::{ProgressSink, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, Source};
@@ -453,6 +453,107 @@ pub fn parse_data_tralbum(html: &str) -> Option<DataTralbum> {
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+/// The one wording for "the identity cookie cannot see the collection".
+pub const NO_PURCHASES_MESSAGE: &str = "нет доступа к покупкам";
+
+/// The purchase transport seam: given `fan_id` and the album title, return the
+/// raw `search_items` body. A non-2xx status must surface as `Err`.
+/// Synchronous by design, so the source never holds a lock across an `await`.
+pub type LookupHook = dyn Fn(u64, &str) -> anyhow::Result<String> + Send + Sync;
+
+/// One purchased item as `fancollection/1/search_items` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedownloadEntry {
+    pub sale_item_type: String,
+    pub sale_item_id: u64,
+    pub album_title: String,
+    pub redownload_url: String,
+}
+
+/// Reads `fan_id` from the `data-tralbum-collect-info` attribute of a page.
+///
+/// Bandcamp writes the attribute with single quotes, while `data-tralbum` uses
+/// double quotes, so both are accepted. The value is HTML-escaped JSON and is
+/// unescaped in the same order as [`parse_data_tralbum`]. A page without the
+/// attribute, a value without a closing quote, invalid JSON and a blob without
+/// `fan_id` all yield `None`.
+pub fn fan_id_from_html(html: &str) -> Option<u64> {
+    const SINGLE: &str = "data-tralbum-collect-info='";
+    const DOUBLE: &str = "data-tralbum-collect-info=\"";
+    let (start, quote) = match html.find(SINGLE) {
+        Some(index) => (index + SINGLE.len(), '\''),
+        None => (html.find(DOUBLE)? + DOUBLE.len(), '"'),
+    };
+    let rest = html.get(start..)?;
+    let end = rest.find(quote)?;
+    let raw = rest.get(..end)?;
+    let unescaped = raw
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let value: Value = serde_json::from_str(&unescaped).ok()?;
+    numeric_field(value.as_object()?, "fan_id")
+}
+
+/// Parses a `search_items` body into one entry per `redownload_urls` key.
+///
+/// A key is split at the first non-letter character: the letters are the
+/// `sale_item_type` and the digits are the `sale_item_id`. Entries with an
+/// empty type, a non-numeric id, or a missing or non-string URL are skipped.
+/// `album_title` is joined from the matching `collection_items` entry and stays
+/// empty when no entry matches. Invalid JSON or a non-object root is an error;
+/// a missing or non-object `redownload_urls` is an empty list, because an
+/// expired cookie often answers HTML and must not look like a failure.
+pub fn parse_search_items(json: &str) -> anyhow::Result<Vec<RedownloadEntry>> {
+    let value: Value =
+        serde_json::from_str(json).context("не удалось разобрать ответ коллекции Bandcamp")?;
+    let Some(object) = value.as_object() else {
+        anyhow::bail!("ответ коллекции Bandcamp не объект");
+    };
+    let Some(urls) = object.get("redownload_urls").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<&Map<String, Value>> = object
+        .get("collection_items")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    let mut entries = Vec::with_capacity(urls.len());
+    for (key, url) in urls {
+        let Some(url) = url.as_str().filter(|url| !url.is_empty()) else {
+            tracing::debug!("ответ коллекции Bandcamp: у ключа {key} нет URL, пропуск");
+            continue;
+        };
+        let split = key
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(key.len());
+        let (kind, digits) = key.split_at(split);
+        if kind.is_empty() {
+            tracing::debug!("ответ коллекции Bandcamp: у ключа {key} нет типа, пропуск");
+            continue;
+        }
+        let Ok(id) = digits.parse::<u64>() else {
+            tracing::debug!("ответ коллекции Bandcamp: у ключа {key} нет id, пропуск");
+            continue;
+        };
+        let album_title = items
+            .iter()
+            .find(|item| {
+                item.get("sale_item_type").and_then(Value::as_str) == Some(kind)
+                    && numeric_field(item, "sale_item_id") == Some(id)
+            })
+            .map(|item| string_field(item, "item_title"))
+            .unwrap_or_default();
+        entries.push(RedownloadEntry {
+            sale_item_type: kind.to_owned(),
+            sale_item_id: id,
+            album_title,
+            redownload_url: url.to_owned(),
+        });
+    }
+    Ok(entries)
 }
 
 /// Rewrites a promo `/download` URL into its `/statdownload` form with a nonce.
@@ -974,11 +1075,19 @@ pub struct BandcampSource {
     endpoints: BandcampEndpoints,
     client: reqwest::Client,
     cache_root: PathBuf,
+    creds: Option<BandcampCredentials>,
+    purchases: Arc<Mutex<AuthState>>,
+    lookup_hook: Option<Arc<LookupHook>>,
+}
+
+/// Locks a mutex, recovering the data when a previous holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl BandcampSource {
     /// The production source: the real Bandcamp hosts and the default cache.
-    pub fn new(config: &Config, _credentials: &Credentials) -> BandcampSource {
+    pub fn new(config: &Config, credentials: &Credentials) -> BandcampSource {
         let client = match http_client(config.download.timeout_sec) {
             Ok(client) => client,
             Err(error) => {
@@ -986,10 +1095,18 @@ impl BandcampSource {
                 reqwest::Client::new()
             }
         };
+        let creds = credentials.bandcamp.clone();
+        let purchases = match &creds {
+            Some(creds) if !creds.identity_cookie.is_empty() => AuthState::Ok,
+            _ => AuthState::NotNeeded,
+        };
         Self::from_parts(
             BandcampEndpoints::production(),
             client,
             cache_root_default(),
+            creds,
+            None,
+            purchases,
         )
     }
 
@@ -1005,6 +1122,41 @@ impl BandcampSource {
             },
             client,
             cache_root.to_path_buf(),
+            None,
+            None,
+            AuthState::NotNeeded,
+        )
+    }
+
+    /// A source whose purchase lookup goes through `hook` instead of the network.
+    pub fn with_lookups(creds: BandcampCredentials, hook: Box<LookupHook>) -> BandcampSource {
+        let client = http_client(DownloadConfig::default().timeout_sec).unwrap_or_else(|error| {
+            tracing::warn!("не удалось создать HTTP-клиент Bandcamp: {error}");
+            reqwest::Client::new()
+        });
+        Self::from_parts(
+            BandcampEndpoints::production(),
+            client,
+            cache_root_default(),
+            Some(creds),
+            Some(Arc::from(hook)),
+            AuthState::NotNeeded,
+        )
+    }
+
+    /// A source with no `[bandcamp]` section: catalogue and promo only.
+    pub fn without_credentials() -> BandcampSource {
+        let client = http_client(DownloadConfig::default().timeout_sec).unwrap_or_else(|error| {
+            tracing::warn!("не удалось создать HTTP-клиент Bandcamp: {error}");
+            reqwest::Client::new()
+        });
+        Self::from_parts(
+            BandcampEndpoints::production(),
+            client,
+            cache_root_default(),
+            None,
+            None,
+            AuthState::NotNeeded,
         )
     }
 
@@ -1013,6 +1165,9 @@ impl BandcampSource {
         endpoints: BandcampEndpoints,
         client: reqwest::Client,
         cache_root: PathBuf,
+        creds: Option<BandcampCredentials>,
+        lookup_hook: Option<Arc<LookupHook>>,
+        purchases: AuthState,
     ) -> BandcampSource {
         if let Err(error) = std::fs::create_dir_all(&cache_root) {
             tracing::warn!(
@@ -1024,7 +1179,95 @@ impl BandcampSource {
             endpoints,
             client,
             cache_root,
+            creds,
+            purchases: Arc::new(Mutex::new(purchases)),
+            lookup_hook,
         }
+    }
+
+    /// Current purchase state; pure, no I/O. `NotNeeded` without a cookie.
+    pub fn purchase_state(&self) -> AuthState {
+        *lock(&self.purchases)
+    }
+
+    /// Looks the album up in the fan collection; never returns an error.
+    ///
+    /// A stale or empty cookie, a transport failure and a body that is not the
+    /// collection all collapse into `Ok(vec![])` with the purchase state set to
+    /// [`AuthState::Expired`], so the catalogue and promo paths never break
+    /// because of the purchase lookup.
+    pub async fn lookup_purchases(
+        &self,
+        fan_id: u64,
+        album_title: &str,
+    ) -> anyhow::Result<Vec<RedownloadEntry>> {
+        let Some(creds) = self.creds.as_ref() else {
+            *lock(&self.purchases) = AuthState::NotNeeded;
+            return Ok(Vec::new());
+        };
+        if creds.identity_cookie.is_empty() {
+            *lock(&self.purchases) = AuthState::Expired;
+            tracing::warn!("{NO_PURCHASES_MESSAGE}");
+            return Ok(Vec::new());
+        }
+        let body = match &self.lookup_hook {
+            Some(hook) => hook(fan_id, album_title),
+            None => {
+                self.lookup_http(fan_id, album_title, &creds.identity_cookie)
+                    .await
+            }
+        };
+        match body.and_then(|text| parse_search_items(&text)) {
+            Ok(entries) if !entries.is_empty() => {
+                *lock(&self.purchases) = AuthState::Ok;
+                Ok(entries)
+            }
+            Ok(_) => {
+                *lock(&self.purchases) = AuthState::Expired;
+                tracing::warn!("{NO_PURCHASES_MESSAGE}");
+                Ok(Vec::new())
+            }
+            Err(error) => {
+                tracing::debug!("коллекция Bandcamp не разобрана: {error}");
+                *lock(&self.purchases) = AuthState::Expired;
+                tracing::warn!("{NO_PURCHASES_MESSAGE}");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// The production transport: `POST .../api/fancollection/1/search_items`.
+    async fn lookup_http(
+        &self,
+        fan_id: u64,
+        album_title: &str,
+        identity_cookie: &str,
+    ) -> anyhow::Result<String> {
+        let url = format!(
+            "{}/api/fancollection/1/search_items",
+            self.endpoints.api_base
+        );
+        let response = self
+            .client
+            .post(&url)
+            .header("Cookie", format!("identity={identity_cookie}"))
+            .json(&serde_json::json!({
+                "fan_id": fan_id,
+                "search_key": album_title,
+                "search_type": "collection",
+            }))
+            .send()
+            .await
+            .with_context(|| format!("запрос не удался: {url}"))?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .with_context(|| format!("не удалось прочитать тело ответа: {url}"))?;
+        if !(200..300).contains(&status) {
+            anyhow::bail!("Bandcamp: коллекция ответила статусом {status}: {url}");
+        }
+        Ok(body)
     }
 
     /// Sends a request and returns its status with the body as text.

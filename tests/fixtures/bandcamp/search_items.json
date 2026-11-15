@@ -1,0 +1,1 @@
+{ "redownload_urls": { "a345678901": "https://bandcamp.com/download?enc=flac&fsig=abc&id=345678901&sitem_id=345678901" }, "collection_items": [ { "sale_item_type": "a", "sale_item_id": 345678901, "item_title": "Random Access Memories", "band_name": "Daft Punk" } ], "more_available": false }
