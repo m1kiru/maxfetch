@@ -8,6 +8,7 @@ pub mod library;
 pub mod matching;
 pub mod media;
 pub mod model;
+pub mod oauth;
 pub mod pipeline;
 pub mod probe;
 pub mod quality;
