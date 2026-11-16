@@ -16,7 +16,8 @@ fn the_registry_holds_every_implemented_source() {
             SourceId::Youtube,
             SourceId::Spotify,
             SourceId::Bandcamp,
-            SourceId::SoundCloud
+            SourceId::SoundCloud,
+            SourceId::Qobuz
         ]
     );
 }
@@ -26,7 +27,7 @@ fn a_disabled_source_is_still_registered_and_only_filtered_on_use() {
     let mut cfg = Config::default();
     cfg.sources.enabled = vec!["soulseek".into()];
     let sources = registry(&cfg, &Credentials::default());
-    assert_eq!(sources.len(), 5);
+    assert_eq!(sources.len(), 6);
     let ids: Vec<SourceId> = sources.iter().map(|s| s.id()).collect();
     assert_eq!(enabled_in(&ids, &cfg), vec![SourceId::Soulseek]);
     assert_eq!(enabled_in(&[], &cfg), Vec::<SourceId>::new());
@@ -40,7 +41,7 @@ fn a_disabled_source_is_still_registered_and_only_filtered_on_use() {
     // An empty enabled list means "everything enabled", in the input order.
     cfg.sources.enabled = Vec::new();
     assert_eq!(enabled_in(&ids, &cfg), ids);
-    assert_eq!(registry(&cfg, &Credentials::default()).len(), 5);
+    assert_eq!(registry(&cfg, &Credentials::default()).len(), 6);
 }
 
 #[test]
@@ -75,7 +76,19 @@ fn authorization_follows_the_credentials_file() {
         ..Credentials::default()
     };
     let sources = registry(&Config::default(), &creds);
-    assert!(sources.iter().all(|s| s.auth_state() != AuthState::Missing));
+    let soulseek = sources
+        .iter()
+        .find(|s| s.id() == SourceId::Soulseek)
+        .unwrap();
+    let spotify = sources
+        .iter()
+        .find(|s| s.id() == SourceId::Spotify)
+        .unwrap();
+    let qobuz = sources.iter().find(|s| s.id() == SourceId::Qobuz).unwrap();
+    assert_ne!(soulseek.auth_state(), AuthState::Missing);
+    assert_ne!(spotify.auth_state(), AuthState::Missing);
+    // Qobuz keeps its own section, so the other sections do not authorise it.
+    assert_eq!(qobuz.auth_state(), AuthState::Missing);
 }
 
 #[test]

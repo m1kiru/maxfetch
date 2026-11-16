@@ -207,7 +207,7 @@ fn lossless_flac(bit_depth: u8, sample_rate: u32) -> Quality {
 
 /// The request timeout used by [`QobuzSource::from_credentials`] (WD9): the
 /// same 60 s that `config::default_timeout_sec` puts in a default `config.toml`.
-const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
+pub const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
 
 /// A logged-in Qobuz session: the credential pair that produced it plus the
 /// account tier the server reported.
@@ -567,7 +567,7 @@ impl QobuzSource {
     /// [`KEY_REFRESH_COOLDOWN`] keeps a rejected pair from re-scraping on every
     /// call, and the marker is set before the second login so a double failure
     /// still arms it (WD5).
-    async fn login_with_key_refresh(
+    pub async fn login_with_key_refresh(
         &self,
         email: &str,
         password: &str,
@@ -615,6 +615,20 @@ impl QobuzSource {
             }
             Err(second) => bail!("Qobuz: ключи протухли, повторный вход не удался: {second}"),
         }
+    }
+
+    /// Logs in through [`QobuzSource::login_with_key_refresh`] and keeps the
+    /// session, so a source built for an interactive login is authorised right
+    /// away. `remember_pair` already wrote a freshly scraped pair into
+    /// `self.dir`; the caller still writes the e-mail and password.
+    pub async fn login_and_persist(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> anyhow::Result<QobuzSession> {
+        let session = self.login_with_key_refresh(email, password).await?;
+        *self.session.lock().await = Some(session.clone());
+        Ok(session)
     }
 
     async fn scrape_pair(&self) -> anyhow::Result<(String, String)> {

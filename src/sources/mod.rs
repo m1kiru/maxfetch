@@ -24,6 +24,8 @@ use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Release, SourceId};
 
 use bandcamp::BandcampSource;
+use qobuz::HttpQobuzClient;
+use qobuz::QobuzSource;
 use soulseek::SoulseekSource;
 use soundcloud::SoundCloudSource;
 use spotify::{RspotifyApi, SpotifyApi, SpotifySource, UnconfiguredApi};
@@ -107,15 +109,15 @@ pub trait Source: Send + Sync {
 
     /// Reports the source's state as one value; must not touch the network.
     ///
-    /// Defaults to the three plain accessors above with no diagnosis. A source
-    /// overrides it when its diagnosis depends on more than [`Source::detail`]
+    /// Defaults to the three plain accessors above plus [`Source::detail`]. A
+    /// source overrides it when its diagnosis depends on more than `detail`
     /// can say (for example a freshly renewed key pair).
     fn status(&self) -> SourceStatus {
         SourceStatus {
             id: self.id(),
             capabilities: self.capabilities(),
             auth: self.auth_state(),
-            detail: None,
+            detail: self.detail(),
         }
     }
 
@@ -145,11 +147,11 @@ pub trait Source: Send + Sync {
 /// The registry never filters by configuration: it answers "what exists",
 /// not "what is enabled". Selection happens in [`enabled_in`], so a
 /// registered but disabled source stays visible and does not participate
-/// in a run. The order is fixed — Soulseek, YouTube, Spotify, Bandcamp,
-/// SoundCloud — so the CLI and the TUI render a stable list. No constructor
-/// opens a socket or reads `credentials.toml`.
+/// in a run. The order is fixed — Soulseek, YouTube, Spotify, Qobuz,
+/// Bandcamp, SoundCloud — so the CLI and the TUI render a stable list. No
+/// constructor opens a socket or reads `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
-    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(5);
+    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(6);
 
     sources.push(Box::new(SoulseekSource::new(
         credentials.soulseek.clone().unwrap_or_default(),
@@ -174,28 +176,31 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
 
     sources.push(Box::new(BandcampSource::new(config, credentials)));
     sources.push(Box::new(SoundCloudSource::new(config, credentials)));
+    // Qobuz goes last: its source is always constructed, even without a
+    // `[qobuz]` section, so the user can read why it does nothing.
+    sources.push(Box::new(QobuzSource::with_dir(
+        Box::new(HttpQobuzClient::new(qobuz::DEFAULT_HTTP_TIMEOUT_SEC)),
+        credentials.qobuz.clone(),
+        &crate::config::config_dir(),
+    )));
 
     sources
 }
 
 /// One status per source, with the Russian diagnosis in `detail`.
 ///
-/// Nothing here touches the network. `detail` comes from the source itself when
-/// it has something configured to report (the `yt-dlp` path); otherwise a
-/// [`AuthState::Missing`] source gets the hint about the credentials section.
+/// Nothing here touches the network. Each source answers for itself through
+/// [`Source::status`]; the fallback hint about the credentials section is only
+/// added when the source has nothing to say and its credentials are missing.
 pub fn source_statuses(sources: &[Box<dyn Source>]) -> Vec<SourceStatus> {
     sources
         .iter()
         .map(|source| {
-            let auth = source.auth_state();
-            SourceStatus {
-                id: source.id(),
-                capabilities: source.capabilities(),
-                auth,
-                detail: source
-                    .detail()
-                    .or_else(|| credential_hint(source.id(), auth)),
+            let mut status = source.status();
+            if status.detail.is_none() {
+                status.detail = credential_hint(status.id, status.auth);
             }
+            status
         })
         .collect()
 }

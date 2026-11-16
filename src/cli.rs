@@ -958,7 +958,7 @@ async fn auth(
             for status in &statuses {
                 session.human(&describe_status(status))?;
             }
-            session.human("вход для soulseek, youtube и spotify появится в следующем этапе")?;
+            session.human("вход для soulseek и youtube появится в следующем этапе")?;
             Ok(())
         }
     }

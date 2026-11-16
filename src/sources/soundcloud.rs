@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 use crate::config::{Config, Credentials, SoundCloudCredentials};
 use crate::fetch::{ProgressSink, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
+use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 use crate::youtube::run_json;
 
 /// The one `client_id` pattern shared by the scraper and its documentation.
@@ -1081,6 +1081,22 @@ impl Source for SoundCloudSource {
         AuthState::NotNeeded
     }
 
+    /// SoundCloud needs no login either, but the token decides whether the
+    /// lossless originals are reachable, so the line says which mode it is in.
+    fn status(&self) -> SourceStatus {
+        let detail = if self.oauth_token.is_empty() {
+            "только AAC 160k: нет oauth_token"
+        } else {
+            "оригинал доступен"
+        };
+        SourceStatus {
+            id: SourceId::SoundCloud,
+            capabilities: self.capabilities(),
+            auth: self.auth_state(),
+            detail: Some(detail.to_string()),
+        }
+    }
+
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
         self.fetch_query(q).await
     }
@@ -1117,6 +1133,12 @@ impl Source for SoundCloudSource {
         let Locator::SoundCloud { track_id, format } = &candidate.locator else {
             anyhow::bail!("soundcloud: локатор не принадлежит этому источнику");
         };
+        // The original has its own path: it resolves through `yt-dlp -J`, gates
+        // on the OAuth token and probes the file, so it must not fall through
+        // to the lossy preset below.
+        if matches!(format, SoundCloudFormat::Original) {
+            return self.download_original(candidate, dest, sink).await;
+        }
         // The candidate carries only the locator format (WD7); `M3u8` is the
         // stage 2 slot and is never produced here.
         let preset = match format {

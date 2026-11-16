@@ -20,7 +20,7 @@ use crate::config::SpotifyCredentials;
 use crate::fetch::ProgressSink;
 use crate::matching::match_key;
 use crate::model::{Candidate, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
+use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 
 /// The one seam between the source and Spotify: one object-safe trait, two
 /// implementations.
@@ -74,6 +74,16 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
 }
 
+/// A refreshed token: the rotated credentials plus the bearer they unlock.
+///
+/// The access token is only valid for an hour, so it lives beside the
+/// credentials rather than inside them: `credentials.toml` never stores it.
+#[derive(Clone, Debug)]
+pub struct RefreshedToken {
+    pub creds: SpotifyCredentials,
+    pub access_token: String,
+}
+
 /// The pure refresh: rotates `refresh_token` when the response carries one.
 ///
 /// `exchange` receives the endpoint and the already encoded form body, so the
@@ -82,7 +92,7 @@ pub fn apply_refresh(
     base_url: &str,
     creds: &SpotifyCredentials,
     exchange: impl FnOnce(&str, &str) -> anyhow::Result<TokenResponse>,
-) -> anyhow::Result<SpotifyCredentials> {
+) -> anyhow::Result<RefreshedToken> {
     let body = crate::oauth::form_body(&[
         ("grant_type", "refresh_token"),
         ("refresh_token", creds.refresh_token.as_str()),
@@ -94,9 +104,12 @@ pub fn apply_refresh(
         .refresh_token
         .filter(|token| !token.is_empty())
         .unwrap_or_else(|| creds.refresh_token.clone());
-    Ok(SpotifyCredentials {
-        refresh_token: rotated,
-        ..creds.clone()
+    Ok(RefreshedToken {
+        creds: SpotifyCredentials {
+            refresh_token: rotated,
+            ..creds.clone()
+        },
+        access_token: response.access_token,
     })
 }
 
@@ -213,12 +226,12 @@ impl SpotifyApi for UnconfiguredApi {
     }
 }
 
-/// The refresh seam: given the credentials, return the rotated pair.
+/// The refresh seam: given the credentials, return the rotated pair and the
+/// bearer they unlock.
 ///
 /// Synchronous by design (the production hook bridges its HTTP call itself),
 /// so the source never holds a lock across an `await`.
-pub type RefreshHook =
-    dyn Fn(&SpotifyCredentials) -> anyhow::Result<SpotifyCredentials> + Send + Sync;
+pub type RefreshHook = dyn Fn(&SpotifyCredentials) -> anyhow::Result<RefreshedToken> + Send + Sync;
 
 /// Spotify as a metadata-only catalogue; see [`Source`] for its behaviour.
 #[derive(Clone)]
@@ -338,6 +351,24 @@ impl SpotifySource {
         }
     }
 
+    /// The test constructor: a fixed base URL, a pre-issued token and a hook.
+    pub fn with_api_base_and_hook(
+        creds: SpotifyCredentials,
+        api_base: &str,
+        access_token: &str,
+        hook: Box<RefreshHook>,
+    ) -> SpotifySource {
+        SpotifySource {
+            api: api_for(&creds),
+            creds: Arc::new(Mutex::new(creds)),
+            reauth: Arc::new(Mutex::new(None)),
+            refresh_hook: Some(Arc::from(hook)),
+            api_base: api_base.to_string(),
+            access_token: Arc::new(Mutex::new(access_token.to_string())),
+            http: playlist_client(),
+        }
+    }
+
     /// `User` only while a refresh token is present and not revoked.
     pub fn mode(&self) -> SpotifyMode {
         let creds = lock(&self.creds);
@@ -350,6 +381,9 @@ impl SpotifySource {
     }
 
     /// Runs the hook once; only `invalid_grant` counts as a revocation.
+    ///
+    /// The bearer from a successful refresh replaces the one in memory, so the
+    /// retry after a `401` carries the new token rather than the stale one.
     pub async fn refresh_user_token(&self) -> anyhow::Result<SpotifyMode> {
         let snapshot = lock(&self.creds).clone();
         if snapshot.refresh_token.is_empty() {
@@ -360,8 +394,9 @@ impl SpotifySource {
         };
 
         match hook(&snapshot) {
-            Ok(updated) => {
-                *lock(&self.creds) = updated;
+            Ok(refreshed) => {
+                *lock(&self.creds) = refreshed.creds;
+                *lock(&self.access_token) = refreshed.access_token;
                 *lock(&self.reauth) = None;
                 Ok(SpotifyMode::User)
             }
@@ -400,7 +435,18 @@ impl SpotifySource {
             anyhow::bail!("{REAUTH_MESSAGE}: плейлисты Spotify требуют авторизации");
         }
         if lock(&self.access_token).is_empty() {
-            anyhow::bail!("Spotify: нет access_token Spotify: выполните вход заново");
+            // A token lives for an hour and is never written to disk, so a
+            // fresh process starts without one: refresh once instead of asking
+            // the user to log in again.
+            if self.refresh_hook.is_none() {
+                anyhow::bail!("Spotify: нет access_token Spotify: выполните вход заново");
+            }
+            if self.refresh_user_token().await? != SpotifyMode::User {
+                anyhow::bail!("{REAUTH_MESSAGE}: плейлисты Spotify требуют авторизации");
+            }
+            if lock(&self.access_token).is_empty() {
+                anyhow::bail!("Spotify: нет access_token Spotify: выполните вход заново");
+            }
         }
 
         let mut items = Vec::new();
@@ -580,7 +626,7 @@ fn release_from_playlist_item(item: PlaylistItem) -> Release {
 /// `block_in_place` exactly like [`RspotifyApi::block`], which keeps the
 /// multi-thread runtime requirement in one place. The response body is part of
 /// the error, so an `invalid_grant` stays recognisable upstream.
-fn http_refresh_hook(creds: &SpotifyCredentials) -> anyhow::Result<SpotifyCredentials> {
+fn http_refresh_hook(creds: &SpotifyCredentials) -> anyhow::Result<RefreshedToken> {
     apply_refresh(crate::auth::SPOTIFY_TOKEN_ENDPOINT, creds, |url, body| {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -657,6 +703,25 @@ impl Source for SpotifySource {
             AuthState::Missing
         } else {
             AuthState::Ok
+        }
+    }
+
+    /// Says what Spotify can do here: the whole catalogue needs the client
+    /// pair, and a refused user token costs the playlists alone.
+    fn status(&self) -> SourceStatus {
+        let auth = self.auth_state();
+        let detail = if self.reauth_hint().is_some() {
+            Some(REAUTH_MESSAGE.to_string())
+        } else if auth == AuthState::Missing {
+            Some("нет авторизации: только поиск и метаданные".to_string())
+        } else {
+            None
+        };
+        SourceStatus {
+            id: SourceId::Spotify,
+            capabilities: self.capabilities(),
+            auth,
+            detail,
         }
     }
 

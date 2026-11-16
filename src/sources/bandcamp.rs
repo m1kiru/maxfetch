@@ -25,7 +25,7 @@ use crate::fetch::{ProgressSink, download_to_file, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::probe::probe;
 use crate::quality::compare_quality;
-use crate::sources::{AuthState, Capabilities, Query, Source};
+use crate::sources::{AuthState, Capabilities, Query, Source, SourceStatus};
 
 /// Which kind of tralbum page a Bandcamp id pair describes.
 ///
@@ -1559,6 +1559,16 @@ impl BandcampSource {
         *lock(&self.purchases)
     }
 
+    /// Whether a non-empty identity cookie was configured.
+    ///
+    /// The catalogue works without it, so this only decides what the status
+    /// line promises about purchases.
+    pub fn has_cookie(&self) -> bool {
+        self.creds
+            .as_ref()
+            .is_some_and(|creds| !creds.identity_cookie.is_empty())
+    }
+
     /// Looks the album up in the fan collection; never returns an error.
     ///
     /// A stale or empty cookie, a transport failure and a body that is not the
@@ -2125,6 +2135,27 @@ impl Source for BandcampSource {
 
     fn auth_state(&self) -> AuthState {
         AuthState::NotNeeded
+    }
+
+    /// Bandcamp needs no login, but the purchases path is worth a sentence: the
+    /// catalogue always works, while a missing or stale cookie only costs the
+    /// fan collection.
+    fn status(&self) -> SourceStatus {
+        let detail = if !self.has_cookie() {
+            Some("нет авторизации".to_string())
+        } else {
+            match self.purchase_state() {
+                AuthState::Expired => Some(NO_PURCHASES_MESSAGE.to_string()),
+                AuthState::Ok => Some("покупки доступны".to_string()),
+                _ => Some("покупки не проверялись".to_string()),
+            }
+        };
+        SourceStatus {
+            id: SourceId::Bandcamp,
+            capabilities: self.capabilities(),
+            auth: self.auth_state(),
+            detail,
+        }
     }
 
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {

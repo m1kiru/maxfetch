@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::config::{self, Credentials};
+use crate::config::{self, BandcampCredentials, Credentials};
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
+use crate::sources::qobuz::{DEFAULT_HTTP_TIMEOUT_SEC, HttpQobuzClient, QobuzClient, QobuzSource};
 use crate::sources::spotify::TokenResponse;
 use crate::sources::{AuthState, Capabilities, SourceStatus};
 
@@ -109,12 +110,16 @@ pub fn last_login_url() -> Option<String> {
 }
 
 /// Per-call overrides; `Default` is production behaviour.
+///
+/// `input` is the seam a test uses instead of stdin: an empty vector means
+/// "read from the terminal", which is what every real login does.
 #[derive(Clone, Debug)]
 pub struct LoginOptions {
     pub dir: PathBuf,
     pub token_endpoint: Option<String>,
     pub auth_endpoint: Option<String>,
     pub port_range: std::ops::RangeInclusive<u16>,
+    pub input: Vec<String>,
 }
 
 impl Default for LoginOptions {
@@ -124,9 +129,20 @@ impl Default for LoginOptions {
             token_endpoint: None,
             auth_endpoint: None,
             port_range: 42424..=42427,
+            input: Vec::new(),
         }
     }
 }
+
+/// What a Bandcamp login asks for, in one place so the CLI and the test agree.
+pub const BANDCAMP_LOGIN_HINT: &str =
+    "вставьте cookie identity из браузера: он даёт доступ к покупкам";
+
+/// What a SoundCloud login asks for, in one place so the CLI and the test agree.
+pub const SOUNDCLOUD_LOGIN_HINT: &str = "вставьте oauth_token из приложения SoundCloud";
+
+/// What a Qobuz login asks for, in one place so the CLI and the test agree.
+pub const QOBUZ_LOGIN_HINT: &str = "нужны e-mail и пароль Qobuz: ключи приложения подтянутся сами";
 
 /// Every source this build knows, in the order of [`SourceId::as_str`].
 const ALL: [SourceId; 9] = [
@@ -268,45 +284,115 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
     }
 }
 
-/// Explains why `source` cannot log in yet, or `None` when the generic
-/// "not implemented" error applies.
+/// What the interactive login of each Stage 2 source asks for.
 ///
-/// The Stage 1b sources work without an account; their real login flows are
-/// deferred to Stage 2, so the hint says so in Russian, like every CLI line.
+/// The Stage 1b sources work without an account, so these are prompts for the
+/// optional extras: the Bandcamp purchases cookie, the SoundCloud OAuth token
+/// and the Qobuz e-mail/password pair. The text is Russian, like every CLI line.
+/// `None` means the source has no interactive flow at all.
 pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
     match source {
-        "bandcamp" => {
-            Some("вход в Bandcamp появится в этапе 2: в этапе 1б доступно только бесплатное промо")
-        }
-        "soundcloud" => {
-            Some("вход в SoundCloud появится в этапе 2: без него доступен только AAC 160k")
-        }
+        "bandcamp" => Some(BANDCAMP_LOGIN_HINT),
+        "soundcloud" => Some(SOUNDCLOUD_LOGIN_HINT),
+        "qobuz" => Some(QOBUZ_LOGIN_HINT),
         _ => None,
     }
 }
 
 /// Performs the interactive login of `source` and stores the result.
 ///
-/// The Stage 1b sources answer with a Russian hint about Stage 2; Spotify runs
-/// the PKCE loopback flow; everything else still fails with the "not
-/// implemented" error until its stage plan fills in the real flow.
+/// Bandcamp, SoundCloud and Qobuz read one or two lines and write
+/// `credentials.toml`; Spotify runs the PKCE loopback flow; everything else
+/// still fails with the "not implemented" error until its stage plan fills in
+/// the real flow.
 pub async fn login(source: &str, credentials: &mut Credentials) -> Result<()> {
     login_with(source, credentials, LoginOptions::default()).await
 }
 
-/// [`login`] with the endpoints and directories a test needs to move.
+/// [`login`] with the endpoints, directories and input a test needs to move.
 pub async fn login_with(
     source: &str,
     credentials: &mut Credentials,
-    options: LoginOptions,
+    mut options: LoginOptions,
 ) -> Result<()> {
-    if let Some(hint) = stage1b_login_hint(source) {
-        anyhow::bail!(hint);
+    match source {
+        "bandcamp" => {
+            let cookie = next_line(&mut options.input, BANDCAMP_LOGIN_HINT)?;
+            if cookie.is_empty() {
+                anyhow::bail!(BANDCAMP_LOGIN_HINT);
+            }
+            credentials.bandcamp = Some(BandcampCredentials {
+                identity_cookie: cookie,
+            });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
+        "soundcloud" => {
+            let token = next_line(&mut options.input, SOUNDCLOUD_LOGIN_HINT)?;
+            if token.is_empty() {
+                // An empty token is the Stage 1b mode, not an error: leave the
+                // section alone so a stray Enter cannot erase a working login.
+                return Ok(());
+            }
+            let section = credentials.soundcloud.get_or_insert_with(Default::default);
+            section.oauth_token = token;
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
+        "qobuz" => {
+            login_qobuz_with(
+                Box::new(HttpQobuzClient::new(DEFAULT_HTTP_TIMEOUT_SEC)),
+                credentials,
+                options,
+            )
+            .await
+        }
+        "spotify" => login_spotify(credentials, options).await,
+        _ => anyhow::bail!("login for {source} is not implemented in the core build"),
     }
-    if source == "spotify" {
-        return login_spotify(credentials, options).await;
+}
+
+/// The Qobuz login, with the client injected so a test answers instead of HTTP.
+///
+/// The app pair is scraped by [`QobuzSource::login_with_key_refresh`]; this
+/// function only collects the e-mail and password and writes the section.
+pub async fn login_qobuz_with(
+    client: Box<dyn QobuzClient>,
+    credentials: &mut Credentials,
+    mut options: LoginOptions,
+) -> Result<()> {
+    let email = next_line(&mut options.input, "Qobuz e-mail: ")?;
+    let password = next_line(&mut options.input, "Qobuz password: ")?;
+    if email.is_empty() || password.is_empty() {
+        anyhow::bail!(QOBUZ_LOGIN_HINT);
     }
-    anyhow::bail!("login for {source} is not implemented in the core build")
+
+    let section = credentials.qobuz.clone().unwrap_or_default();
+    let source = QobuzSource::with_dir(client, Some(section.clone()), &options.dir);
+    let session = source
+        .login_and_persist(&email, &password)
+        .await
+        .map_err(|error| anyhow::anyhow!("{QOBUZ_LOGIN_HINT}: {error}"))?;
+
+    let stored = credentials.qobuz.get_or_insert_with(Default::default);
+    stored.email = email;
+    stored.password = password;
+    stored.app_id = session.app_id;
+    stored.app_secret = session.app_secret;
+    credentials.save_to(&options.dir)?;
+    Ok(())
+}
+
+/// One answer for a prompt: the queued line when a test supplied one, else the
+/// terminal. Trims the trailing newline so a pasted value is usable as is.
+fn next_line(input: &mut Vec<String>, prompt: &str) -> Result<String> {
+    if !input.is_empty() {
+        return Ok(input.remove(0).trim().to_string());
+    }
+    println!("{prompt}");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
 }
 
 /// The PKCE loopback flow: authorise in the browser, then exchange the code.

@@ -1,10 +1,25 @@
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use maxfetch::config::SoundCloudCredentials;
-use maxfetch::fetch::NoopSink;
+use maxfetch::fetch::{NoopSink, ProgressSink};
 use maxfetch::model::{Container, Locator, Quality, Release, SourceId};
 use maxfetch::quality::rank_candidates;
 use maxfetch::sources::Source;
+
+/// Counts `on_finished` calls so a double report is visible.
+struct CountingSink {
+    finished: Arc<AtomicUsize>,
+}
+
+impl ProgressSink for CountingSink {
+    fn on_progress(&self, _transferred: u64, _total: Option<u64>) {}
+
+    fn on_finished(&self, _transferred: u64) {
+        self.finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
 use maxfetch::sources::soundcloud::{
     SoundCloudFormat, SoundCloudSource, parse_track, parse_ytdlp_json,
 };
@@ -173,4 +188,37 @@ async fn an_empty_oauth_token_is_treated_as_no_token() {
         .await
         .unwrap_err();
     assert!(format!("{err}").contains("только с авторизацией"));
+}
+
+#[tokio::test]
+async fn an_original_locator_downloads_through_the_oauth_path() {
+    // D4: an `Original` locator reaching `Source::download` must take the
+    // authenticated yt-dlp path, not the `bestaudio` preset without OAuth.
+    let finished = Arc::new(AtomicUsize::new(0));
+    let sink = CountingSink {
+        finished: finished.clone(),
+    };
+    let src = SoundCloudSource::with_ytdlp(
+        SoundCloudCredentials {
+            client_id: "cid".into(),
+            oauth_token: "tok".into(),
+        },
+        fake_ytdlp(),
+    );
+    let orig = src
+        .original_download("https://soundcloud.com/test-artist/ambient-one")
+        .await
+        .unwrap();
+    let cand = src.original_candidate(&release(), &orig);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    src.download(&cand, &dest, &sink).await.unwrap();
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        1,
+        "the download reports finished exactly once"
+    );
+    let probed = maxfetch::probe::probe(&dest).unwrap();
+    assert!(probed.container.is_lossless());
+    assert_eq!(probed.sample_rate, Some(44100));
 }

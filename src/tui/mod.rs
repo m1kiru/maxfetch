@@ -29,7 +29,7 @@ use crate::fetch::NoopSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::Pipeline;
-use crate::sources::{self, Query, SourceStatus};
+use crate::sources::{self, AuthState, Query, SourceStatus};
 
 /// How many log lines the in-memory journal keeps.
 const LOG_LIMIT: usize = 500;
@@ -217,6 +217,39 @@ impl App {
             .iter()
             .map(crate::auth::describe_status)
             .collect()
+    }
+
+    /// Replaces the status list, keeping the caller's order.
+    pub fn set_statuses(&mut self, statuses: Vec<SourceStatus>) {
+        self.status = statuses;
+    }
+
+    /// One honest line per source: what it can do here, and what it cannot.
+    pub fn status_lines(&self) -> Vec<String> {
+        self.status
+            .iter()
+            .map(|status| self.render_status_line(status.clone()))
+            .collect()
+    }
+
+    /// Renders one status as `"<id> — <text>"`.
+    ///
+    /// The text prefers the source's own diagnosis. A detail that names a
+    /// network failure is translated, because the resolver message is not
+    /// something a user can act on; a missing credential with nothing else to
+    /// say becomes "нет авторизации"; and a source that simply works says so
+    /// rather than showing an empty line.
+    pub fn render_status_line(&self, status: SourceStatus) -> String {
+        let text = match status.detail.as_deref() {
+            Some(detail) if detail.contains("не резолвится") => {
+                "недоступен по сети".to_string()
+            }
+            Some(detail) => detail.to_string(),
+            None if status.auth == AuthState::Missing => "нет авторизации".to_string(),
+            None if status.auth == AuthState::Expired => "ключ протух".to_string(),
+            None => "доступен".to_string(),
+        };
+        format!("{} — {text}", status.id.as_str())
     }
 
     /// `UNTAGGED` for a delivered YouTube file that kept its sidecar, `LOSSY`
