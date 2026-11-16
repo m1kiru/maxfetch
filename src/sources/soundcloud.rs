@@ -618,6 +618,76 @@ pub fn parse_ytdlp_ids(json: &str) -> Vec<u64> {
     ids
 }
 
+/// The original file `yt-dlp -J` reported for a track.
+///
+/// Only OAuth-authorized `yt-dlp` runs report `original`; an anonymous run
+/// sees the lossy AAC transcodes only (§8.9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OriginalDownload {
+    pub url: String,
+    pub ext: String,
+    pub format_id: String,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub lossless: bool,
+}
+
+/// The lossless containers `yt-dlp` can report for an original; `m4a` is not
+/// one of them ([`Container::M4aAac`] is lossy).
+const ORIGINAL_LOSSLESS_EXTS: [&str; 4] = ["flac", "wav", "aiff", "alac"];
+
+/// Parses one `yt-dlp -J` body for a track's original file (`§8.9`).
+///
+/// `url`, `ext` and `format_id` are mandatory; `abr`, `asr`, `audio_bitdepth`
+/// and `vcodec` are optional and degrade to `None`/`false`. The result is
+/// lossless only for a lossless extension with `vcodec == "none"`, and a
+/// lossless parse never carries a bitrate, because a bitrate does not describe
+/// a lossless stream.
+pub fn parse_ytdlp_json(json: &str) -> anyhow::Result<OriginalDownload> {
+    let value: Value = serde_json::from_str(json)?;
+
+    fn required_str(value: &Value, field: &str) -> anyhow::Result<String> {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("yt-dlp не сообщил поле {field} для оригинала"))
+    }
+
+    let url = required_str(&value, "url")?;
+    let ext = required_str(&value, "ext")?;
+    let format_id = required_str(&value, "format_id")?;
+    let bitrate_kbps = value
+        .get("abr")
+        .and_then(Value::as_f64)
+        .map(|abr| abr.round() as u32);
+    let sample_rate = value
+        .get("asr")
+        .and_then(Value::as_u64)
+        .and_then(|asr| u32::try_from(asr).ok());
+    let bit_depth = value
+        .get("audio_bitdepth")
+        .and_then(Value::as_u64)
+        .and_then(|depth| u8::try_from(depth).ok());
+    let vcodec = value.get("vcodec").and_then(Value::as_str);
+
+    let lossless = ORIGINAL_LOSSLESS_EXTS
+        .iter()
+        .any(|lossless_ext| ext.eq_ignore_ascii_case(lossless_ext))
+        && vcodec == Some("none");
+
+    Ok(OriginalDownload {
+        url,
+        ext,
+        format_id,
+        bitrate_kbps: if lossless { None } else { bitrate_kbps },
+        sample_rate,
+        bit_depth,
+        lossless,
+    })
+}
+
 /// The live SoundCloud source: a scraped, credentials-cached `client_id` with
 /// exactly one re-scrape retry on 401/403, the `GET /tracks/{id}` catalog and
 /// `yt-dlp` for everything the plain API cannot answer (search, sets,
@@ -698,6 +768,169 @@ impl SoundCloudSource {
             oauth_token: String::new(),
             profile: Mutex::new(None),
         }
+    }
+
+    /// A source with `creds` as its OAuth token source and an explicit
+    /// `yt-dlp` binary: production endpoints, and no HTTP I/O until
+    /// [`SoundCloudSource::api_get`] or a `Source` method is called.
+    ///
+    /// The `client_id` is still scraped lazily, exactly as in [`Self::new`].
+    pub fn with_ytdlp(creds: SoundCloudCredentials, yt_dlp_path: String) -> SoundCloudSource {
+        SoundCloudSource {
+            endpoints: SoundCloudEndpoints::production(),
+            client: reqwest::Client::new(),
+            credentials_dir: crate::config::config_dir(),
+            yt_dlp_path,
+            oauth_token: creds.oauth_token,
+            profile: Mutex::new(None),
+        }
+    }
+
+    /// A source with no OAuth token and no API client setup: the only thing it
+    /// would ever spawn is `yt-dlp`, and every OAuth path bails first.
+    pub fn without_credentials() -> SoundCloudSource {
+        Self::with_ytdlp(SoundCloudCredentials::default(), "yt-dlp".to_string())
+    }
+
+    /// The `Release` of `track`; delegates to the one converter
+    /// [`SoundCloudTrack::release_from_track`].
+    pub fn release_from_track(&self, track: &SoundCloudTrack) -> Release {
+        track.release_from_track()
+    }
+
+    /// The original file `yt-dlp` reports for `track_url` (OAuth only, §8.9).
+    ///
+    /// Without a token this bails before spawning anything: an anonymous
+    /// `yt-dlp` run only ever sees the lossy AAC transcodes.
+    pub async fn original_download(&self, track_url: &str) -> anyhow::Result<OriginalDownload> {
+        if self.oauth_token.is_empty() {
+            anyhow::bail!("оригинальный файл доступен только с авторизацией SoundCloud");
+        }
+        let output = tokio::process::Command::new(&self.yt_dlp_path)
+            .args([
+                "-J",
+                "--no-playlist",
+                "--username",
+                "oauth",
+                "--password",
+                &self.oauth_token,
+                track_url,
+            ])
+            .output()
+            .await
+            .with_context(|| format!("не удалось запустить yt-dlp: {}", self.yt_dlp_path))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("yt-dlp не смог получить оригинал: {}", stderr.trim());
+        }
+        parse_ytdlp_json(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// The candidate for `original`: lossless when the parse says so, lossy
+    /// with its bitrate otherwise. The locator keeps the track distinguishable
+    /// from the AAC transcode that shares its `track_id`.
+    pub fn original_candidate(&self, release: &Release, original: &OriginalDownload) -> Candidate {
+        let container = Container::from_ext(&original.ext).unwrap_or(Container::Mp3);
+        let quality = if original.lossless {
+            Quality {
+                lossless: true,
+                container,
+                bit_depth: original.bit_depth,
+                sample_rate: original.sample_rate,
+                bitrate_kbps: None,
+            }
+        } else {
+            Quality {
+                lossless: false,
+                container,
+                bit_depth: None,
+                sample_rate: original.sample_rate,
+                bitrate_kbps: original.bitrate_kbps,
+            }
+        };
+        Candidate {
+            source: SourceId::SoundCloud,
+            release: release.clone(),
+            quality,
+            // SoundCloud does not advertise a size before the transfer.
+            size_bytes: None,
+            locator: Locator::SoundCloud {
+                track_id: release.source_item_id.clone(),
+                format: SoundCloudFormat::Original,
+            },
+        }
+    }
+
+    /// The stage 1b `aac_160k` HLS transcode as a lossy candidate.
+    ///
+    /// Always `Some`: every public track carries `aac_160k` (§8.9), and a
+    /// `Release` does not hold `transcodings`, so absence cannot be proven
+    /// without an HTTP call. The `Option` is kept for the planned signature.
+    pub fn aac_candidate(&self, release: &Release) -> Option<Candidate> {
+        Some(Candidate {
+            source: SourceId::SoundCloud,
+            release: release.clone(),
+            quality: AudioFormat::LossyAac { bitrate_kbps: 160 }.quality(),
+            size_bytes: None,
+            locator: Locator::SoundCloud {
+                track_id: release.source_item_id.clone(),
+                format: SoundCloudFormat::Aac160,
+            },
+        })
+    }
+
+    /// Downloads and probes `candidate`'s original into `dest` (§7.5).
+    ///
+    /// The file only counts once [`probe`] confirms it: a probe failure
+    /// removes `dest` and returns the probe error, and [`ProgressSink::on_finished`]
+    /// is called exactly once, after the probe passed.
+    pub async fn download_original(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        let Locator::SoundCloud {
+            track_id,
+            format: SoundCloudFormat::Original,
+        } = &candidate.locator
+        else {
+            anyhow::bail!("soundcloud: кандидат не является оригиналом");
+        };
+        if self.oauth_token.is_empty() {
+            anyhow::bail!("оригинальный файл доступен только с авторизацией SoundCloud");
+        }
+        // `yt-dlp -J` accepts `api.soundcloud.com/tracks/{id}` as a track input,
+        // and the locator carries nothing but the id (no permalink).
+        let track_url = format!("https://api.soundcloud.com/tracks/{track_id}");
+        let original = self.original_download(&track_url).await?;
+        let dest_str = dest.to_string_lossy().into_owned();
+        let output = tokio::process::Command::new(&self.yt_dlp_path)
+            .args([
+                "-f",
+                &original.format_id,
+                "-o",
+                &dest_str,
+                "--no-playlist",
+                "--username",
+                "oauth",
+                "--password",
+                &self.oauth_token,
+                &original.url,
+            ])
+            .output()
+            .await
+            .with_context(|| format!("не удалось запустить yt-dlp: {}", self.yt_dlp_path))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("yt-dlp не смог скачать оригинал: {}", stderr.trim());
+        }
+        if let Err(error) = crate::probe::probe(dest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(error);
+        }
+        sink.on_finished(std::fs::metadata(dest)?.len());
+        Ok(())
     }
 
     /// One `GET {api_base}{path}?client_id=...` call: the only place this
