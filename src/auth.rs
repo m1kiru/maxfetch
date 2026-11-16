@@ -1,7 +1,9 @@
 //! Per-source authorisation status and the login flows.
 //!
-//! Only Spotify has a real flow (PKCE over a loopback redirect); the other
-//! sources answer with a hint or the "not implemented" error.
+//! Spotify runs the PKCE flow over a loopback redirect; Bandcamp takes the
+//! purchases cookie, SoundCloud an OAuth token and Qobuz an e-mail/password
+//! pair that it trades for an app key. The remaining sources answer with a
+//! hint or the "not implemented" error.
 
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -361,8 +363,8 @@ pub async fn login_qobuz_with(
     credentials: &mut Credentials,
     mut options: LoginOptions,
 ) -> Result<()> {
-    let email = next_line(&mut options.input, "Qobuz e-mail: ")?;
-    let password = next_line(&mut options.input, "Qobuz password: ")?;
+    let email = next_line(&mut options.input, "укажите e-mail Qobuz: ")?;
+    let password = next_line(&mut options.input, "укажите пароль Qobuz: ")?;
     if email.is_empty() || password.is_empty() {
         anyhow::bail!(QOBUZ_LOGIN_HINT);
     }
@@ -389,7 +391,7 @@ fn next_line(input: &mut Vec<String>, prompt: &str) -> Result<String> {
     if !input.is_empty() {
         return Ok(input.remove(0).trim().to_string());
     }
-    println!("{prompt}");
+    tracing::info!("{prompt}");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_string())

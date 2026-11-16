@@ -1144,7 +1144,10 @@ impl Source for SoundCloudSource {
         let preset = match format {
             SoundCloudFormat::Aac160 => "hls_aac_160k",
             SoundCloudFormat::Aac96 => "hls_aac_96k",
-            SoundCloudFormat::Original => "bestaudio",
+            // `Original` returned above through `download_original`.
+            SoundCloudFormat::Original => {
+                unreachable!("soundcloud: Original уходит в download_original")
+            }
             SoundCloudFormat::M3u8 => anyhow::bail!("soundcloud: HLS-плейлист появится в этапе 2"),
         };
         // The permalink is not part of the locator (WD8): refetch the track.

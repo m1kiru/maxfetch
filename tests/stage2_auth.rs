@@ -193,8 +193,8 @@ async fn a_qobuz_login_without_a_pair_reports_the_missing_credentials() {
     assert!(format!("{err}").contains(QOBUZ_LOGIN_HINT), "{err}");
 }
 
-#[test]
-fn bandcamp_and_soundcloud_status_details_name_the_limit() {
+#[tokio::test]
+async fn bandcamp_and_soundcloud_status_details_name_the_limit() {
     let bandcamp = BandcampSource::without_credentials();
     assert_eq!(bandcamp.status().detail.as_deref(), Some("нет авторизации"));
     assert_eq!(bandcamp.auth_state(), AuthState::NotNeeded);
@@ -213,7 +213,21 @@ fn bandcamp_and_soundcloud_status_details_name_the_limit() {
         with_cookie.status().detail.as_deref(),
         Some("покупки доступны")
     );
-    assert_eq!(NO_PURCHASES_MESSAGE, "нет доступа к покупкам");
+
+    // An empty collection flips the state to `Expired`, and the status line
+    // must say the purchases are gone rather than reusing the Ok wording.
+    let stale = BandcampSource::with_lookups(
+        BandcampCredentials {
+            identity_cookie: "expired".into(),
+        },
+        Box::new(|_fan, _title| Ok(fixture("bandcamp/empty_collection.json"))),
+    );
+    stale
+        .lookup_purchases(8453211, "Random Access Memories")
+        .await
+        .unwrap();
+    assert_eq!(stale.purchase_state(), AuthState::Expired);
+    assert_eq!(stale.status().detail.as_deref(), Some(NO_PURCHASES_MESSAGE));
 
     let cloud = SoundCloudSource::without_credentials();
     assert_eq!(

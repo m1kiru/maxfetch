@@ -147,8 +147,8 @@ pub trait Source: Send + Sync {
 /// The registry never filters by configuration: it answers "what exists",
 /// not "what is enabled". Selection happens in [`enabled_in`], so a
 /// registered but disabled source stays visible and does not participate
-/// in a run. The order is fixed — Soulseek, YouTube, Spotify, Qobuz,
-/// Bandcamp, SoundCloud — so the CLI and the TUI render a stable list. No
+/// in a run. The order is fixed — Soulseek, YouTube, Spotify, Bandcamp,
+/// SoundCloud, Qobuz — so the CLI and the TUI render a stable list. No
 /// constructor opens a socket or reads `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
     let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(6);
