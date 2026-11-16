@@ -5,6 +5,7 @@
 //! pair that it trades for an app key. The remaining sources answer with a
 //! hint or the "not implemented" error.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -391,7 +392,11 @@ fn next_line(input: &mut Vec<String>, prompt: &str) -> Result<String> {
     if !input.is_empty() {
         return Ok(input.remove(0).trim().to_string());
     }
-    tracing::info!("{prompt}");
+    // The prompt is the only cue that stdin is about to be read, so it goes to
+    // stdout and is flushed before the read: no tracing subscriber is installed
+    // in this binary, so a log line here would leave the login hanging silently.
+    print!("{prompt}");
+    std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_string())

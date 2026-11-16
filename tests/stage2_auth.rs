@@ -200,6 +200,7 @@ async fn bandcamp_and_soundcloud_status_details_name_the_limit() {
     assert_eq!(bandcamp.auth_state(), AuthState::NotNeeded);
 
     // A cookie marks purchases available; NO_PURCHASES_MESSAGE marks the limit.
+    assert_eq!(NO_PURCHASES_MESSAGE, "нет доступа к покупкам");
     let with_cookie = BandcampSource::new(
         &Config::default(),
         &Credentials {
