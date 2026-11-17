@@ -79,6 +79,41 @@ async fn undecryptable_stream_reports_decryption_and_writes_nothing() {
     assert_eq!(source.auth_state(), AuthState::Ok);
 }
 
+// Review round 1: a failure after the payload is on disk must not leave the
+// `.part` behind either.
+#[tokio::test]
+async fn a_failed_rename_leaves_no_partial_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.mp3");
+    // A non-empty directory at `dest` makes `rename(2)` fail, while the
+    // `.part` sits next to it in a writable directory and is written in full.
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("keep"), b"x").unwrap();
+    let source = DeezerSource::new(DeezerCredentials {
+        arl: "FIXTURE_ARL".into(),
+        secret: Some("FIXTURE_SECRET".into()),
+    });
+    let err = source
+        .download_fixture(
+            &fixture("encrypted_track.bin"),
+            &[0x11; 16],
+            &[0u8; 8],
+            &dest,
+        )
+        .await
+        .unwrap_err();
+    let text = format!("{err}");
+    assert!(text.contains("переименовать"), "{text}");
+    let part = dest.with_extension("part");
+    assert!(!part.exists(), "остался {}", part.display());
+    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["out.mp3".to_string()], "{names:?}");
+}
+
 // Review Focus 4, second half: the fetch itself is rejected by Deezer's arl check.
 #[tokio::test]
 async fn rejected_arl_during_download_says_authorization_not_decryption() {

@@ -71,10 +71,8 @@ pub fn detail_for_tier(hifi: bool) -> Option<String> {
     }
 }
 
-/// The Deezer source: catalogue reads plus the `arl` state machine.
-///
-/// Deliberately not a `Source` yet — the trait requires `download`, and
-/// Deezer's download only becomes meaningful with the decryption path.
+/// The Deezer source: catalogue reads, the `arl` state machine and the
+/// decryption-backed download.
 pub struct DeezerSource {
     credentials: DeezerCredentials,
     has_hifi: bool,
@@ -337,10 +335,12 @@ impl DeezerSource {
     /// The private write path (D6): parent directories, a `.part` next to
     /// `dest`, then one atomic rename.
     ///
-    /// Nothing is written before every refusal is ruled out, so an error
-    /// leaves neither `dest` nor the `.part` behind. A `dest` already ending
-    /// in `.part` (how the pipeline hands its temporary path) renames onto
-    /// itself, which is harmless.
+    /// Nothing is written before every refusal is ruled out, and a failure
+    /// after that point — a short write, a failed flush, a failed rename —
+    /// removes the `.part` before the error is returned, so a failed download
+    /// leaves neither `dest` nor the temporary file behind. A `dest` already
+    /// ending in `.part` (how the pipeline hands its temporary path) renames
+    /// onto itself, which is harmless.
     fn store_plaintext(&self, plaintext: &[u8], dest: &Path) -> anyhow::Result<()> {
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -350,21 +350,28 @@ impl DeezerSource {
             })?;
         }
         let part = dest.with_extension("part");
-        let mut file = std::fs::File::create(&part)
-            .with_context(|| format!("Deezer: не удалось создать {}", part.display()))?;
-        file.write_all(plaintext)
-            .with_context(|| format!("Deezer: не удалось записать {}", part.display()))?;
-        file.flush()
-            .with_context(|| format!("Deezer: не удалось сбросить {}", part.display()))?;
-        drop(file);
-        std::fs::rename(&part, dest).with_context(|| {
-            format!(
-                "Deezer: не удалось переименовать {} в {}",
-                part.display(),
-                dest.display()
-            )
-        })?;
-        Ok(())
+        let written = (|| -> anyhow::Result<()> {
+            let mut file = std::fs::File::create(&part)
+                .with_context(|| format!("Deezer: не удалось создать {}", part.display()))?;
+            file.write_all(plaintext)
+                .with_context(|| format!("Deezer: не удалось записать {}", part.display()))?;
+            file.flush()
+                .with_context(|| format!("Deezer: не удалось сбросить {}", part.display()))?;
+            drop(file);
+            std::fs::rename(&part, dest).with_context(|| {
+                format!(
+                    "Deezer: не удалось переименовать {} в {}",
+                    part.display(),
+                    dest.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if written.is_err() {
+            // Best effort: the original error is the one worth reporting.
+            let _ = std::fs::remove_file(&part);
+        }
+        written
     }
 
     /// The MP3 gate plus the write, shared by the fixture and production
