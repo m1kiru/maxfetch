@@ -153,10 +153,11 @@ pub trait Source: Send + Sync {
 /// not "what is enabled". Selection happens in [`enabled_in`], so a
 /// registered but disabled source stays visible and does not participate
 /// in a run. The order is fixed — Soulseek, YouTube, Spotify, Bandcamp,
-/// SoundCloud, Qobuz — so the CLI and the TUI render a stable list. No
-/// constructor opens a socket or reads `credentials.toml`.
+/// SoundCloud, Qobuz, Tidal, Deezer, Beatport — so the CLI and the TUI
+/// render a stable list. No constructor opens a socket or reads
+/// `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
-    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(6);
+    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(9);
 
     sources.push(Box::new(SoulseekSource::new(
         credentials.soulseek.clone().unwrap_or_default(),
@@ -187,6 +188,19 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
         Box::new(HttpQobuzClient::new(qobuz::DEFAULT_HTTP_TIMEOUT_SEC)),
         credentials.qobuz.clone(),
         &crate::config::config_dir(),
+    )));
+
+    // The stage-3 sources are always constructed, even without their section,
+    // so the user can read why they do nothing.
+    sources.push(Box::new(tidal::TidalSource::new(
+        credentials.tidal.clone().unwrap_or_default(),
+    )));
+    sources.push(Box::new(deezer::DeezerSource::new(
+        credentials.deezer.clone().unwrap_or_default(),
+    )));
+    // Beatport has no `Default`: it takes the `Option` itself.
+    sources.push(Box::new(beatport::BeatportSource::new(
+        credentials.beatport.clone(),
     )));
 
     sources

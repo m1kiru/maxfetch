@@ -200,7 +200,7 @@ pub struct QobuzCredentials {
     pub app_secret: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TidalCredentials {
     #[serde(default)]
     pub client_id: String,
@@ -208,7 +208,7 @@ pub struct TidalCredentials {
     pub client_secret: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeezerCredentials {
     #[serde(default)]
     pub arl: String,
@@ -216,7 +216,7 @@ pub struct DeezerCredentials {
     pub secret: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BeatportCredentials {
     #[serde(default)]
     pub client_id: String,

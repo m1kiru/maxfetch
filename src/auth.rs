@@ -1,9 +1,10 @@
 //! Per-source authorisation status and the login flows.
 //!
 //! Spotify runs the PKCE flow over a loopback redirect; Bandcamp takes the
-//! purchases cookie, SoundCloud an OAuth token and Qobuz an e-mail/password
-//! pair that it trades for an app key. The remaining sources answer with a
-//! hint or the "not implemented" error.
+//! purchases cookie, SoundCloud an OAuth token, Qobuz an e-mail/password
+//! pair that it trades for an app key, and the stage-3 sources read their
+//! own client pairs and cookies from the terminal. Soulseek and YouTube stay
+//! without a flow and answer with the "not implemented" error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -12,7 +13,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::config::{self, BandcampCredentials, Credentials};
+use crate::config::{
+    self, BandcampCredentials, BeatportCredentials, Credentials, DeezerCredentials,
+    TidalCredentials,
+};
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
 use crate::sources::qobuz::{DEFAULT_HTTP_TIMEOUT_SEC, HttpQobuzClient, QobuzClient, QobuzSource};
@@ -146,6 +150,18 @@ pub const SOUNDCLOUD_LOGIN_HINT: &str = "вставьте oauth_token из пр�
 
 /// What a Qobuz login asks for, in one place so the CLI and the test agree.
 pub const QOBUZ_LOGIN_HINT: &str = "нужны e-mail и пароль Qobuz: ключи приложения подтянутся сами";
+
+/// What a Tidal login asks for, in one place so the CLI and the test agree.
+pub const TIDAL_LOGIN_HINT: &str =
+    "нужны client_id и client_secret Tidal: это ваша пара из личного кабинета разработчика";
+
+/// What a Deezer login asks for, in one place so the CLI and the test agree.
+pub const DEEZER_LOGIN_HINT: &str =
+    "нужны cookie arl Deezer и секрет расшифровки: оба ваши, из браузера";
+
+/// What a Beatport login asks for, in one place so the CLI and the test agree.
+pub const BEATPORT_LOGIN_HINT: &str =
+    "нужны client_id/client_secret Beatport: это ваша пара, и логин с паролем аккаунта";
 
 /// Every source this build knows, in the order of [`SourceId::as_str`].
 const ALL: [SourceId; 9] = [
@@ -287,17 +303,20 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
     }
 }
 
-/// What the interactive login of each Stage 2 source asks for.
+/// What the interactive login of each source asks for.
 ///
-/// The Stage 1b sources work without an account, so these are prompts for the
-/// optional extras: the Bandcamp purchases cookie, the SoundCloud OAuth token
-/// and the Qobuz e-mail/password pair. The text is Russian, like every CLI line.
-/// `None` means the source has no interactive flow at all.
+/// Bandcamp, SoundCloud and Qobuz take optional extras; the stage-3 sources
+/// take their own client pairs, cookies and account lines. The text is
+/// Russian, like every CLI line. `None` means the source has no interactive
+/// flow at all (soulseek, youtube).
 pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
     match source {
         "bandcamp" => Some(BANDCAMP_LOGIN_HINT),
         "soundcloud" => Some(SOUNDCLOUD_LOGIN_HINT),
         "qobuz" => Some(QOBUZ_LOGIN_HINT),
+        "tidal" => Some(TIDAL_LOGIN_HINT),
+        "deezer" => Some(DEEZER_LOGIN_HINT),
+        "beatport" => Some(BEATPORT_LOGIN_HINT),
         _ => None,
     }
 }
@@ -305,9 +324,10 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
 /// Performs the interactive login of `source` and stores the result.
 ///
 /// Bandcamp, SoundCloud and Qobuz read one or two lines and write
-/// `credentials.toml`; Spotify runs the PKCE loopback flow; everything else
-/// still fails with the "not implemented" error until its stage plan fills in
-/// the real flow.
+/// `credentials.toml`; Spotify runs the PKCE loopback flow; Tidal, Deezer
+/// and Beatport read their own pairs and cookies from the terminal; Soulseek
+/// and YouTube still fail with the "not implemented" error until their stage
+/// plan fills in the real flow.
 pub async fn login(source: &str, credentials: &mut Credentials) -> Result<()> {
     login_with(source, credentials, LoginOptions::default()).await
 }
@@ -351,6 +371,47 @@ pub async fn login_with(
             .await
         }
         "spotify" => login_spotify(credentials, options).await,
+        "tidal" => {
+            let client_id = next_line(&mut options.input, TIDAL_LOGIN_HINT)?;
+            let client_secret = next_line(&mut options.input, TIDAL_LOGIN_HINT)?;
+            if client_id.is_empty() || client_secret.is_empty() {
+                anyhow::bail!(TIDAL_LOGIN_HINT);
+            }
+            credentials.tidal = Some(TidalCredentials {
+                client_id,
+                client_secret,
+            });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
+        "deezer" => {
+            let arl = next_line(&mut options.input, DEEZER_LOGIN_HINT)?;
+            if arl.is_empty() {
+                anyhow::bail!(DEEZER_LOGIN_HINT);
+            }
+            let secret = next_line(&mut options.input, DEEZER_LOGIN_HINT)?;
+            let secret = (!secret.is_empty()).then_some(secret);
+            credentials.deezer = Some(DeezerCredentials { arl, secret });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
+        "beatport" => {
+            let client_id = next_line(&mut options.input, BEATPORT_LOGIN_HINT)?;
+            let client_secret = next_line(&mut options.input, BEATPORT_LOGIN_HINT)?;
+            if client_id.is_empty() || client_secret.is_empty() {
+                anyhow::bail!(BEATPORT_LOGIN_HINT);
+            }
+            let username = next_line(&mut options.input, BEATPORT_LOGIN_HINT)?;
+            let password = next_line(&mut options.input, BEATPORT_LOGIN_HINT)?;
+            credentials.beatport = Some(BeatportCredentials {
+                client_id,
+                client_secret,
+                username,
+                password,
+            });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
         _ => anyhow::bail!("login for {source} is not implemented in the core build"),
     }
 }

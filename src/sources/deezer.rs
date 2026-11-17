@@ -429,8 +429,17 @@ impl Source for DeezerSource {
         DeezerSource::auth_state(self)
     }
 
-    // `detail()` keeps the default: wiring `detail_for_tier` belongs to the
-    // task that registers Deezer in the registry (D5).
+    /// The Russian reason instead of an empty line: a stale `arl`, a missing
+    /// section or a tier downgrade. Never touches the network.
+    fn detail(&self) -> Option<String> {
+        match self.auth_state() {
+            AuthState::Missing => Some("нет учётных данных Deezer".to_string()),
+            AuthState::Expired => {
+                Some("Deezer: нужна авторизация (cookie arl протухла)".to_string())
+            }
+            _ => detail_for_tier(self.has_hifi),
+        }
+    }
 
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
         DeezerSource::search(self, q).await
