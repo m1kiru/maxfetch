@@ -1,17 +1,26 @@
-//! Deezer catalogue source: the public `api.deezer.com` reads and the `arl`
-//! auth-state machine.
+//! Deezer catalogue source: the public `api.deezer.com` reads, the `arl`
+//! auth-state machine, and the download path.
 //!
-//! Catalogue calls go through the `deezer-client` crate; the encrypted-track
-//! fetch, `impl Source` and `download` arrive with the decryption task. This
-//! module never performs I/O in the constructor and keeps no client field:
-//! each catalogue call builds an anonymous client of its own (D9).
+//! Catalogue calls go through the `deezer-client` crate. Downloads take the
+//! crate's already-decrypted track stream (D2) and pass it through the same
+//! MP3 gate and atomic write as the fixture path, which runs our own
+//! Blowfish-CBC codec (D8). This module never performs I/O in the constructor
+//! and keeps no client field: each catalogue call builds an anonymous client
+//! of its own (D9).
 
-use anyhow::{anyhow, bail};
-use deezer_client::{DeezerClient, DeezerError, Track};
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, anyhow, bail};
+use async_trait::async_trait;
+use deezer_client::{AudioQuality, DeezerClient, DeezerError, Track};
+use futures_util::StreamExt;
 
 use crate::config::DeezerCredentials;
+use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, QueryItem};
+use crate::sources::deezer_crypto;
+use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
 
 /// Whether an answer from Deezer counts as a rejected `arl`.
 ///
@@ -236,6 +245,213 @@ impl DeezerSource {
                 track_id: release.source_item_id.clone(),
             },
         }])
+    }
+
+    /// Maps a track-fetch error into Russian context.
+    ///
+    /// `Auth`/`SessionExpired` (and an HTTP 403 from the media call) mean the
+    /// `arl` is gone: flip to `Expired` so the UI stops retrying. Everything
+    /// else — an unavailable track, a non-track id, a server error — leaves
+    /// the state alone; the rest of the playlist may still be fine.
+    fn note_fetch_error(&self, error: &DeezerError) -> anyhow::Error {
+        let rejected = match error {
+            DeezerError::Auth(_) | DeezerError::SessionExpired(_) => true,
+            DeezerError::Http(inner) => is_arl_rejected(
+                inner.status().map(|status| status.as_u16()).unwrap_or(0),
+                "",
+            ),
+            _ => false,
+        };
+        if rejected {
+            self.set_auth_state(AuthState::Expired);
+            return anyhow!("Deezer: нужна авторизация (cookie arl протухла)");
+        }
+        tracing::warn!(error = %error, "deezer: track fetch failed");
+        anyhow!("Deezer: трек недоступен: {error}")
+    }
+
+    /// Refuses to start a download while the `arl` is known to be rejected:
+    /// before any network call and before `dest` is touched.
+    fn ensure_authorized(&self) -> anyhow::Result<()> {
+        if self.auth_state() == AuthState::Expired {
+            bail!("Deezer: нужна авторизация (cookie arl протухла)");
+        }
+        Ok(())
+    }
+
+    /// Classifies the answer that carried the encrypted payload.
+    ///
+    /// Deezer reports a dead `arl` with HTTP 200 and an `"code":4` body, so
+    /// the status alone is never enough. A rejection must always read as an
+    /// authorization problem, never as a decryption failure.
+    fn accept_fetch_answer(&self, status: u16, body: &str) -> anyhow::Result<()> {
+        if is_arl_rejected(status, body) {
+            self.set_auth_state(AuthState::Expired);
+            bail!("Deezer: нужна авторизация (cookie arl протухла)");
+        }
+        Ok(())
+    }
+
+    /// Step (2) of the shared download path as a single call: the gate on the
+    /// known state, then the verdict on the answer.
+    fn begin_fetch(&self, status: u16, body: &str) -> anyhow::Result<()> {
+        self.ensure_authorized()?;
+        self.accept_fetch_answer(status, body)
+    }
+
+    /// The only network leg of the download (D2).
+    ///
+    /// The crate owns the media URLs, the `arl` cookie and the BF_CBC_STRIPE
+    /// master key, so it is also the one that decrypts; this collects its
+    /// stream. Requesting the tier the account advertises lets the crate walk
+    /// its own downgrade ladder when that format is not served.
+    async fn fetch_plaintext(&self, track_id: &str) -> anyhow::Result<Vec<u8>> {
+        let id: i64 = track_id
+            .parse()
+            .map_err(|_| anyhow!("Deezer: некорректный идентификатор трека: {track_id}"))?;
+        let quality = if self.has_hifi {
+            AudioQuality::Flac
+        } else {
+            AudioQuality::Mp3_128
+        };
+        let client = DeezerClient::connect(&self.credentials.arl)
+            .await
+            .map_err(|error| self.note_fetch_error(&error))?;
+        let session = client
+            .track_session(id, Some(quality))
+            .await
+            .map_err(|error| self.note_fetch_error(&error))?;
+        let mut stream = session
+            .open(None)
+            .await
+            .map_err(|error| self.note_fetch_error(&error))?
+            .stream;
+        let mut plain = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| self.note_fetch_error(&error))?;
+            plain.extend_from_slice(&chunk);
+        }
+        Ok(plain)
+    }
+
+    /// The private write path (D6): parent directories, a `.part` next to
+    /// `dest`, then one atomic rename.
+    ///
+    /// Nothing is written before every refusal is ruled out, so an error
+    /// leaves neither `dest` nor the `.part` behind. A `dest` already ending
+    /// in `.part` (how the pipeline hands its temporary path) renames onto
+    /// itself, which is harmless.
+    fn store_plaintext(&self, plaintext: &[u8], dest: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Deezer: не удалось создать каталог {}", parent.display())
+            })?;
+        }
+        let part = dest.with_extension("part");
+        let mut file = std::fs::File::create(&part)
+            .with_context(|| format!("Deezer: не удалось создать {}", part.display()))?;
+        file.write_all(plaintext)
+            .with_context(|| format!("Deezer: не удалось записать {}", part.display()))?;
+        file.flush()
+            .with_context(|| format!("Deezer: не удалось сбросить {}", part.display()))?;
+        drop(file);
+        std::fs::rename(&part, dest).with_context(|| {
+            format!(
+                "Deezer: не удалось переименовать {} в {}",
+                part.display(),
+                dest.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The MP3 gate plus the write, shared by the fixture and production
+    /// paths: a wrong key and a corrupt stream both surface here.
+    fn finish_plaintext(&self, plain: &[u8], dest: &Path) -> anyhow::Result<()> {
+        if !deezer_crypto::decrypted_looks_like_mp3(plain) {
+            bail!("Deezer: трек не расшифрован (неверный ключ или повреждённый поток)");
+        }
+        self.store_plaintext(plain, dest)
+    }
+
+    /// The shared download path driven by a ciphertext on disk instead of the
+    /// network: our own codec decrypts with the given key and IV, then the
+    /// common gate and write run.
+    ///
+    /// This is what pins our codec (D8); the production path never runs it,
+    /// because the crate already decrypts the live stream.
+    pub async fn download_fixture(
+        &self,
+        ciphertext: &Path,
+        key: &[u8; 16],
+        iv: &[u8; 8],
+        dest: &Path,
+    ) -> anyhow::Result<()> {
+        self.begin_fetch(200, "")?;
+        let encrypted = std::fs::read(ciphertext)
+            .with_context(|| format!("Deezer: не удалось прочитать {}", ciphertext.display()))?;
+        let plain = deezer_crypto::decrypt_track(key, iv, &encrypted)?;
+        self.finish_plaintext(&plain, dest)
+    }
+
+    /// Step (2) of the shared path reached without a network, so a test can
+    /// hand in the exact status and body a rejected `arl` produces.
+    pub async fn download_rejected_for_test(
+        &self,
+        status: u16,
+        body: &str,
+        _dest: &Path,
+    ) -> anyhow::Result<()> {
+        self.begin_fetch(status, body)
+    }
+}
+
+#[async_trait]
+impl Source for DeezerSource {
+    fn id(&self) -> SourceId {
+        DeezerSource::id(self)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        DeezerSource::capabilities(self)
+    }
+
+    fn auth_state(&self) -> AuthState {
+        DeezerSource::auth_state(self)
+    }
+
+    // `detail()` keeps the default: wiring `detail_for_tier` belongs to the
+    // task that registers Deezer in the registry (D5).
+
+    async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
+        DeezerSource::search(self, q).await
+    }
+
+    async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
+        DeezerSource::resolve(self, q).await
+    }
+
+    async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        DeezerSource::candidates(self, release).await
+    }
+
+    async fn download(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        let Locator::Deezer { track_id } = &candidate.locator else {
+            bail!("deezer: локатор не принадлежит этому источнику");
+        };
+        self.ensure_authorized()?;
+        let plain = self.fetch_plaintext(track_id).await?;
+        self.finish_plaintext(&plain, dest)?;
+        // The one place progress is reported: the file is on disk (D7).
+        sink.on_finished(plain.len() as u64);
+        Ok(())
     }
 }
 

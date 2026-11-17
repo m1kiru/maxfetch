@@ -9,6 +9,7 @@
 
 pub mod bandcamp;
 pub mod deezer;
+pub mod deezer_crypto;
 pub mod oauth;
 pub mod qobuz;
 pub mod soulseek;
