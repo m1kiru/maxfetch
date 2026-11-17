@@ -3,17 +3,21 @@
 //! resolution path.
 //!
 //! The anonymous catalogue token carries no bitrate or format data, so
-//! `candidates` reports the honest `unknown_quality()` (D3); downloading is
-//! a stub until the purchase task.
+//! `candidates` reports the honest `unknown_quality()` (D3); purchased
+//! tracks download through the user-auth chain (login → authorize → code →
+//! user token) and a classified, atomic transfer.
 
 use std::path::Path;
+use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 use crate::config::BeatportCredentials;
-use crate::fetch::ProgressSink;
+use crate::fetch::{BROWSER_USER_AGENT, ProgressSink};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::oauth::{OAuthError, TokenCache, TokenResponse, classify_token_failure};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
@@ -27,6 +31,8 @@ const TOKEN_URL: &str = "https://api.beatport.com/v4/auth/o/token/";
 const TOKEN_MARGIN_SEC: u64 = 60;
 /// Timeout for every Beatport HTTP request.
 const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
+/// OAuth2 redirect URI shared by authorize and the code exchange (D1).
+const REDIRECT_URI: &str = "https://api.beatport.com/v4/auth/o/post-message/";
 
 /// `length_ms` as seconds; the fractional part is preserved.
 pub fn length_ms_to_sec(ms: u64) -> f64 {
@@ -219,14 +225,19 @@ pub fn release_tracks_from_json(v: &Value) -> anyhow::Result<Vec<Release>> {
     Ok(tracks)
 }
 
-/// The Beatport source: catalogue metadata over `reqwest`, no download.
+/// The Beatport source: catalogue metadata over `reqwest` plus user-auth
+/// downloads of purchased tracks.
 pub struct BeatportSource {
     credentials: Option<BeatportCredentials>,
     tokens: TokenCache,
+    /// Кэш user-токена: срок жизни отличается от каталогового.
+    user_tokens: TokenCache,
     state: std::sync::Mutex<AuthState>,
     /// Russian diagnosis shown next to the status.
     detail: Option<String>,
     http: reqwest::Client,
+    /// Клиент цепочки login→authorize→token: `redirect::Policy::none()` + cookies (D3).
+    auth_http: reqwest::Client,
     api_base: String,
     token_url: String,
 }
@@ -267,6 +278,33 @@ fn urlencode(value: &str) -> String {
     encoded
 }
 
+/// Параметр `code` из `Location` редиректа authorize-эндпоинта;
+/// `?code=abc123&state=x` → Some("abc123"), `?error=denied` → None,
+/// без query-параметра `code` → None.
+pub fn authorization_code_from_location(location: &str) -> Option<String> {
+    let query = location.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && key == "code"
+            && !value.is_empty()
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// 403 → Some("трек не куплен"), 401 → Some("нужна авторизация"),
+/// любой другой статус → None.
+pub fn classify_download_failure(status: u16) -> Option<&'static str> {
+    match status {
+        403 => Some("трек не куплен"),
+        401 => Some("нужна авторизация"),
+        _ => None,
+    }
+}
+
 impl BeatportSource {
     /// Builds the source: no pair or an empty `client_id`/`client_secret`
     /// starts `Missing` with the Russian diagnosis; `username`/`password` do
@@ -278,9 +316,27 @@ impl BeatportSource {
             tracing::warn!(error = %error, "beatport: http client fell back to defaults");
             reqwest::Client::new()
         });
+        // D3: the login chain must never follow redirects (the authorize 3xx
+        // carries the code) but must share one cookie jar, so it gets its own
+        // client; the fallback keeps `Policy::none()` because losing it would
+        // silently break the chain.
+        let auth_http = reqwest::Client::builder()
+            .user_agent(BROWSER_USER_AGENT)
+            .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SEC))
+            .build()
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "beatport: auth client fell back to redirect-none");
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("reqwest client with default settings")
+            });
         BeatportSource {
             credentials,
             tokens: TokenCache::new(),
+            user_tokens: TokenCache::new(),
             state: std::sync::Mutex::new(if missing {
                 AuthState::Missing
             } else {
@@ -288,6 +344,7 @@ impl BeatportSource {
             }),
             detail,
             http,
+            auth_http,
             api_base: API_BASE.to_string(),
             token_url: TOKEN_URL.to_string(),
         }
@@ -300,6 +357,15 @@ impl BeatportSource {
             Some(credentials) => {
                 credentials.client_id.is_empty() || credentials.client_secret.is_empty()
             }
+        }
+    }
+
+    /// Whether the user login half is absent or has an empty `username`/
+    /// `password` (downloads are gated on it, the catalogue is not).
+    fn login_missing(&self) -> bool {
+        match self.credentials.as_ref() {
+            None => true,
+            Some(credentials) => credentials.username.is_empty() || credentials.password.is_empty(),
         }
     }
 
@@ -376,6 +442,104 @@ impl BeatportSource {
             .await
     }
 
+    /// login → authorize → code → POST token; возвращает TokenResponse (D1, D2).
+    async fn fetch_user_token(&self) -> anyhow::Result<TokenResponse> {
+        self.ensure_pair()?;
+        let Some(credentials) = self.credentials.as_ref() else {
+            bail!("нет учётных данных Beatport");
+        };
+
+        // 1. Login: urlencoded like `token()` (D2), the body is not parsed.
+        let login_url = format!("{}/v4/auth/login/", self.api_base);
+        let body = format!(
+            "username={}&password={}",
+            urlencode(&credentials.username),
+            urlencode(&credentials.password)
+        );
+        let response = self
+            .auth_http
+            .post(&login_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "beatport: login request failed");
+                anyhow!("сервис Beatport недоступен: вход не выполнен")
+            })?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            tracing::warn!(status = %status, "beatport: login rejected");
+            bail!("Beatport: вход отклонён (HTTP {status})");
+        }
+
+        // 2. Authorize over the redirect-none client: the 3xx `Location`
+        // carries the code (D3), so the redirect must not be followed here.
+        let authorize_url = format!(
+            "{}/v4/auth/o/authorize/?response_type=code&client_id={}&redirect_uri={}",
+            self.api_base,
+            urlencode(&credentials.client_id),
+            urlencode(REDIRECT_URI)
+        );
+        let response = self
+            .auth_http
+            .get(&authorize_url)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "beatport: authorize request failed");
+                anyhow!("сервис Beatport недоступен: запрос кода авторизации не выполнен")
+            })?;
+        let status = response.status().as_u16();
+        let code = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(authorization_code_from_location)
+            .ok_or_else(|| {
+                tracing::warn!(status = %status, "beatport: no code in the authorize redirect");
+                anyhow!("Beatport: не удалось получить код авторизации")
+            })?;
+
+        // 3. Code exchange with the full parameter set (D1); `note_token_failure`
+        // stays out of the way here — it is about the anonymous catalogue pair.
+        let body = format!(
+            "grant_type=authorization_code&code={}&client_id={}&client_secret={}&redirect_uri={}",
+            urlencode(&code),
+            urlencode(&credentials.client_id),
+            urlencode(&credentials.client_secret),
+            urlencode(REDIRECT_URI)
+        );
+        let response = self
+            .auth_http
+            .post(&self.token_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "beatport: user token request failed");
+                anyhow!("Beatport: user-токен не получен: сервис недоступен")
+            })?;
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            tracing::warn!(status = %status, "beatport: user token exchange rejected");
+            bail!("Beatport: user-токен не получен (HTTP {status})");
+        }
+        serde_json::from_str::<TokenResponse>(&text).map_err(|error| {
+            tracing::warn!(error = %error, "beatport: malformed user token answer");
+            anyhow!("Beatport: непонятный ответ токен-эндпоинта")
+        })
+    }
+
+    /// Обёртка над `user_tokens.get_or_fetch(TOKEN_MARGIN_SEC, …)`.
+    async fn user_token(&self) -> anyhow::Result<String> {
+        self.user_tokens
+            .get_or_fetch(TOKEN_MARGIN_SEC, || self.fetch_user_token())
+            .await
+    }
+
     /// One catalogue JSON document by its API path, bearer-authenticated.
     async fn get_json(&self, path: &str) -> anyhow::Result<Value> {
         let token = self.token().await?;
@@ -435,6 +599,100 @@ impl BeatportSource {
                 track_id: release.source_item_id.clone(),
             },
         }
+    }
+
+    /// Скачивание купленного трека: login → authorize → code → user-token
+    /// (кэш отдельно от каталогового) → GET download → поток в `dest`.
+    pub async fn user_download(
+        &self,
+        track_id: &str,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        // Гейт до диска и сети; публичный метод дублирует проверку `download`.
+        if self.login_missing() {
+            bail!("Beatport: скачивание требует логина и владения треком");
+        }
+        self.ensure_pair()?;
+        let token = self.user_token().await?;
+        let url = format!("{}/v4/catalog/tracks/{track_id}/download/", self.api_base);
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "beatport: download request failed");
+                anyhow!("сервис Beatport недоступен: скачивание не выполнено")
+            })?;
+        // Классификация до `File::create`: отказ не оставляет ни dest, ни .part.
+        let status = response.status().as_u16();
+        if let Some(message) = classify_download_failure(status) {
+            if status == 401 {
+                // D5: сбрасывается только user-кэш, AuthState каталога не меняется.
+                self.user_tokens.invalidate();
+            }
+            bail!("Beatport: {message} ({track_id})");
+        }
+        if !(200..300).contains(&status) {
+            bail!("Beatport: скачивание ответил HTTP {status}");
+        }
+
+        let part = dest.with_extension("part");
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("не удалось создать каталог {}", parent.display()))?;
+        }
+        let transferred = match Self::stream_to_part(response, &part, sink).await {
+            Ok(transferred) => transferred,
+            Err(error) => {
+                // Правило Task 5: после отказа не остаётся ни dest, ни .part (D4).
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(error);
+            }
+        };
+        tokio::fs::rename(&part, dest).await.with_context(|| {
+            format!(
+                "не удалось переименовать {} в {}",
+                part.display(),
+                dest.display()
+            )
+        })?;
+        // Ровно один раз и только после rename (док fetch.rs:25).
+        sink.on_finished(transferred);
+        Ok(())
+    }
+
+    /// Пишет тело ответа в `part` чанками, сообщая прогресс; возвращает
+    /// число записанных байт. `dest` ещё не появился, `.part` снимает вызывающий.
+    async fn stream_to_part(
+        response: reqwest::Response,
+        part: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<u64> {
+        let total = response.content_length();
+        let mut file = tokio::fs::File::create(part)
+            .await
+            .with_context(|| format!("не удалось создать {}", part.display()))?;
+        let mut transferred: u64 = 0;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("не удалось прочитать тело ответа Beatport")?;
+            file.write_all(&bytes)
+                .await
+                .with_context(|| format!("не удалось записать {}", part.display()))?;
+            transferred += bytes.len() as u64;
+            sink.on_progress(transferred, total);
+        }
+        file.flush()
+            .await
+            .with_context(|| format!("не удалось сбросить {}", part.display()))?;
+        drop(file);
+        Ok(transferred)
     }
 }
 
@@ -523,11 +781,16 @@ impl Source for BeatportSource {
 
     async fn download(
         &self,
-        _candidate: &Candidate,
-        _dest: &Path,
-        _sink: &dyn ProgressSink,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
     ) -> anyhow::Result<()> {
-        // Purchased-download support has no task in this stage (D5).
-        bail!("Beatport: скачивание треков не поддерживается")
+        let Locator::Beatport { track_id } = &candidate.locator else {
+            bail!("beatport: локатор не принадлежит этому источнику");
+        };
+        if self.login_missing() {
+            bail!("Beatport: скачивание требует логина и владения треком");
+        }
+        self.user_download(track_id, dest, sink).await
     }
 }
