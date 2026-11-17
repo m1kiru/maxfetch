@@ -13,6 +13,7 @@ pub mod qobuz;
 pub mod soulseek;
 pub mod soundcloud;
 pub mod spotify;
+pub mod tidal;
 pub mod youtube;
 
 use std::path::Path;

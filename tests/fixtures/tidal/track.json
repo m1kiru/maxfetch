@@ -1,0 +1,12 @@
+{
+  "id": 123456789,
+  "title": "Get Lucky",
+  "duration": 369,
+  "trackNumber": 8,
+  "isrc": "FR123400001",
+  "copyright": "(C) 2013 Daft Life Limited",
+  "artists": [{ "id": 1, "name": "Daft Punk" }],
+  "album": { "id": 2, "title": "Random Access Memories" },
+  "audioQuality": "HIGH",
+  "mediaMetadata": { "tags": ["LOSSLESS", "HIRES_LOSSLESS"] }
+}
