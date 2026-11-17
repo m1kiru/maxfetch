@@ -235,6 +235,63 @@ async fn library_list_json_is_valid() {
     assert!(value.is_array(), "whole stdout must be one JSON array");
 }
 
+#[test]
+fn a_bare_command_line_parses_without_a_subcommand() {
+    let cli = parse(&[]);
+    assert!(cli.command.is_none(), "no subcommand means the shell");
+    assert!(!cli.no_tui);
+
+    let cli = parse(&["--no-tui"]);
+    assert!(cli.command.is_none());
+    assert!(cli.no_tui);
+}
+
+#[tokio::test]
+async fn no_tui_without_a_subcommand_prints_a_hint_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_env, cfg, creds) = isolated(&dir);
+    let mut out = Vec::new();
+    let err = run_with(parse(&["--no-tui"]), cfg, creds, &mut out)
+        .await
+        .expect_err("a bare --no-tui must not start anything");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("укажите подкоманду") && text.contains("--no-tui"),
+        "the hint must name both ways out, got: {text}"
+    );
+    assert!(
+        out.is_empty(),
+        "the failing path writes no payload: {}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[tokio::test]
+async fn no_tui_does_not_change_a_headless_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_env, cfg, creds) = isolated(&dir);
+    let mut plain = Vec::new();
+    run_with(
+        parse(&["library", "list", "--json"]),
+        cfg.clone(),
+        creds.clone(),
+        &mut plain,
+    )
+    .await
+    .unwrap();
+    let mut flagged = Vec::new();
+    run_with(
+        parse(&["library", "list", "--json", "--no-tui"]),
+        cfg,
+        creds,
+        &mut flagged,
+    )
+    .await
+    .unwrap();
+    assert_eq!(flagged, plain, "--no-tui must not touch a headless run");
+    assert!(!plain.is_empty());
+}
+
 #[tokio::test]
 async fn ndjson_progress_writes_one_json_object_per_line() {
     let dir = tempfile::tempdir().unwrap();

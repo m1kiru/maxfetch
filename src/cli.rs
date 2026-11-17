@@ -1,4 +1,4 @@
-//! The headless CLI facade: one `clap` tree over the pipeline and the library.
+//! The CLI facade: one `clap` tree over the pipeline, the library and the shell.
 //!
 //! [`run`] is what `main` calls: it locates the configuration through the XDG
 //! helpers in [`crate::config`], loads it and hands everything to
@@ -6,14 +6,17 @@
 //! credentials and the output writer all come from the caller, so tests never
 //! touch the real configuration directory or the real state database.
 //!
-//! Two rules run through the whole module:
+//! Three rules run through the whole module:
 //!
 //! * nothing here deletes a file on its own: the only deletion path is
 //!   [`crate::dedup::apply_deletion`], reached from
 //!   `library dedupe --apply --delete` (plus `--yes` or a confirmation);
 //! * `--json` and `--ndjson-progress` own stdout completely, so every line a
 //!   machine consumer reads is data. Diagnostic messages, including the
-//!   credentials-permission warning, go to stderr.
+//!   credentials-permission warning, go to stderr;
+//! * a command line without a subcommand is the third mode: [`should_launch_tui`]
+//!   hands it to [`crate::tui::run`], unless `--no-tui` asked for a headless
+//!   run, which then has nothing to do and fails with a hint.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,11 +58,21 @@ pub struct Cli {
     /// One JSON progress event per line instead of human-readable output.
     #[arg(long, global = true)]
     pub ndjson_progress: bool,
-    /// Accepted for scripting compatibility; the core build has no TUI.
+    /// Never start the interactive shell; without a subcommand this is an error.
     #[arg(long, global = true)]
     pub no_tui: bool,
+    /// Omitted, the binary opens the interactive shell unless `--no-tui` is set.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+/// Whether a parsed command line should open the interactive shell.
+///
+/// The whole decision lives here: `src/main.rs` keeps calling `cli::run`, and
+/// `run_with_writers` is the only caller, so tests can pin the truth table
+/// without a terminal. `--no-tui` always wins over the absence of a subcommand.
+pub fn should_launch_tui(has_subcommand: bool, no_tui: bool) -> bool {
+    !has_subcommand && !no_tui
 }
 
 /// The six top-level commands.
@@ -397,7 +410,7 @@ async fn run_with_writers<'w>(
         dry_run,
         json,
         ndjson_progress,
-        no_tui: _,
+        no_tui,
         command,
     } = cli;
 
@@ -417,6 +430,17 @@ async fn run_with_writers<'w>(
             config.sources.enabled = enabled;
         }
     }
+
+    if should_launch_tui(command.is_some(), no_tui) {
+        // `tui::run` loads the credentials and the database itself; the
+        // terminal must be the only thing this process holds.
+        return crate::tui::run(config).await;
+    }
+    let Some(command) = command else {
+        // `--no-tui` without a subcommand has nothing to do: fail before any
+        // database or terminal work, with a hint the user can act on.
+        anyhow::bail!("укажите подкоманду или уберите --no-tui");
+    };
 
     // Everything below is synchronous on purpose: `Db` is not `Sync`, so these
     // calls cannot move to `spawn_blocking` without reworking the database
