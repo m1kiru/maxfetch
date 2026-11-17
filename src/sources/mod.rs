@@ -8,6 +8,7 @@
 //! ready-to-use ids.
 
 pub mod bandcamp;
+pub mod beatport;
 pub mod deezer;
 pub mod deezer_crypto;
 pub mod oauth;

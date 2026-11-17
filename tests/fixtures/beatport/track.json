@@ -1,0 +1,15 @@
+{
+  "id": 900001,
+  "name": "Get Lucky",
+  "mix_name": "Album Mix",
+  "artists": [{ "name": "Daft Punk" }],
+  "length_ms": 369000,
+  "bpm": 116,
+  "key": { "camelot_number": 9, "camelot_letter": "B" },
+  "isrc": "FR123400001",
+  "price": { "value": 1.29, "code": "USD" },
+  "release": { "name": "Random Access Memories", "label": { "name": "Daft Life" }, "publish_date": "2013-05-17", "catalog_number": "DRL0001" },
+  "new_release_date": "2013-05-17",
+  "sample_url": "https://fixture.invalid/sample.mp3",
+  "audio_format": null
+}

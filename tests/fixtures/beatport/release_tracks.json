@@ -1,0 +1,7 @@
+{
+  "results": [
+    { "id": 900001, "number": 8, "name": "Get Lucky", "mix_name": "Album Mix", "artists": [{ "name": "Daft Punk" }], "length_ms": 369000, "isrc": "FR123400001", "release": { "name": "Random Access Memories", "publish_date": "2013-05-17" } },
+    { "id": 900002, "number": 9, "name": "Doin' it Right", "mix_name": null, "artists": [{ "name": "Daft Punk" }], "length_ms": 251000, "isrc": "FR123400002", "release": { "name": "Random Access Memories", "publish_date": "2013-05-17" } }
+  ],
+  "per_page": 25
+}
