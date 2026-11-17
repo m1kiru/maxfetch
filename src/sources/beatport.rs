@@ -3,8 +3,8 @@
 //! resolution path.
 //!
 //! The anonymous catalogue token carries no bitrate or format data, so
-//! `candidates` reports the honest `Quality::default()` (D3) until the
-//! quality task lands; downloading is a stub until the purchase task.
+//! `candidates` reports the honest `unknown_quality()` (D3); downloading is
+//! a stub until the purchase task.
 
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::config::BeatportCredentials;
 use crate::fetch::ProgressSink;
-use crate::model::{Candidate, Locator, Quality, Release, SourceId};
+use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::oauth::{OAuthError, TokenCache, TokenResponse, classify_token_failure};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
 
@@ -38,6 +38,32 @@ pub fn display_title(name: &str, mix_name: Option<&str>) -> String {
     match mix_name {
         Some(mix) if !mix.is_empty() => format!("{name} ({mix})"),
         _ => name.to_string(),
+    }
+}
+
+/// Quality { lossless: false, container: Container::Mp3,
+///           bit_depth: None, sample_rate: None, bitrate_kbps: None }
+pub fn unknown_quality() -> Quality {
+    Quality {
+        lossless: false,
+        container: Container::Mp3,
+        bit_depth: None,
+        sample_rate: None,
+        bitrate_kbps: None,
+    }
+}
+
+/// Quality { lossless: true, container: Container::Flac,
+///           bit_depth: Some(bit_depth), sample_rate: Some(sample_rate),
+///           bitrate_kbps: None }
+/// Вызывается только после probe; каталогом не вызывается (в этой задаче — только тестами).
+pub fn known_quality(bit_depth: u8, sample_rate: u32) -> Quality {
+    Quality {
+        lossless: true,
+        container: Container::Flac,
+        bit_depth: Some(bit_depth),
+        sample_rate: Some(sample_rate),
+        bitrate_kbps: None,
     }
 }
 
@@ -395,6 +421,21 @@ impl BeatportSource {
         }
         Ok((meta, tracks))
     }
+
+    /// Кандидат для `release` с unknown-качеством: анонимный токен каталога
+    /// `audio_format` не отдаёт (всегда null), поэтому особых веток нет.
+    pub fn candidate_for(&self, release: &Release) -> Candidate {
+        Candidate {
+            source: SourceId::Beatport,
+            release: release.clone(),
+            quality: unknown_quality(),
+            // Beatport does not publish a size before the transfer.
+            size_bytes: None,
+            locator: Locator::Beatport {
+                track_id: release.source_item_id.clone(),
+            },
+        }
+    }
 }
 
 #[async_trait]
@@ -471,23 +512,13 @@ impl Source for BeatportSource {
             .get_json(&format!("/v4/catalog/tracks/{}/", release.source_item_id))
             .await?;
         // The anonymous token reports `audio_format: null`; the shape is
-        // logged until the quality task maps it (D3).
+        // logged while the quality stays honestly unknown (D3).
         tracing::debug!(
             track = %release.source_item_id,
             audio_format = ?value.get("audio_format"),
-            "beatport: quality deferred to the quality task"
+            "beatport: unknown quality until probe measures it"
         );
-        Ok(vec![Candidate {
-            source: SourceId::Beatport,
-            release: release.clone(),
-            // No quality claim before the quality task (D3).
-            quality: Quality::default(),
-            // Beatport does not publish a size before the transfer.
-            size_bytes: None,
-            locator: Locator::Beatport {
-                track_id: release.source_item_id.clone(),
-            },
-        }])
+        Ok(vec![self.candidate_for(release)])
     }
 
     async fn download(
