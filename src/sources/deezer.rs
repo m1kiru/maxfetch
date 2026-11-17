@@ -36,12 +36,39 @@ pub fn mp3_128_quality() -> Quality {
     }
 }
 
+/// The Deezer tier for the account: fixed MP3 128 without a HiFi
+/// subscription, CD FLAC with one (plan: the API states no bitrate itself).
+pub fn quality_for_tier(hifi: bool) -> Quality {
+    if hifi {
+        Quality {
+            lossless: true,
+            container: Container::Flac,
+            bit_depth: Some(16),
+            sample_rate: Some(44100),
+            bitrate_kbps: None,
+        }
+    } else {
+        mp3_128_quality()
+    }
+}
+
+/// The Russian downgrade note for `SourceStatus::detail`, or `None` when
+/// the tier was not downgraded.
+pub fn detail_for_tier(hifi: bool) -> Option<String> {
+    if hifi {
+        None
+    } else {
+        Some("подписка HiFi не активна, отдано MP3 128".to_string())
+    }
+}
+
 /// The Deezer source: catalogue reads plus the `arl` state machine.
 ///
 /// Deliberately not a `Source` yet — the trait requires `download`, and
 /// Deezer's download only becomes meaningful with the decryption path.
 pub struct DeezerSource {
     credentials: DeezerCredentials,
+    has_hifi: bool,
     state: std::sync::Mutex<AuthState>,
 }
 
@@ -62,6 +89,7 @@ impl std::fmt::Debug for DeezerSource {
         f.debug_struct("DeezerSource")
             .field("arl", &arl)
             .field("secret", &secret)
+            .field("has_hifi", &self.has_hifi)
             .field("state", &self.state)
             .finish()
     }
@@ -78,6 +106,7 @@ impl DeezerSource {
         };
         DeezerSource {
             credentials,
+            has_hifi: false,
             state: std::sync::Mutex::new(state),
         }
     }
@@ -196,12 +225,12 @@ impl DeezerSource {
 
     /// One candidate for `release`, without a network call: the catalogue
     /// already told us the track exists, Deezer advertises no size before
-    /// the transfer (D10), and the quality is the fixed MP3 128 tier (D2).
+    /// the transfer (D10), and the quality follows the account's tier.
     pub async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
         Ok(vec![Candidate {
             source: SourceId::Deezer,
             release: release.clone(),
-            quality: mp3_128_quality(),
+            quality: quality_for_tier(self.has_hifi),
             size_bytes: None,
             locator: Locator::Deezer {
                 track_id: release.source_item_id.clone(),
