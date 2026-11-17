@@ -212,6 +212,8 @@ pub struct TidalCredentials {
 pub struct DeezerCredentials {
     #[serde(default)]
     pub arl: String,
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -282,8 +284,7 @@ impl Config {
             return Ok(Config::default());
         }
         let raw = fs::read_to_string(&path)?;
-        toml::from_str(&raw)
-            .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))
+        toml::from_str(&raw).map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))
     }
 
     pub fn save_to(&self, dir: &Path) -> anyhow::Result<()> {
@@ -301,8 +302,7 @@ impl Credentials {
             return Ok(Credentials::default());
         }
         let raw = fs::read_to_string(&path)?;
-        toml::from_str(&raw)
-            .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))
+        toml::from_str(&raw).map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))
     }
 
     pub fn save_to(&self, dir: &Path) -> anyhow::Result<()> {

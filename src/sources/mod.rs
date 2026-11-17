@@ -8,6 +8,7 @@
 //! ready-to-use ids.
 
 pub mod bandcamp;
+pub mod deezer;
 pub mod oauth;
 pub mod qobuz;
 pub mod soulseek;

@@ -1,0 +1,15 @@
+{
+  "data": [
+    {
+      "id": 3135556,
+      "readable": true,
+      "title": "Get Lucky",
+      "duration": 369,
+      "track_position": 8,
+      "isrc": "FR123400001",
+      "artist": { "id": 27, "name": "Daft Punk" },
+      "album": { "id": 302127, "title": "Random Access Memories" }
+    }
+  ],
+  "total": 1
+}
