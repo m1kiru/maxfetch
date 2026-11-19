@@ -93,11 +93,19 @@ impl Source for YoutubeSource {
             .as_deref()
             .map(str::trim)
             .filter(|url| !url.is_empty());
-        // untested: no plan test covers a text query
-        let Some(url) = url else {
-            anyhow::bail!("YouTube не умеет искать по тексту: нужна ссылка");
-        };
-        self.releases_for_url(url)
+        if let Some(url) = url {
+            return self.releases_for_url(url);
+        }
+        let text = q
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("пустой поисковый запрос YouTube"))?;
+        let query = format!("ytsearch10:{text}");
+        let json = run_json(&self.yt_dlp_path, &["-J", "--flat-playlist", &query])?;
+        let videos = parse_flat_playlist(&json)?;
+        Ok(videos.iter().map(release_from_video).collect())
     }
 
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {

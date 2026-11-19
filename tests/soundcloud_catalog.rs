@@ -15,6 +15,39 @@ fn track() -> SoundCloudTrack {
 }
 
 #[test]
+fn nested_transcoding_format_wins_over_legacy_fields() {
+    let mut json: serde_json::Value = serde_json::from_str(&read("soundcloud/track.json")).unwrap();
+    json["media"]["transcodings"] = serde_json::json!([{
+        "preset": "aac_160k",
+        "format": {"protocol": "hls", "mime_type": "audio/mp4"},
+        "protocol": "unknown",
+        "mime_type": "legacy"
+    }]);
+    let track = parse_track(&json.to_string()).unwrap();
+    assert_eq!(track.transcodings[0].protocol, "hls");
+    assert_eq!(track.transcodings[0].mime_type, "audio/mp4");
+    assert_eq!(
+        AudioFormat::pick(&track.transcodings),
+        Some(AudioFormat::LossyAac { bitrate_kbps: 160 })
+    );
+}
+
+#[test]
+fn missing_or_invalid_nested_fields_fall_back_independently() {
+    let mut json: serde_json::Value = serde_json::from_str(&read("soundcloud/track.json")).unwrap();
+    json["media"]["transcodings"][0]["format"] =
+        serde_json::json!({"protocol": null, "mime_type": "audio/mp4"});
+    let track = parse_track(&json.to_string()).unwrap();
+    assert_eq!(track.transcodings[0].protocol, "hls");
+    assert_eq!(track.transcodings[0].mime_type, "audio/mp4");
+    assert_eq!(track.transcodings[1].protocol, "hls");
+    assert_eq!(
+        track.transcodings[1].mime_type,
+        "audio/mp4; codecs=\"mp4a.40.2\""
+    );
+}
+
+#[test]
 fn track_metadata_maps_to_a_release() {
     let release = track().release_from_track();
     assert_eq!(release.source, SourceId::SoundCloud);

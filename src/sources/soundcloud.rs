@@ -366,13 +366,17 @@ fn track_transcodings(value: &Value) -> Vec<Transcoding> {
                         .unwrap_or_default()
                         .to_string(),
                     protocol: item
-                        .get("protocol")
+                        .get("format")
+                        .and_then(|format| format.get("protocol"))
                         .and_then(Value::as_str)
+                        .or_else(|| item.get("protocol").and_then(Value::as_str))
                         .unwrap_or_default()
                         .to_string(),
                     mime_type: item
-                        .get("mime_type")
+                        .get("format")
+                        .and_then(|format| format.get("mime_type"))
                         .and_then(Value::as_str)
+                        .or_else(|| item.get("mime_type").and_then(Value::as_str))
                         .unwrap_or_default()
                         .to_string(),
                 })

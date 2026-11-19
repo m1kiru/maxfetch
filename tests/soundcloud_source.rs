@@ -188,10 +188,19 @@ async fn a_second_401_fails_the_request_without_a_panic() {
 
 #[tokio::test]
 async fn the_only_candidate_is_the_lossy_aac_stream() {
+    assert_lossy_aac_candidate("soundcloud/track.json").await;
+}
+
+#[tokio::test]
+async fn a_nested_transcoding_format_produces_a_real_api_candidate() {
+    assert_lossy_aac_candidate("soundcloud/track_nested_format.json").await;
+}
+
+async fn assert_lossy_aac_candidate(track_fixture: &str) {
     let server = MockServer::start(vec![
         Route::new(
             "/tracks/880017",
-            vec![Reply::ok("application/json", read("soundcloud/track.json"))],
+            vec![Reply::ok("application/json", read(track_fixture))],
         ),
         Route::new(
             "/users/77",
