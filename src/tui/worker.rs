@@ -1,13 +1,15 @@
 //! Isolated pipeline owner. Dropping the handle signals shutdown, never joins.
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::config::{self, Config, Credentials};
 use crate::db::Db;
-use crate::fetch::NoopSink;
+use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::{DownloadResult, Pipeline};
@@ -18,7 +20,6 @@ pub(super) type JobId = u64;
 #[derive(Clone, Debug)]
 pub(super) struct DownloadRequest {
     pub row: u64,
-    pub attempt: u64,
     pub title: String,
     pub source: SourceId,
     pub group: ReleaseGroup,
@@ -31,6 +32,33 @@ pub(super) enum Work {
     Expand(ReleaseGroup),
     Downloads(Vec<DownloadRequest>),
     CheckSources,
+}
+
+/// Phase of the transfer that owns a [`DownloadLive`] snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// Bytes are still arriving.
+    Transferring,
+    /// The transfer ended; the pipeline still has to verify the file.
+    Finished,
+}
+
+/// Latest state of the transfer in flight, as reported by the pipeline.
+///
+/// One snapshot is enough: transfers are sequential, and every new snapshot
+/// replaces the previous one instead of queueing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DownloadLive {
+    pub job: JobId,
+    pub row: u64,
+    /// Attempt number within this row, starting at 1 for the first candidate.
+    pub attempt: u64,
+    pub source: SourceId,
+    pub phase: Phase,
+    pub transferred: u64,
+    pub total: Option<u64>,
+    /// Bytes per second, only from measured deltas of this attempt.
+    pub speed: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -61,6 +89,8 @@ struct Control {
 pub(super) struct WorkerHandle {
     commands: mpsc::Sender<(JobId, Work)>,
     pub events: mpsc::Receiver<WorkerEvent>,
+    /// Single-slot latest transfer state; see [`DownloadLive`].
+    pub live: watch::Receiver<Option<DownloadLive>>,
     control: Arc<Mutex<Control>>,
     wake: Arc<Notify>,
 }
@@ -108,6 +138,7 @@ pub(super) fn start_with(
 ) -> Result<WorkerHandle> {
     let (commands, mut rx) = mpsc::channel(16);
     let (tx, events) = mpsc::channel(64);
+    let (live_tx, live_rx) = watch::channel(None);
     let control = Arc::new(Mutex::new(Control::default()));
     let wake = Arc::new(Notify::new());
     let state = Arc::clone(&control);
@@ -143,10 +174,19 @@ pub(super) fn start_with(
                         command = rx.recv() => command,
                     };
                     let Some((id, work)) = command else { break };
+                    if state.lock().unwrap().cancelled.contains(&id) {
+                        // Cancelled while still queued: never start it, but
+                        // still deliver exactly one terminal outcome.
+                        if !send_terminal(WorkerEvent::Cancelled(id), &tx, &state, &signal).await {
+                            break;
+                        }
+                        release(&state, id);
+                        continue;
+                    }
                     let cancelled = tokio::select! {
                         biased;
                         _ = interrupted(id, &state, &signal) => true,
-                        _ = perform(&pipeline, id, work, &tx) => false,
+                        _ = perform(&pipeline, id, work, &tx, &live_tx) => false,
                     };
                     if state.lock().unwrap().shutdown {
                         break;
@@ -156,14 +196,10 @@ pub(super) fn start_with(
                     } else {
                         WorkerEvent::Finished(id)
                     };
-                    tokio::select! {
-                        biased;
-                        _ = shutdown(&state, &signal) => break,
-                        result = tx.send(terminal) => if result.is_err() { break },
+                    if !send_terminal(terminal, &tx, &state, &signal).await {
+                        break;
                     }
-                    let mut state = state.lock().unwrap();
-                    state.live.remove(&id);
-                    state.cancelled.remove(&id);
+                    release(&state, id);
                 }
             });
             // A blocking source may outlive its dropped future. Never wait for it.
@@ -172,9 +208,29 @@ pub(super) fn start_with(
     Ok(WorkerHandle {
         commands,
         events,
+        live: live_rx,
         control,
         wake,
     })
+}
+
+async fn send_terminal(
+    terminal: WorkerEvent,
+    tx: &mpsc::Sender<WorkerEvent>,
+    state: &Mutex<Control>,
+    wake: &Notify,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown(state, wake) => false,
+        result = tx.send(terminal) => result.is_ok(),
+    }
+}
+
+fn release(state: &Mutex<Control>, id: JobId) {
+    let mut state = state.lock().unwrap();
+    state.live.remove(&id);
+    state.cancelled.remove(&id);
 }
 
 async fn shutdown(state: &Mutex<Control>, wake: &Notify) {
@@ -200,7 +256,132 @@ async fn interrupted(id: JobId, state: &Mutex<Control>, wake: &Notify) {
     }
 }
 
-async fn perform(pipeline: &Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<WorkerEvent>) {
+/// Publishes transfer state through a single-slot watch channel.
+///
+/// Callbacks run on the download path and must never block or queue: the
+/// newest snapshot wins, and the receiver sees only the latest state.
+struct LiveSink {
+    job: JobId,
+    row: u64,
+    live: watch::Sender<Option<DownloadLive>>,
+    attempt: AtomicU64,
+    state: Mutex<AttemptState>,
+}
+
+struct AttemptState {
+    source: SourceId,
+    last_bytes: u64,
+    last_at: Instant,
+    speed: Option<u64>,
+    transferred: u64,
+    total: Option<u64>,
+}
+
+/// Minimum window before a byte delta yields a speed; shorter windows would
+/// turn scheduler jitter into a wild rate.
+const SPEED_WINDOW: f64 = 0.2;
+
+impl LiveSink {
+    fn new(
+        job: JobId,
+        row: u64,
+        source: SourceId,
+        live: watch::Sender<Option<DownloadLive>>,
+    ) -> Self {
+        LiveSink {
+            job,
+            row,
+            live,
+            attempt: AtomicU64::new(0),
+            state: Mutex::new(AttemptState {
+                source,
+                last_bytes: 0,
+                last_at: Instant::now(),
+                speed: None,
+                transferred: 0,
+                total: None,
+            }),
+        }
+    }
+
+    fn attempt(&self) -> u64 {
+        self.attempt.load(Ordering::SeqCst)
+    }
+
+    fn source(&self) -> SourceId {
+        self.state.lock().unwrap().source
+    }
+
+    fn publish(&self, phase: Phase) {
+        let state = self.state.lock().unwrap();
+        let snapshot = DownloadLive {
+            job: self.job,
+            row: self.row,
+            attempt: self.attempt(),
+            source: state.source,
+            phase,
+            transferred: state.transferred,
+            total: state.total,
+            speed: state.speed,
+        };
+        // Never blocks: replaces the pending snapshot.
+        self.live.send_replace(Some(snapshot));
+    }
+}
+
+impl ProgressSink for LiveSink {
+    fn on_attempt(&self, source: SourceId) {
+        let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut state = self.state.lock().unwrap();
+            *state = AttemptState {
+                source,
+                last_bytes: 0,
+                last_at: Instant::now(),
+                speed: None,
+                transferred: 0,
+                total: None,
+            };
+        }
+        debug_assert!(attempt >= 1);
+        self.publish(Phase::Transferring);
+    }
+
+    fn on_progress(&self, transferred: u64, total: Option<u64>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            let elapsed = now.duration_since(state.last_at).as_secs_f64();
+            if elapsed >= SPEED_WINDOW {
+                let delta = transferred.saturating_sub(state.last_bytes);
+                state.speed = Some((delta as f64 / elapsed) as u64);
+                state.last_bytes = transferred;
+                state.last_at = now;
+            }
+            state.transferred = transferred;
+            state.total = total;
+        }
+        self.publish(Phase::Transferring);
+    }
+
+    fn on_finished(&self, transferred: u64) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.transferred = transferred;
+            state.speed = None;
+        }
+        // The transfer is over, but the pipeline has not verified the file yet.
+        self.publish(Phase::Finished);
+    }
+}
+
+async fn perform(
+    pipeline: &Pipeline,
+    id: JobId,
+    work: Work,
+    tx: &mpsc::Sender<WorkerEvent>,
+    live: &watch::Sender<Option<DownloadLive>>,
+) {
     let event = match work {
         Work::Search(query) => {
             WorkerEvent::Search(id, pipeline.search(&query).await.map_err(|e| e.to_string()))
@@ -212,21 +393,16 @@ async fn perform(pipeline: &Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<W
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
         Work::Downloads(requests) => {
             for request in requests {
+                let sink = LiveSink::new(id, request.row, request.source, live.clone());
                 let candidates = match request.candidates {
                     Some(candidates) => Ok(candidates),
                     None => pipeline.candidates(&request.group).await,
                 };
-                let source = candidates
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.first())
-                    .map(|c| c.source)
-                    .unwrap_or(request.source);
                 let result = match candidates {
                     Ok(candidates) if candidates.is_empty() => {
                         Err(anyhow!("{}: кандидатов нет", request.title))
                     }
-                    Ok(candidates) => pipeline.download(&candidates, &NoopSink).await,
+                    Ok(candidates) => pipeline.download(&candidates, &sink).await,
                     Err(err) => Err(err),
                 }
                 .map_err(|err| err.to_string());
@@ -234,8 +410,8 @@ async fn perform(pipeline: &Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<W
                     .send(WorkerEvent::Download {
                         job: id,
                         row: request.row,
-                        attempt: request.attempt,
-                        source,
+                        attempt: sink.attempt(),
+                        source: sink.source(),
                         result,
                     })
                     .await
@@ -254,16 +430,22 @@ async fn perform(pipeline: &Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<W
 mod tests {
     use super::*;
 
+    fn handle(commands: mpsc::Sender<(JobId, Work)>) -> WorkerHandle {
+        let (_tx, events) = mpsc::channel(64);
+        let (_live_tx, live) = watch::channel(None);
+        WorkerHandle {
+            commands,
+            events,
+            live,
+            control: Arc::new(Mutex::new(Control::default())),
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
     #[tokio::test]
     async fn queue_is_bounded_and_cancel_is_out_of_band() {
         let (commands, _rx) = mpsc::channel(16);
-        let (_tx, events) = mpsc::channel(64);
-        let worker = WorkerHandle {
-            commands,
-            events,
-            control: Arc::new(Mutex::new(Control::default())),
-            wake: Arc::new(Notify::new()),
-        };
+        let worker = handle(commands);
         for id in 1..=16 {
             worker.submit(id, Work::CheckSources).unwrap();
         }
@@ -283,5 +465,45 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(WorkerEvent::Cancelled(1))));
         send.await.unwrap();
         assert!(matches!(rx.recv().await, Some(WorkerEvent::Finished(2))));
+    }
+
+    #[tokio::test]
+    async fn live_sink_coalesces_and_counts_attempts() {
+        let (tx, mut rx) = watch::channel(None);
+        let sink = LiveSink::new(7, 3, SourceId::Soulseek, tx);
+
+        sink.on_attempt(SourceId::Soulseek);
+        sink.on_progress(10, Some(100));
+        sink.on_progress(25, Some(100));
+        sink.on_progress(60, None);
+
+        let latest = *rx.borrow();
+        let latest = latest.expect("a snapshot must be published");
+        assert_eq!(
+            (latest.job, latest.row, latest.attempt),
+            (7, 3, 1),
+            "the first candidate is attempt 1"
+        );
+        assert_eq!((latest.transferred, latest.total), (60, None));
+        assert_eq!(latest.phase, Phase::Transferring);
+
+        // A fallback starts a new attempt and resets the transfer.
+        sink.on_attempt(SourceId::Qobuz);
+        let latest = rx.borrow().expect("attempt start must be published");
+        assert_eq!((latest.attempt, latest.source), (2, SourceId::Qobuz));
+        assert_eq!(
+            (latest.transferred, latest.total, latest.speed),
+            (0, None, None)
+        );
+
+        // Only the newest snapshot is retained: no queue grows behind it.
+        sink.on_progress(5, Some(20));
+        sink.on_progress(20, Some(20));
+        sink.on_finished(20);
+        let latest = rx.borrow().expect("finished must be published");
+        assert_eq!(latest.phase, Phase::Finished);
+        assert_eq!(latest.transferred, 20);
+        assert_eq!(latest.attempt, 2);
+        assert_eq!(rx.borrow_and_update().map(|_| ()), Some(()));
     }
 }

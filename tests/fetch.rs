@@ -1,9 +1,11 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use maxfetch::fetch::{download_to_file, http_client, ProgressSink};
+use maxfetch::fetch::{ProgressSink, download_to_file, http_client};
+use maxfetch::model::SourceId;
 
 const PAYLOAD: &[u8] = b"maxfetch test payload";
 
@@ -11,6 +13,7 @@ const PAYLOAD: &[u8] = b"maxfetch test payload";
 struct Counter {
     transferred: AtomicU64,
     finished: AtomicU64,
+    totals: Mutex<Vec<Option<u64>>>,
 }
 
 impl Counter {
@@ -18,6 +21,7 @@ impl Counter {
         Self {
             transferred: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            totals: Mutex::new(Vec::new()),
         }
     }
 
@@ -28,11 +32,16 @@ impl Counter {
     fn finished(&self) -> u64 {
         self.finished.load(Ordering::SeqCst)
     }
+
+    fn totals(&self) -> Vec<Option<u64>> {
+        self.totals.lock().expect("totals lock").clone()
+    }
 }
 
 impl ProgressSink for Counter {
-    fn on_progress(&self, transferred: u64, _total: Option<u64>) {
+    fn on_progress(&self, transferred: u64, total: Option<u64>) {
         self.transferred.fetch_add(transferred, Ordering::SeqCst);
+        self.totals.lock().expect("totals lock").push(total);
     }
 
     fn on_finished(&self, _transferred: u64) {
@@ -105,6 +114,98 @@ async fn downloads_a_file_and_renames_it() {
     assert!(!part_path(&dest).exists(), ".part file is renamed away");
     assert_eq!(sink.transferred(), PAYLOAD.len() as u64);
     assert_eq!(sink.finished(), 1);
+}
+
+/// Every chunk reports a cumulative count against the advertised total, and the
+/// announced size comes from the response, never from the file on disk.
+#[tokio::test]
+async fn progress_reports_cumulative_bytes_and_the_announced_total() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("out.bin");
+    let url = serve_once(PAYLOAD);
+    let sink = Counter::new();
+
+    download_to_file(&reqwest::Client::new(), &url, &dest, &sink)
+        .await
+        .expect("download succeeds");
+
+    let totals = sink.totals();
+    assert!(!totals.is_empty(), "on_progress must fire at least once");
+    assert_eq!(
+        totals.first().copied().flatten(),
+        Some(PAYLOAD.len() as u64),
+        "the total comes from Content-Length: {totals:?}"
+    );
+    assert!(
+        totals
+            .iter()
+            .all(|total| *total == Some(PAYLOAD.len() as u64)),
+        "the total must not drift between chunks: {totals:?}"
+    );
+    assert_eq!(
+        sink.transferred(),
+        PAYLOAD.len() as u64,
+        "progress is cumulative, so the last callback carries the whole body"
+    );
+}
+
+/// A sink that ignores the new hook must keep compiling: the default body is
+/// the compatibility contract for existing implementations.
+#[tokio::test]
+async fn a_sink_without_the_attempt_hook_still_downloads() {
+    struct Minimal {
+        chunks: AtomicU64,
+    }
+
+    impl ProgressSink for Minimal {
+        fn on_progress(&self, _transferred: u64, _total: Option<u64>) {
+            self.chunks.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_finished(&self, _transferred: u64) {}
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("out.bin");
+    let url = serve_once(PAYLOAD);
+    let sink = Minimal {
+        chunks: AtomicU64::new(0),
+    };
+
+    download_to_file(&reqwest::Client::new(), &url, &dest, &sink)
+        .await
+        .expect("download succeeds");
+
+    assert!(sink.chunks.load(Ordering::SeqCst) >= 1);
+    assert_eq!(std::fs::read(&dest).expect("read downloaded file"), PAYLOAD);
+}
+
+/// A sink that records attempt boundaries; the downloader itself never opens
+/// one, because only the pipeline knows which candidate is being tried.
+#[test]
+fn the_attempt_hook_is_a_compatible_default() {
+    struct Recorder {
+        attempts: Mutex<Vec<SourceId>>,
+    }
+
+    impl ProgressSink for Recorder {
+        fn on_attempt(&self, source: SourceId) {
+            self.attempts.lock().expect("attempts lock").push(source);
+        }
+
+        fn on_progress(&self, _transferred: u64, _total: Option<u64>) {}
+
+        fn on_finished(&self, _transferred: u64) {}
+    }
+
+    let sink = Recorder {
+        attempts: Mutex::new(Vec::new()),
+    };
+    sink.on_attempt(SourceId::Qobuz);
+    assert_eq!(
+        sink.attempts.lock().expect("attempts lock").as_slice(),
+        [SourceId::Qobuz]
+    );
 }
 
 #[tokio::test]

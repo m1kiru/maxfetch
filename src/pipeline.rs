@@ -258,6 +258,10 @@ impl Pipeline {
             // rename is a self-rename, which is harmless.
             let tmp_path = tmp_dir.join(format!("{}.part", uuid::Uuid::new_v4()));
 
+            // A new attempt owns the bytes reported from here on: the sink must
+            // reset before the source starts pushing progress.
+            sink.on_attempt(candidate.source);
+
             if let Err(err) = source.download(candidate, &tmp_path, sink).await {
                 rejected = true;
                 reason = Some(format!("download failed: {err}"));

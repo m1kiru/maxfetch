@@ -27,11 +27,15 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::config::{self, Config, Credentials};
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
+use crate::pipeline::DownloadResult;
 use crate::sources::{AuthState, Query, SourceStatus};
-use worker::{DownloadRequest, JobId, Work, WorkerEvent, WorkerHandle};
+use worker::{DownloadLive, DownloadRequest, JobId, Phase, Work, WorkerEvent, WorkerHandle};
 
 /// How many log lines the in-memory journal keeps.
 const LOG_LIMIT: usize = 500;
+
+/// Status text of a job the user cancelled.
+pub(crate) const CANCELLED: &str = "отменено";
 
 /// The screens of the shell, in `Tab` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +159,40 @@ pub(crate) enum Action {
     SaveConfig,
 }
 
+/// Where a Downloads row came from: which job owns it and which item it maps to.
+#[derive(Clone, Debug)]
+struct DownloadRow {
+    job: JobId,
+    row: u64,
+    index: usize,
+    /// Attempt applied last; older attempts are stale and must not paint.
+    attempt: u64,
+    /// A terminal outcome was applied; live snapshots are ignored afterwards.
+    done: bool,
+}
+
+/// How a job ended. Every variant clears the busy state of its job.
+#[derive(Clone, Debug)]
+enum Terminal {
+    /// The work ran to completion, whatever the per-row outcome.
+    Done,
+    /// The user cancelled; never reported as success.
+    Cancelled,
+    /// The work failed; the message is shown and journalled.
+    Failed(String),
+}
+
+impl Terminal {
+    /// The message logged and shown for this outcome; `None` for success.
+    fn message(&self) -> Option<String> {
+        match self {
+            Terminal::Done => None,
+            Terminal::Cancelled => Some(CANCELLED.into()),
+            Terminal::Failed(error) => Some(error.clone()),
+        }
+    }
+}
+
 /// Everything the shell knows: the screens read it, the event loop fills it.
 #[derive(Clone, Debug)]
 pub struct App {
@@ -189,9 +227,11 @@ pub struct App {
     expand_job: Option<(JobId, JobId, usize, ReleaseGroup)>,
     results_generation: JobId,
     download_job: Option<JobId>,
-    download_rows: Vec<(JobId, u64, u64, usize)>,
+    download_rows: Vec<DownloadRow>,
     sources_job: Option<JobId>,
     activity: String,
+    /// Terminal note of the last finished job; shown when nothing is running.
+    note: String,
 }
 
 impl App {
@@ -226,6 +266,7 @@ impl App {
             download_rows: Vec::new(),
             sources_job: None,
             activity: String::new(),
+            note: String::new(),
         }
     }
 
@@ -787,6 +828,9 @@ fn step(app: &mut App, worker: &WorkerHandle, event: UiEvent) -> Result<()> {
         UiEvent::Worker(Some(event)) => app.apply_worker_event(event),
         UiEvent::Worker(None) => app.worker_failed("исполнитель отключился".into()),
     }
+    // Live transfer state rides a single-slot channel rather than the event
+    // queue, so it is drained on every step and never delays a terminal event.
+    app.apply_live(*worker.live.borrow());
     if !app.should_quit {
         for action in std::mem::take(&mut app.pending) {
             apply_action(app, worker, action);
@@ -802,27 +846,36 @@ async fn event_loop(
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut live = worker.live.clone();
     let mut connected = true;
     while !app.should_quit {
         terminal.draw(|frame| render(frame, app))?;
         let viewport = terminal.size()?.height.saturating_sub(3) as usize;
         app.results_scroll.viewport = viewport;
         app.downloads_scroll.viewport = viewport;
-        let Some(event) = select_event(
-            events.next(),
-            async {
-                tick.tick().await;
-            },
-            async {
-                if connected {
-                    worker.events.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            },
-        )
-        .await
-        else {
+        let event = tokio::select! {
+            event = select_event(
+                events.next(),
+                async {
+                    tick.tick().await;
+                },
+                async {
+                    if connected {
+                        worker.events.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+            ) => event,
+            // A fresh transfer snapshot wakes the loop without a terminal event.
+            _ = live.changed() => {
+                // Mark the change seen on this receiver, or `changed()` would
+                // resolve again forever; `step` reads the value itself.
+                let _ = live.borrow_and_update();
+                Some(UiEvent::Tick)
+            }
+        };
+        let Some(event) = event else {
             break;
         };
         if matches!(event, UiEvent::Worker(None)) {
@@ -897,10 +950,15 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                     speed: None,
                     detail: None,
                 });
-                app.download_rows.push((id, row, 0, row as usize));
+                app.download_rows.push(DownloadRow {
+                    job: id,
+                    row,
+                    index: row as usize,
+                    attempt: 0,
+                    done: false,
+                });
                 requests.push(DownloadRequest {
                     row,
-                    attempt: 0,
                     title,
                     source,
                     group,
@@ -933,12 +991,13 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
         }
     };
     if let Err(err) = worker.submit(id, work) {
-        app.finish_job(id, Some(err.to_string()));
+        app.finish_job(id, Terminal::Failed(err.to_string()));
     }
     app.refresh_activity();
 }
 
 impl App {
+    /// What the footer says: running phases, or the note of the last outcome.
     fn refresh_activity(&mut self) {
         let mut phases = Vec::new();
         if self.search_job.is_some() {
@@ -953,12 +1012,52 @@ impl App {
         if self.sources_job.is_some() {
             phases.push("источники…");
         }
-        if !phases.is_empty() {
-            self.activity = phases.join(" · ");
-        }
+        // `activity` mirrors the live phases exactly: a finished phase must not
+        // linger, so the terminal note takes over as soon as nothing runs.
+        self.activity = if phases.is_empty() {
+            self.note.clone()
+        } else {
+            phases.join(" · ")
+        };
     }
 
-    fn finish_job(&mut self, id: JobId, failure: Option<String>) {
+    /// Applies the latest transfer snapshot; stale attempts change nothing.
+    fn apply_live(&mut self, snapshot: Option<DownloadLive>) {
+        let Some(live) = snapshot else { return };
+        if self.should_quit || self.download_job != Some(live.job) {
+            return;
+        }
+        let Some(row) = self
+            .download_rows
+            .iter_mut()
+            .find(|row| row.job == live.job && row.row == live.row)
+        else {
+            return;
+        };
+        if row.done {
+            return;
+        }
+        // A late snapshot of a superseded attempt belongs to a transfer that was
+        // already abandoned; painting it would show foreign bytes.
+        if live.attempt < row.attempt {
+            return;
+        }
+        row.attempt = live.attempt;
+        let item = &mut self.downloads[row.index];
+        item.source = live.source;
+        item.transferred = live.transferred;
+        item.total = live.total;
+        item.speed = live.speed;
+        item.state = match live.phase {
+            Phase::Transferring => "загрузка".into(),
+            // The transfer is over, but the file is not verified yet.
+            Phase::Finished => "проверка".into(),
+        };
+        self.refresh_activity();
+    }
+
+    fn finish_job(&mut self, id: JobId, terminal: Terminal) {
+        let failure = terminal.message();
         let mut matched = false;
         if self.search_job == Some(id) {
             self.search_job = None;
@@ -975,27 +1074,58 @@ impl App {
         if self.download_job == Some(id) {
             self.download_job = None;
             matched = true;
-            for &(job, _, _, index) in &self.download_rows {
-                if job == id
-                    && let Some(row) = self.downloads.get_mut(index)
-                    && row.state == "ожидание"
-                {
-                    row.state = "ошибка".into();
-                    row.detail = Some(
+            let state = match &terminal {
+                Terminal::Cancelled => CANCELLED,
+                _ => "ошибка",
+            };
+            // Any non-success row of this job, already terminal or not, must be
+            // reflected in the footer once the job ends: "завершено" over failed
+            // downloads would claim a success the job did not have.
+            let mut row_error = self
+                .download_rows
+                .iter()
+                .filter(|row| row.job == id)
+                .filter_map(|row| {
+                    let item = &self.downloads[row.index];
+                    if matches!(item.state.as_str(), "ошибка" | "не добыто") {
+                        item.detail.clone()
+                    } else {
+                        None
+                    }
+                })
+                .next();
+            for row in &self.download_rows {
+                if row.job != id || row.done {
+                    continue;
+                }
+                if let Some(item) = self.downloads.get_mut(row.index) {
+                    // A row that already reached a terminal outcome keeps it.
+                    item.state = state.into();
+                    item.speed = None;
+                    item.detail = Some(
                         failure
                             .clone()
                             .unwrap_or_else(|| "загрузка не завершена".into()),
                     );
+                    row_error = item.detail.clone();
                 }
             }
-            self.download_rows.retain(|row| row.0 != id);
+            self.download_rows.retain(|row| row.job != id);
+            if matched && matches!(terminal, Terminal::Done) && row_error.is_some() {
+                // The footer must not claim success over rows that failed.
+                self.note = row_error.unwrap_or_default();
+                self.refresh_activity();
+                return;
+            }
         }
         if matched {
+            self.note = match &terminal {
+                Terminal::Done => "завершено".into(),
+                Terminal::Cancelled => CANCELLED.into(),
+                Terminal::Failed(error) => error.clone(),
+            };
             if let Some(failure) = failure {
-                self.activity = failure.clone();
                 self.log_line("ошибка", failure);
-            } else {
-                self.activity = "завершено".into();
             }
         }
         self.refresh_activity();
@@ -1009,9 +1139,69 @@ impl App {
             self.sources_job,
         ];
         for id in jobs.into_iter().flatten() {
-            self.finish_job(id, Some(error.clone()));
+            self.finish_job(id, Terminal::Failed(error.clone()));
         }
-        self.activity = error;
+        self.note = error;
+        self.refresh_activity();
+    }
+
+    /// Applies the terminal outcome of one download row.
+    fn apply_download(
+        &mut self,
+        job: JobId,
+        row: u64,
+        attempt: u64,
+        source: SourceId,
+        result: std::result::Result<DownloadResult, String>,
+    ) {
+        if self.should_quit || self.download_job != Some(job) {
+            return;
+        }
+        let Some(entry) = self
+            .download_rows
+            .iter_mut()
+            .find(|entry| entry.job == job && entry.row == row)
+        else {
+            return;
+        };
+        // A terminal for an attempt older than the one already painted is stale.
+        if entry.done || attempt < entry.attempt {
+            return;
+        }
+        entry.attempt = attempt;
+        entry.done = true;
+        let index = entry.index;
+        let item = &mut self.downloads[index];
+        item.source = source;
+        item.speed = None;
+        match result {
+            // Success is the verified, non-empty library path — never the mere
+            // end of a transfer, and never a rejected candidate.
+            Ok(result) if !result.path.as_os_str().is_empty() => {
+                item.state = "готово".into();
+                item.detail = Some(result.path.display().to_string());
+            }
+            Ok(result) => {
+                item.state = "не добыто".into();
+                item.detail = Some(
+                    result
+                        .reason
+                        .unwrap_or_else(|| "все кандидаты отбракованы".into()),
+                );
+            }
+            Err(err) => {
+                item.state = "ошибка".into();
+                item.detail = Some(err);
+            }
+        }
+        let message = format!(
+            "{}: {} ({})",
+            item.title,
+            item.state,
+            item.detail.as_deref().unwrap_or("")
+        );
+        self.log_line("загрузка", message);
+        self.refresh_activity();
     }
 
     fn apply_worker_event(&mut self, event: WorkerEvent) {
@@ -1030,9 +1220,9 @@ impl App {
                     self.marked.clear();
                     self.results_scroll.reset();
                     self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
-                    self.finish_job(id, None);
+                    self.finish_job(id, Terminal::Done);
                 }
-                Err(err) => self.finish_job(id, Some(err)),
+                Err(err) => self.finish_job(id, Terminal::Failed(err)),
             },
             WorkerEvent::Expand(id, result)
                 if self.expand_job.as_ref().is_some_and(|job| job.0 == id) =>
@@ -1040,7 +1230,7 @@ impl App {
                 let (_, generation, index, group) = self.expand_job.as_ref().unwrap();
                 if *generation != self.results_generation || self.groups.get(*index) != Some(group)
                 {
-                    self.finish_job(id, Some("раскрытие устарело".into()));
+                    self.finish_job(id, Terminal::Failed("раскрытие устарело".into()));
                     return;
                 }
                 let index = *index;
@@ -1055,9 +1245,9 @@ impl App {
                             "кандидаты",
                             format!("кандидатов: {}", self.candidates.len()),
                         );
-                        self.finish_job(id, None);
+                        self.finish_job(id, Terminal::Done);
                     }
-                    Err(err) => self.finish_job(id, Some(err)),
+                    Err(err) => self.finish_job(id, Terminal::Failed(err)),
                 }
             }
             WorkerEvent::Download {
@@ -1066,48 +1256,15 @@ impl App {
                 attempt,
                 source,
                 result,
-            } if self.download_job == Some(job) => {
-                let Some(&(_, _, _, index)) = self
-                    .download_rows
-                    .iter()
-                    .find(|r| (r.0, r.1, r.2) == (job, row, attempt))
-                else {
-                    return;
-                };
-                let item = &mut self.downloads[index];
-                item.source = source;
-                match result {
-                    Ok(result) if !result.path.as_os_str().is_empty() => {
-                        item.state = "готово".into();
-                        item.detail = Some(result.path.display().to_string());
-                    }
-                    Ok(result) => {
-                        item.state = "не добыто".into();
-                        item.detail = Some(
-                            result
-                                .reason
-                                .unwrap_or_else(|| "все кандидаты отбракованы".into()),
-                        );
-                    }
-                    Err(err) => {
-                        item.state = "ошибка".into();
-                        item.detail = Some(err);
-                    }
-                }
-                let message = format!(
-                    "{}: {} ({})",
-                    item.title,
-                    item.state,
-                    item.detail.as_deref().unwrap_or("")
-                );
-                self.log_line("загрузка", message);
+            } => {
+                self.apply_download(job, row, attempt, source, result);
             }
             WorkerEvent::Statuses(id, statuses) if self.sources_job == Some(id) => {
                 self.status = statuses;
-                self.finish_job(id, None);
+                self.finish_job(id, Terminal::Done);
             }
-            WorkerEvent::Finished(id) => self.finish_job(id, None),
-            WorkerEvent::Cancelled(id) => self.finish_job(id, Some("отменено".into())),
+            WorkerEvent::Finished(id) => self.finish_job(id, Terminal::Done),
+            WorkerEvent::Cancelled(id) => self.finish_job(id, Terminal::Cancelled),
             _ => {}
         }
     }
@@ -1136,6 +1293,14 @@ mod tests {
         gate: Option<std::sync::Arc<tokio::sync::Notify>>,
         entered: Option<std::sync::Arc<tokio::sync::Notify>>,
         candidates_gate: bool,
+        /// Return only the accepted candidate, for a single-transfer scenario.
+        single: bool,
+        /// Report these bytes before writing the file.
+        progress: Option<(u64, Option<u64>)>,
+        /// Hold the transfer open after reporting progress.
+        download_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+        /// Fail every transfer with this message instead of writing a file.
+        fail_download: Option<String>,
     }
 
     impl Flaky {
@@ -1145,7 +1310,25 @@ mod tests {
                 gate: None,
                 entered: None,
                 candidates_gate: false,
+                single: false,
+                progress: None,
+                download_gate: None,
+                fail_download: None,
             }
+        }
+
+        /// A fake that reports one progress chunk, then waits for `gate`.
+        fn live_progress(
+            progress: (u64, Option<u64>),
+            gate: std::sync::Arc<tokio::sync::Notify>,
+            entered: std::sync::Arc<tokio::sync::Notify>,
+        ) -> Flaky {
+            let mut source = Flaky::new();
+            source.single = true;
+            source.progress = Some(progress);
+            source.download_gate = Some(gate);
+            source.entered = Some(entered);
+            source
         }
     }
 
@@ -1191,6 +1374,9 @@ mod tests {
                 }
                 gate.notified().await;
             }
+            if self.single {
+                return Ok(vec![candidate(release, "second.flac", 16, 44_100)]);
+            }
             Ok(vec![
                 candidate(release, "first.flac", 24, 96_000),
                 candidate(release, "second.flac", 16, 44_100),
@@ -1201,7 +1387,7 @@ mod tests {
             &self,
             candidate: &Candidate,
             dest: &Path,
-            _sink: &dyn ProgressSink,
+            sink: &dyn ProgressSink,
         ) -> anyhow::Result<()> {
             if let Ok(mut log) = self.requested.lock() {
                 log.push(match &candidate.locator {
@@ -1209,10 +1395,22 @@ mod tests {
                     _ => "other".to_string(),
                 });
             }
-            if let Locator::Soulseek { filename, .. } = &candidate.locator {
-                if filename == "first.flac" {
-                    anyhow::bail!("peer went away");
+            if let Some(message) = &self.fail_download {
+                anyhow::bail!("{message}");
+            }
+            if let Some((transferred, total)) = self.progress {
+                sink.on_progress(transferred, total);
+            }
+            if let Some(gate) = &self.download_gate {
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
                 }
+                gate.notified().await;
+            }
+            if let Locator::Soulseek { filename, .. } = &candidate.locator
+                && filename == "first.flac"
+            {
+                anyhow::bail!("peer went away");
             }
             let bytes = std::fs::read(fixture())?;
             std::fs::write(dest, bytes)?;
@@ -1275,6 +1473,52 @@ mod tests {
             Db::open_in_memory().expect("in-memory database"),
             vec![Box::new(source)],
         )
+    }
+
+    /// The visible text of a drawn frame, for assertions on what a user sees.
+    fn render_text(app: &App) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn finished_live(job: JobId, row: u64, attempt: u64) -> DownloadLive {
+        DownloadLive {
+            job,
+            row,
+            attempt,
+            source: SourceId::Soulseek,
+            phase: Phase::Finished,
+            transferred: 100,
+            total: Some(100),
+            speed: None,
+        }
+    }
+
+    /// A `DownloadResult` for "every candidate was rejected".
+    fn empty_result(reason: &str) -> DownloadResult {
+        DownloadResult {
+            path: PathBuf::new(),
+            quality: Quality::default(),
+            probe: crate::probe::ProbeResult {
+                container: Container::Opus,
+                bit_depth: None,
+                sample_rate: None,
+                bitrate_kbps: None,
+                duration_sec: None,
+                channels: None,
+            },
+            rejected: true,
+            reason: Some(reason.to_string()),
+            attempts: 1,
+        }
     }
 
     fn gated_worker(
@@ -1556,5 +1800,288 @@ mod tests {
             app.downloads[0].title, "Daft Punk — Get Lucky",
             "the row must be named after the expanded release",
         );
+    }
+
+    /// The row exists before completion and the reducer paints real bytes.
+    #[tokio::test]
+    async fn download_progress_is_visible_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let source = Flaky::live_progress((25, Some(100)), gate.clone(), entered.clone());
+        let worker_config = config.clone();
+        let mut worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Downloads;
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+
+        // The row is created on submit, before any byte arrives.
+        assert_eq!(app.downloads.len(), 1, "the row appears immediately");
+        assert_eq!(app.downloads[0].state, "ожидание");
+
+        // The fake reports 25/100 and blocks; the live snapshot must land.
+        entered.notified().await;
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(live) = *worker.live.borrow()
+                    && live.transferred == 25
+                {
+                    return live;
+                }
+                worker.live.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the fake must publish progress");
+        app.apply_live(Some(snapshot));
+
+        assert_eq!(app.downloads[0].transferred, 25);
+        assert_eq!(app.downloads[0].total, Some(100));
+        assert_eq!(app.downloads[0].state, "загрузка");
+        assert_eq!(app.downloads.len(), 1, "no duplicate row while running");
+
+        let text = render_text(&app);
+        assert!(
+            text.contains("25%"),
+            "the gauge shows a real ratio: {text:?}"
+        );
+        assert!(text.contains("Get Lucky"));
+
+        // Navigation and quit stay live while the transfer is blocked.
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert_ne!(
+            app.screen,
+            Screen::Downloads,
+            "navigation must work while the transfer is blocked"
+        );
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert!(app.should_quit, "quit must not wait for the transfer");
+        drop(worker); // the blocking source is left behind on purpose
+    }
+
+    /// An unknown total is indeterminate: never `0%`, never a fake ratio.
+    #[test]
+    fn unknown_total_never_shows_percent() {
+        for total in [None, Some(0)] {
+            let mut app = App::new(Config::default());
+            app.screen = Screen::Downloads;
+            app.downloads.push(DownloadItem {
+                title: "Get Lucky".into(),
+                source: SourceId::Soulseek,
+                state: "загрузка".into(),
+                transferred: 25,
+                total,
+                speed: None,
+                detail: None,
+            });
+            app.downloads_selected = Some(0);
+
+            let text = render_text(&app);
+            assert!(
+                !text.contains('%'),
+                "an unknown total must not claim a percentage ({total:?}): {text:?}"
+            );
+            assert!(
+                text.contains("25"),
+                "the real byte count stays visible ({total:?}): {text:?}"
+            );
+        }
+    }
+
+    /// A fallback attempt replaces the transfer: old bytes never leak forward.
+    #[tokio::test]
+    async fn fallback_resets_attempt_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let source = Flaky::new();
+        let worker_config = config.clone();
+        let worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Downloads;
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        let job = app.download_job.unwrap();
+
+        // First attempt: 90 of 100 bytes, then it is abandoned.
+        app.apply_live(Some(DownloadLive {
+            job,
+            row: 0,
+            attempt: 1,
+            source: SourceId::Soulseek,
+            phase: Phase::Transferring,
+            transferred: 90,
+            total: Some(100),
+            speed: Some(10),
+        }));
+        assert_eq!(app.downloads[0].transferred, 90);
+
+        // Second attempt starts on another source and must start from zero.
+        app.apply_live(Some(DownloadLive {
+            job,
+            row: 0,
+            attempt: 2,
+            source: SourceId::Qobuz,
+            phase: Phase::Transferring,
+            transferred: 0,
+            total: None,
+            speed: None,
+        }));
+        assert_eq!(app.downloads[0].transferred, 0, "bytes reset per attempt");
+        assert_eq!(app.downloads[0].total, None, "total resets per attempt");
+        assert_eq!(app.downloads[0].speed, None, "speed resets per attempt");
+        assert_eq!(app.downloads[0].source, SourceId::Qobuz, "source follows");
+
+        // A late event from the abandoned attempt changes nothing.
+        app.apply_live(Some(DownloadLive {
+            job,
+            row: 0,
+            attempt: 1,
+            source: SourceId::Soulseek,
+            phase: Phase::Transferring,
+            transferred: 95,
+            total: Some(100),
+            speed: Some(10),
+        }));
+        assert_eq!(app.downloads[0].transferred, 0, "stale attempt ignored");
+        assert_eq!(app.downloads[0].source, SourceId::Qobuz);
+
+        // Overshoot is clamped by the view, not asserted away.
+        app.apply_live(Some(DownloadLive {
+            job,
+            row: 0,
+            attempt: 2,
+            source: SourceId::Qobuz,
+            phase: Phase::Transferring,
+            transferred: 150,
+            total: Some(100),
+            speed: None,
+        }));
+        let text = render_text(&app);
+        assert!(text.contains("100%"), "overshoot clamps to 100%: {text:?}");
+        assert_eq!(app.downloads.len(), 1, "one row survives the fallback");
+    }
+
+    /// A finished transfer is not a verified file: the phase becomes "проверка".
+    #[tokio::test]
+    async fn transfer_finished_is_not_verified_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let source = Flaky {
+            single: true,
+            ..Flaky::new()
+        };
+        let worker_config = config.clone();
+        let worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
+
+        let mut app = App::new(Config::default());
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        let job = app.download_job.unwrap();
+
+        app.apply_live(Some(finished_live(job, 0, 1)));
+        assert_eq!(
+            app.downloads[0].state, "проверка",
+            "the transfer finished, verification did not run yet"
+        );
+        assert_ne!(app.downloads[0].state, "готово");
+
+        // A rejected result with an empty path is never a success, even when the
+        // pipeline reports a `rejected` outcome with a reason.
+        app.apply_worker_event(WorkerEvent::Download {
+            job,
+            row: 0,
+            attempt: 1,
+            source: SourceId::Soulseek,
+            result: Ok(empty_result("все кандидаты отбракованы")),
+        });
+        assert_eq!(app.downloads[0].state, "не добыто");
+        drop(worker);
+    }
+
+    /// Every terminal outcome clears busy and leaves a clear status behind.
+    #[tokio::test]
+    async fn download_terminal_outcomes_clear_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let worker_config = config.clone();
+        let source = Flaky {
+            fail_download: Some("peer went away".into()),
+            ..Flaky::new()
+        };
+        let worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        let job = app.download_job.unwrap();
+
+        // An error outcome from the pipeline.
+        app.apply_worker_event(WorkerEvent::Download {
+            job,
+            row: 0,
+            attempt: 1,
+            source: SourceId::Soulseek,
+            result: Err("download failed: peer went away".into()),
+        });
+        assert_eq!(app.downloads[0].state, "ошибка");
+        assert!(app.downloads[0].detail.is_some(), "the reason is visible");
+
+        // The job terminal releases busy for the whole queue.
+        app.apply_worker_event(WorkerEvent::Finished(job));
+        assert_eq!(app.download_job, None, "busy is cleared");
+        assert!(!app.activity.contains("загрузка…"), "no stale phase");
+        assert!(app.activity.contains("peer"), "{}", app.activity);
+        drop(worker);
+    }
+
+    /// A queued job cancelled before it is dequeued still yields one terminal.
+    #[tokio::test]
+    async fn cancelling_a_queued_job_still_delivers_one_cancelled_terminal() {
+        let config = Config::default();
+        let (mut worker, entered, gate) = gated_worker(config.clone(), false);
+        let mut app = App::new(config);
+        // The first search blocks inside its source gate, so the second command
+        // waits in the queue; cancelling it must not drop its terminal outcome.
+        apply_action(&mut app, &worker, Action::Search);
+        entered.notified().await;
+        apply_action(&mut app, &worker, Action::CheckSources);
+        let cancelled = app.sources_job.expect("the second job is queued");
+        worker.cancel(cancelled);
+        // Release the blocked search so the loop dequeues the cancelled command.
+        gate.notify_one();
+
+        let mut cancellations = 0;
+        let mut finished = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while cancellations + finished == 0 {
+                let Some(event) = worker.events.recv().await else {
+                    break;
+                };
+                match event {
+                    WorkerEvent::Cancelled(id) if id == cancelled => cancellations += 1,
+                    WorkerEvent::Finished(id) if id == cancelled => finished += 1,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the cancelled queued job must report a terminal outcome");
+        drop(worker);
+        assert_eq!(cancellations, 1, "exactly one Cancelled terminal");
+        assert_eq!(finished, 0, "a cancelled job is never reported finished");
     }
 }

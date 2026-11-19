@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
 
 use crate::sources::soulseek::PeerCandidate;
 use crate::tui::views::{hint_style, human_size, human_speed, render_scrollbar};
-use crate::tui::{App, DownloadItem};
+use crate::tui::{App, CANCELLED, DownloadItem};
 
 /// Draws the download queue.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -84,10 +84,13 @@ fn headline(item: &DownloadItem) -> Line<'static> {
 fn details(item: &DownloadItem) -> Line<'static> {
     let mut parts: Vec<String> = Vec::new();
     parts.push(match item.total {
-        Some(total) => format!("{} из {}", human_size(item.transferred), human_size(total)),
-        None => human_size(item.transferred),
+        Some(total) if total > 0 => {
+            format!("{} из {}", human_size(item.transferred), human_size(total))
+        }
+        // An unknown size is never rendered as a zero fraction.
+        _ => human_size(item.transferred),
     });
-    if let Some(speed) = item.speed {
+    if let Some(speed) = item.speed.filter(|speed| *speed > 0) {
         parts.push(human_speed(speed));
     }
     if let Some(eta) = eta_secs(item) {
@@ -118,7 +121,16 @@ fn progress_ratio(item: &DownloadItem) -> f64 {
     }
 }
 
+/// Gauge label: a real percentage only for a known positive total.
+///
+/// An unknown or zero total stays indeterminate — showing `0%` there would
+/// claim knowledge the transfer does not have. A finished row prints its
+/// outcome instead of a fraction, because the final file size is not the
+/// transferred size.
 fn progress_label(item: &DownloadItem) -> String {
+    if is_terminal(item) {
+        return item.state.clone();
+    }
     match item.total {
         Some(total) if total > 0 => format!(
             "{}% · {} из {}",
@@ -130,6 +142,14 @@ fn progress_label(item: &DownloadItem) -> String {
             human_size(item.transferred),
             human_size(total)
         ),
-        _ => human_size(item.transferred),
+        _ => format!("… · {}", human_size(item.transferred)),
     }
+}
+
+/// True once the row reached a terminal outcome and no transfer is running.
+fn is_terminal(item: &DownloadItem) -> bool {
+    matches!(
+        item.state.as_str(),
+        "готово" | "не добыто" | "ошибка" | CANCELLED
+    )
 }

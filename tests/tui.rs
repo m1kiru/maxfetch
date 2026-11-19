@@ -435,6 +435,80 @@ fn settings_navigation_does_not_touch_the_results_scroll() {
     );
 }
 
+#[test]
+fn an_unknown_total_is_never_shown_as_zero_percent() {
+    for total in [None, Some(0)] {
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Downloads;
+        app.downloads.push(DownloadItem {
+            title: "Get Lucky".into(),
+            source: SourceId::Soulseek,
+            state: "загрузка".into(),
+            transferred: 25,
+            total,
+            speed: None,
+            detail: None,
+        });
+
+        let text = draw_text(&app, 80, 24);
+
+        assert!(
+            !text.contains('%'),
+            "no percentage without a known total ({total:?}): {text:?}"
+        );
+        assert!(
+            text.contains('…'),
+            "the gauge stays indeterminate ({total:?}): {text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_known_total_shows_real_bytes_and_a_ratio() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Downloads;
+    app.downloads.push(DownloadItem {
+        title: "Get Lucky".into(),
+        source: SourceId::Soulseek,
+        state: "загрузка".into(),
+        transferred: 512,
+        total: Some(1024),
+        speed: None,
+        detail: None,
+    });
+
+    let text = draw_text(&app, 80, 24);
+
+    assert!(text.contains("50%"), "the ratio is real: {text:?}");
+    assert!(text.contains("512"), "the byte count is real: {text:?}");
+}
+
+#[test]
+fn a_finished_row_reports_its_outcome_instead_of_a_fraction() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Downloads;
+    app.downloads.push(DownloadItem {
+        title: "Get Lucky".into(),
+        source: SourceId::Soulseek,
+        state: "не добыто".into(),
+        transferred: 512,
+        total: Some(1024),
+        speed: None,
+        detail: Some("все кандидаты отбракованы".into()),
+    });
+
+    let text = draw_text(&app, 80, 24);
+
+    assert!(
+        text.contains("не добыто"),
+        "the outcome is visible: {text:?}"
+    );
+    assert!(
+        !text.contains("50%"),
+        "a rejected row must not look half-downloaded: {text:?}"
+    );
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }

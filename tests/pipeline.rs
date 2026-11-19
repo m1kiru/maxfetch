@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
@@ -320,6 +320,199 @@ fn text_query(text: &str) -> Query {
         text: Some(text.to_string()),
         ..Default::default()
     }
+}
+
+/// Records the source of every attempt the pipeline opens.
+#[derive(Default)]
+struct Attempts {
+    opens: Mutex<Vec<SourceId>>,
+    progress: AtomicUsize,
+    finished: AtomicUsize,
+}
+
+impl Attempts {
+    fn opens(&self) -> Vec<SourceId> {
+        self.opens.lock().expect("attempt lock").clone()
+    }
+}
+
+impl ProgressSink for Attempts {
+    fn on_attempt(&self, source: SourceId) {
+        self.opens.lock().expect("attempt lock").push(source);
+    }
+
+    fn on_progress(&self, _transferred: u64, _total: Option<u64>) {
+        self.progress.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_finished(&self, _transferred: u64) {
+        self.finished.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Each fallback candidate opens its own attempt, in the ranked order, and the
+/// sink is told which source is being tried.
+#[tokio::test]
+async fn on_attempt_fires_for_every_fallback_source_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let lying = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(24, 96000),
+        "sine_44100_s16.flac",
+    );
+    let honest = Fake::flac(
+        SourceId::Qobuz,
+        vec![rel(SourceId::Qobuz)],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(lying), Box::new(honest)],
+    );
+    let groups = pipeline
+        .search(&text_query("daft punk get lucky"))
+        .await
+        .unwrap();
+    let candidates = pipeline.candidates(&groups[0]).await.unwrap();
+    assert_eq!(candidates.len(), 2);
+
+    let sink = Attempts::default();
+    let result = pipeline.download(&candidates, &sink).await.unwrap();
+
+    assert!(result.rejected, "the 24/96 claim must be rejected");
+    assert_eq!(
+        sink.opens(),
+        vec![SourceId::Soulseek, SourceId::Qobuz],
+        "one attempt per candidate, in the ranked order"
+    );
+    assert_eq!(result.attempts, 2);
+}
+
+/// A retry of the same source opens a second attempt: the hook marks every
+/// transfer boundary, not just a change of source.
+#[tokio::test]
+async fn on_attempt_fires_for_a_retry_of_the_same_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let lying = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(24, 96000),
+        "sine_44100_s16.flac",
+    );
+    let honest = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(lying), Box::new(honest)],
+    );
+    let groups = pipeline
+        .search(&text_query("daft punk get lucky"))
+        .await
+        .unwrap();
+    let candidates = pipeline.candidates(&groups[0]).await.unwrap();
+    assert_eq!(candidates.len(), 2, "both fakes answer from one source id");
+
+    let sink = Attempts::default();
+    let result = pipeline.download(&candidates, &sink).await.unwrap();
+
+    assert_eq!(
+        sink.opens(),
+        vec![SourceId::Soulseek, SourceId::Soulseek],
+        "the retry opens a second attempt on the same source"
+    );
+    assert_eq!(result.attempts, 2);
+    assert!(!result.path.as_os_str().is_empty());
+}
+
+/// A source that never provides progress bytes still gets its attempt opened;
+/// the pipeline reports no finished transfer on a failed attempt.
+#[tokio::test]
+async fn a_failed_attempt_opens_once_and_never_reports_finished() {
+    struct Failing;
+
+    #[async_trait]
+    impl Source for Failing {
+        fn id(&self) -> SourceId {
+            SourceId::Soulseek
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                audio: true,
+                metadata_only: false,
+                lossless: true,
+                needs_auth: false,
+            }
+        }
+
+        fn auth_state(&self) -> AuthState {
+            AuthState::NotNeeded
+        }
+
+        async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+            Ok(Vec::new())
+        }
+
+        async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+            Ok(Vec::new())
+        }
+
+        async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+            Ok(vec![Candidate {
+                source: SourceId::Soulseek,
+                release: release.clone(),
+                quality: quality(16, 44100),
+                size_bytes: Some(1),
+                locator: locator(SourceId::Soulseek),
+            }])
+        }
+
+        async fn download(
+            &self,
+            _candidate: &Candidate,
+            _dest: &Path,
+            _sink: &dyn ProgressSink,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("peer went away")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(Failing)],
+    );
+    let candidate = Candidate {
+        source: SourceId::Soulseek,
+        release: rel(SourceId::Soulseek),
+        quality: quality(16, 44100),
+        size_bytes: Some(1),
+        locator: locator(SourceId::Soulseek),
+    };
+
+    let sink = Attempts::default();
+    let result = pipeline
+        .download(std::slice::from_ref(&candidate), &sink)
+        .await
+        .unwrap();
+
+    assert!(result.rejected);
+    assert_eq!(sink.opens(), vec![SourceId::Soulseek]);
+    assert_eq!(sink.progress.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        sink.finished.load(Ordering::SeqCst),
+        0,
+        "on_finished belongs to a complete transfer only"
+    );
 }
 
 #[tokio::test]
