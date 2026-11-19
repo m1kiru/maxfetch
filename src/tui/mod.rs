@@ -3,9 +3,10 @@
 //! [`App`] is input state only: it never touches the network or the disk, so
 //! every screen can be rendered and every key pressed from a test. Work that
 //! needs the pipeline is expressed as an [`Action`] and performed by the
-//! [`run`] event loop, which owns the [`Pipeline`].
+//! [`run`] event loop, which dispatches to an isolated pipeline worker.
 
 mod views;
+mod worker;
 
 pub use views::downloads::transfer_line;
 
@@ -24,12 +25,10 @@ use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{self, Config, Credentials};
-use crate::db::Db;
-use crate::fetch::NoopSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
-use crate::pipeline::Pipeline;
-use crate::sources::{self, AuthState, Query, SourceStatus};
+use crate::sources::{AuthState, Query, SourceStatus};
+use worker::{DownloadRequest, JobId, Work, WorkerEvent, WorkerHandle};
 
 /// How many log lines the in-memory journal keeps.
 const LOG_LIMIT: usize = 500;
@@ -185,6 +184,14 @@ pub struct App {
     search_command_mode: bool,
     pub(crate) dirty: bool,
     pub(crate) help: bool,
+    next_job: JobId,
+    search_job: Option<JobId>,
+    expand_job: Option<(JobId, JobId, usize, ReleaseGroup)>,
+    results_generation: JobId,
+    download_job: Option<JobId>,
+    download_rows: Vec<(JobId, u64, u64, usize)>,
+    sources_job: Option<JobId>,
+    activity: String,
 }
 
 impl App {
@@ -211,6 +218,14 @@ impl App {
             search_command_mode: false,
             dirty: false,
             help: false,
+            next_job: 0,
+            search_job: None,
+            expand_job: None,
+            results_generation: 0,
+            download_job: None,
+            download_rows: Vec::new(),
+            sources_job: None,
+            activity: String::new(),
         }
     }
 
@@ -687,9 +702,10 @@ pub fn render(frame: &mut Frame, app: &App) {
             "Tab/Shift+Tab — экраны · / — поиск · Enter — раскрыть · Space — отметить · d — скачать · a — лучшее · s — настройки · ? — помощь · q — выход",
         ),
         Line::from(format!(
-            "Библиотека: {} · источников включено: {}",
+            "Библиотека: {} · источников включено: {} · {}",
             app.config.library.path.display(),
-            app.config.sources.enabled.len()
+            app.config.sources.enabled.len(),
+            app.activity
         )),
     ];
     frame.render_widget(Paragraph::new(footer), footer_area);
@@ -729,254 +745,370 @@ fn render_help(frame: &mut Frame, area: Rect) {
     );
 }
 
-/// Runs the shell until the user quits.
+/// Runs the shell; the UI never owns a Pipeline or awaits a network operation.
 pub async fn run(config: Config) -> Result<()> {
-    // These calls stay blocking on purpose: `Db` is not `Sync`, so they cannot
-    // move to `spawn_blocking` without reworking the database layer.
     let credentials = Credentials::load_from(&config::config_dir())?;
-    let db = Db::open(&config::state_path())?;
-    let pipeline = Pipeline::new(config.clone(), db, sources::registry(&config, &credentials));
+    let mut worker = worker::start(config.clone(), credentials)?;
     let mut app = App::new(config);
-    app.status = pipeline.source_statuses();
-
-    // `try_init` reports failures instead of panicking; `restore` runs on both
-    // the success and the error path so the terminal never stays in raw mode.
     let mut terminal = ratatui::try_init()?;
-    let outcome = event_loop(&mut terminal, &mut app, &pipeline).await;
+    let outcome = event_loop(&mut terminal, &mut app, &mut worker).await;
     ratatui::restore();
     outcome
+}
+
+enum UiEvent {
+    Key(KeyEvent),
+    Tick,
+    Worker(Option<WorkerEvent>),
+}
+
+async fn select_event(
+    input: impl std::future::Future<Output = Option<std::io::Result<Event>>>,
+    tick: impl std::future::Future<Output = ()>,
+    worker: impl std::future::Future<Output = Option<WorkerEvent>>,
+) -> Option<UiEvent> {
+    tokio::select! {
+        event = input => match event {
+            Some(Ok(Event::Key(key))) => Some(UiEvent::Key(key)),
+            Some(Ok(_)) => Some(UiEvent::Tick),
+            Some(Err(err)) => { tracing::warn!(error = %err, "terminal event stream failed"); Some(UiEvent::Tick) },
+            None => None,
+        },
+        event = worker => Some(UiEvent::Worker(event)),
+        _ = tick => Some(UiEvent::Tick),
+    }
+}
+
+// Both the real event loop and deterministic test driver use this reducer/dispatch.
+fn step(app: &mut App, worker: &WorkerHandle, event: UiEvent) -> Result<()> {
+    match event {
+        UiEvent::Key(key) => app.on_key(key)?,
+        UiEvent::Tick => {}
+        UiEvent::Worker(Some(event)) => app.apply_worker_event(event),
+        UiEvent::Worker(None) => app.worker_failed("исполнитель отключился".into()),
+    }
+    if !app.should_quit {
+        for action in std::mem::take(&mut app.pending) {
+            apply_action(app, worker, action);
+        }
+    }
+    Ok(())
 }
 
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    pipeline: &Pipeline,
+    worker: &mut WorkerHandle,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
-
-    loop {
+    let mut connected = true;
+    while !app.should_quit {
         terminal.draw(|frame| render(frame, app))?;
-        // The panels do not know their height until the terminal is created, so
-        // the event loop writes it: tabs take one row, the footer takes two.
         let viewport = terminal.size()?.height.saturating_sub(3) as usize;
         app.results_scroll.viewport = viewport;
         app.downloads_scroll.viewport = viewport;
-
-        for action in std::mem::take(&mut app.pending) {
-            apply_action(app, pipeline, action).await;
-        }
-
-        tokio::select! {
-            event = events.next() => match event {
-                Some(Ok(Event::Key(key))) => app.on_key(key)?,
-                Some(Ok(_)) => {}
-                Some(Err(err)) => tracing::warn!(error = %err, "terminal event stream failed"),
-                None => break,
+        let Some(event) = select_event(
+            events.next(),
+            async {
+                tick.tick().await;
             },
-            _ = tick.tick() => {}
-        }
-
-        if app.should_quit {
+            async {
+                if connected {
+                    worker.events.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            },
+        )
+        .await
+        else {
             break;
+        };
+        if matches!(event, UiEvent::Worker(None)) {
+            connected = false;
         }
+        step(app, worker, event)?;
     }
-
     Ok(())
 }
 
-/// Performs one queued action; failures are logged, never fatal.
-async fn apply_action(app: &mut App, pipeline: &Pipeline, action: Action) {
-    match action {
+fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
+    app.next_job += 1;
+    let id = app.next_job;
+    let work = match action {
         Action::Search => {
-            let query = Query {
+            if let Some(old) = app.search_job.take() {
+                worker.cancel(old);
+            }
+            if let Some((old, ..)) = app.expand_job.take() {
+                worker.cancel(old);
+            }
+            app.search_job = Some(id);
+            app.results_generation = id;
+            app.expanded = None;
+            app.candidates.clear();
+            Work::Search(Query {
                 text: Some(app.query.clone()),
                 url: None,
                 items: Vec::new(),
-            };
-            match pipeline.search(&query).await {
-                Ok(groups) => {
-                    let found = groups.len();
-                    app.groups = groups;
-                    app.selected = 0;
-                    app.expanded = None;
-                    app.candidates.clear();
-                    app.marked.clear();
-                    app.results_scroll.reset();
-                    app.log_line("поиск", format!("найдено групп: {found}"));
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "search failed");
-                    app.log_line("ошибка", err.to_string());
-                }
-            }
+            })
         }
         Action::Expand => {
+            if app.search_job.is_some() {
+                return;
+            }
             let Some(group) = app.groups.get(app.selected).cloned() else {
                 app.log_line("ошибка", "нечего раскрывать");
                 return;
             };
-            let index = app.selected;
-            match pipeline.candidates(&group).await {
-                Ok(candidates) => {
-                    let found = candidates.len();
-                    app.candidates = candidates;
-                    // The screen keeps its own index of the open release: the
-                    // candidate cursor takes over `selected` from here on.
-                    app.expanded = Some(index);
-                    app.selected = 0;
-                    app.results_scroll.reset();
-                    app.screen = Screen::Candidates;
-                    app.log_line("кандидаты", format!("кандидатов: {found}"));
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "candidates failed");
-                    app.log_line("ошибка", err.to_string());
-                }
+            if let Some((old, ..)) = app.expand_job.take() {
+                worker.cancel(old);
             }
+            app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
+            Work::Expand(group)
+        }
+        Action::DownloadMarked | Action::DownloadBest => {
+            if app.download_job.is_some() {
+                return;
+            }
+            let candidates_screen = app.screen == Screen::Candidates;
+            let indices = if candidates_screen {
+                app.expanded.into_iter().collect::<Vec<_>>()
+            } else if action == Action::DownloadBest || app.marked.is_empty() {
+                vec![app.selected]
+            } else {
+                app.marked.iter().copied().collect()
+            };
+            let mut requests = Vec::new();
+            for index in indices {
+                let Some(group) = app.groups.get(index).cloned() else {
+                    continue;
+                };
+                let row = app.downloads.len() as u64;
+                let title = format!("{} — {}", group.primary.artist, group.primary.title);
+                let source = group.primary.source;
+                app.push_download(DownloadItem {
+                    title: title.clone(),
+                    source,
+                    state: "ожидание".into(),
+                    transferred: 0,
+                    total: None,
+                    speed: None,
+                    detail: None,
+                });
+                app.download_rows.push((id, row, 0, row as usize));
+                requests.push(DownloadRequest {
+                    row,
+                    attempt: 0,
+                    title,
+                    source,
+                    group,
+                    candidates: candidates_screen.then(|| app.candidates.clone()),
+                });
+            }
+            if requests.is_empty() {
+                app.log_line("ошибка", "нечего качать");
+                return;
+            }
+            app.download_job = Some(id);
+            Work::Downloads(requests)
         }
         Action::CheckSources => {
-            app.status = pipeline.source_statuses();
-            let found = app.status.len();
-            app.log_line("источники", format!("проверено источников: {found}"));
+            if app.sources_job.is_some() {
+                return;
+            }
+            app.sources_job = Some(id);
+            Work::CheckSources
         }
-        Action::DownloadMarked => download(app, pipeline, false).await,
-        Action::DownloadBest => download(app, pipeline, true).await,
-        Action::SaveConfig => match app.config.save_to(&config::config_dir()) {
-            Ok(()) => {
-                app.dirty = false;
-                app.log_line("настройки", "конфигурация сохранена");
+        Action::SaveConfig => {
+            match app.config.save_to(&config::config_dir()) {
+                Ok(()) => {
+                    app.dirty = false;
+                    app.log_line("настройки", "конфигурация сохранена");
+                }
+                Err(err) => app.log_line("ошибка", err.to_string()),
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "saving the config failed");
-                app.log_line("ошибка", err.to_string());
-            }
-        },
-    }
-}
-
-/// Downloads the marked groups, or the selection, or the candidates on screen.
-///
-/// `best_only` never narrows the candidate list: [`Pipeline::download`] verifies
-/// every candidate in the order it is given and falls back to the next one, so a
-/// truncated list would turn recoverable failures into "не добыто". The flag only
-/// decides which *groups* are fetched — the selection alone instead of the marks.
-async fn download(app: &mut App, pipeline: &Pipeline, best_only: bool) {
-    if app.screen == Screen::Candidates {
-        // `selected` is the candidate cursor here; the open release lives in
-        // `expanded`, and every candidate of that group is a fallback.
-        let Some(group) = app.expanded.and_then(|index| app.groups.get(index)) else {
-            app.log_line("ошибка", "нечего качать");
             return;
-        };
-        let title = format!("{} — {}", group.primary.artist, group.primary.title);
-        let source = group.primary.source;
-        let candidates = app.candidates.clone();
-        fetch_and_store(app, pipeline, title, source, candidates).await;
-        return;
-    }
-
-    let indices: Vec<usize> = if best_only || app.marked.is_empty() {
-        vec![app.selected]
-    } else {
-        app.marked.iter().copied().collect()
+        }
     };
-
-    for index in indices {
-        let Some(group) = app.groups.get(index).cloned() else {
-            continue;
-        };
-        let title = format!("{} — {}", group.primary.artist, group.primary.title);
-        let source = group.primary.source;
-        let candidates = match pipeline.candidates(&group).await {
-            Ok(candidates) => candidates,
-            Err(err) => {
-                tracing::warn!(error = %err, "candidates failed");
-                app.log_line("ошибка", err.to_string());
-                continue;
-            }
-        };
-        fetch_and_store(app, pipeline, title, source, candidates).await;
+    if let Err(err) = worker.submit(id, work) {
+        app.finish_job(id, Some(err.to_string()));
     }
+    app.refresh_activity();
 }
 
-/// Runs one verified download and turns the outcome into a Downloads row.
-async fn fetch_and_store(
-    app: &mut App,
-    pipeline: &Pipeline,
-    title: String,
-    source: SourceId,
-    candidates: Vec<Candidate>,
-) {
-    if candidates.is_empty() {
-        app.push_download(DownloadItem {
-            title: title.clone(),
-            source,
-            state: "не добыто".to_string(),
-            transferred: 0,
-            total: None,
-            speed: None,
-            detail: Some("кандидатов нет".to_string()),
-        });
-        app.log_line("загрузка", format!("{title}: кандидатов нет"));
-        return;
+impl App {
+    fn refresh_activity(&mut self) {
+        let mut phases = Vec::new();
+        if self.search_job.is_some() {
+            phases.push("поиск…");
+        }
+        if self.expand_job.is_some() {
+            phases.push("кандидаты…");
+        }
+        if self.download_job.is_some() {
+            phases.push("загрузка…");
+        }
+        if self.sources_job.is_some() {
+            phases.push("источники…");
+        }
+        if !phases.is_empty() {
+            self.activity = phases.join(" · ");
+        }
     }
 
-    let source = candidates.first().map(|c| c.source).unwrap_or(source);
-    match pipeline.download(&candidates, &NoopSink).await {
-        Ok(result) => {
-            // `rejected` is sticky in `Pipeline::download`: it stays set after an
-            // attempt fails even when a later candidate succeeds. A delivered
-            // file is the only proof of success, so the path decides.
-            let failed = result.path.as_os_str().is_empty();
-            let total = if failed {
-                None
-            } else {
-                std::fs::metadata(&result.path).ok().map(|meta| meta.len())
-            };
-            let (state, detail) = if failed {
-                (
-                    "не добыто".to_string(),
-                    Some(
-                        result
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "все кандидаты отбракованы".to_string()),
-                    ),
-                )
-            } else {
-                (
-                    "готово".to_string(),
-                    Some(result.path.display().to_string()),
-                )
-            };
-            app.push_download(DownloadItem {
-                title: title.clone(),
-                source,
-                state: state.clone(),
-                transferred: total.unwrap_or(0),
-                total,
-                speed: None,
-                detail: detail.clone(),
-            });
-            let message = match detail {
-                Some(detail) => format!("{title}: {state} ({detail})"),
-                None => format!("{title}: {state}"),
-            };
-            app.log_line("загрузка", message);
+    fn finish_job(&mut self, id: JobId, failure: Option<String>) {
+        let mut matched = false;
+        if self.search_job == Some(id) {
+            self.search_job = None;
+            matched = true;
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "download failed");
-            app.push_download(DownloadItem {
-                title: title.clone(),
+        if self.expand_job.as_ref().is_some_and(|job| job.0 == id) {
+            self.expand_job = None;
+            matched = true;
+        }
+        if self.sources_job == Some(id) {
+            self.sources_job = None;
+            matched = true;
+        }
+        if self.download_job == Some(id) {
+            self.download_job = None;
+            matched = true;
+            for &(job, _, _, index) in &self.download_rows {
+                if job == id
+                    && let Some(row) = self.downloads.get_mut(index)
+                    && row.state == "ожидание"
+                {
+                    row.state = "ошибка".into();
+                    row.detail = Some(
+                        failure
+                            .clone()
+                            .unwrap_or_else(|| "загрузка не завершена".into()),
+                    );
+                }
+            }
+            self.download_rows.retain(|row| row.0 != id);
+        }
+        if matched {
+            if let Some(failure) = failure {
+                self.activity = failure.clone();
+                self.log_line("ошибка", failure);
+            } else {
+                self.activity = "завершено".into();
+            }
+        }
+        self.refresh_activity();
+    }
+
+    fn worker_failed(&mut self, error: String) {
+        let jobs = [
+            self.search_job,
+            self.expand_job.as_ref().map(|job| job.0),
+            self.download_job,
+            self.sources_job,
+        ];
+        for id in jobs.into_iter().flatten() {
+            self.finish_job(id, Some(error.clone()));
+        }
+        self.activity = error;
+    }
+
+    fn apply_worker_event(&mut self, event: WorkerEvent) {
+        if self.should_quit {
+            return;
+        }
+        match event {
+            WorkerEvent::Ready(statuses) => self.status = statuses,
+            WorkerEvent::Failed(error) => self.worker_failed(error),
+            WorkerEvent::Search(id, result) if self.search_job == Some(id) => match result {
+                Ok(groups) => {
+                    self.groups = groups;
+                    self.selected = 0;
+                    self.expanded = None;
+                    self.candidates.clear();
+                    self.marked.clear();
+                    self.results_scroll.reset();
+                    self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
+                    self.finish_job(id, None);
+                }
+                Err(err) => self.finish_job(id, Some(err)),
+            },
+            WorkerEvent::Expand(id, result)
+                if self.expand_job.as_ref().is_some_and(|job| job.0 == id) =>
+            {
+                let (_, generation, index, group) = self.expand_job.as_ref().unwrap();
+                if *generation != self.results_generation || self.groups.get(*index) != Some(group)
+                {
+                    self.finish_job(id, Some("раскрытие устарело".into()));
+                    return;
+                }
+                let index = *index;
+                match result {
+                    Ok(candidates) => {
+                        self.candidates = candidates;
+                        self.expanded = Some(index);
+                        self.selected = 0;
+                        self.results_scroll.reset();
+                        self.screen = Screen::Candidates;
+                        self.log_line(
+                            "кандидаты",
+                            format!("кандидатов: {}", self.candidates.len()),
+                        );
+                        self.finish_job(id, None);
+                    }
+                    Err(err) => self.finish_job(id, Some(err)),
+                }
+            }
+            WorkerEvent::Download {
+                job,
+                row,
+                attempt,
                 source,
-                state: "ошибка".to_string(),
-                transferred: 0,
-                total: None,
-                speed: None,
-                detail: Some(err.to_string()),
-            });
-            app.log_line("ошибка", format!("{title}: {err}"));
+                result,
+            } if self.download_job == Some(job) => {
+                let Some(&(_, _, _, index)) = self
+                    .download_rows
+                    .iter()
+                    .find(|r| (r.0, r.1, r.2) == (job, row, attempt))
+                else {
+                    return;
+                };
+                let item = &mut self.downloads[index];
+                item.source = source;
+                match result {
+                    Ok(result) if !result.path.as_os_str().is_empty() => {
+                        item.state = "готово".into();
+                        item.detail = Some(result.path.display().to_string());
+                    }
+                    Ok(result) => {
+                        item.state = "не добыто".into();
+                        item.detail = Some(
+                            result
+                                .reason
+                                .unwrap_or_else(|| "все кандидаты отбракованы".into()),
+                        );
+                    }
+                    Err(err) => {
+                        item.state = "ошибка".into();
+                        item.detail = Some(err);
+                    }
+                }
+                let message = format!(
+                    "{}: {} ({})",
+                    item.title,
+                    item.state,
+                    item.detail.as_deref().unwrap_or("")
+                );
+                self.log_line("загрузка", message);
+            }
+            WorkerEvent::Statuses(id, statuses) if self.sources_job == Some(id) => {
+                self.status = statuses;
+                self.finish_job(id, None);
+            }
+            WorkerEvent::Finished(id) => self.finish_job(id, None),
+            WorkerEvent::Cancelled(id) => self.finish_job(id, Some("отменено".into())),
+            _ => {}
         }
     }
 }
@@ -994,18 +1126,25 @@ mod tests {
     use crate::fetch::ProgressSink;
     use crate::matching::ReleaseGroup;
     use crate::model::{Container, Locator, Quality, Release};
+    use crate::pipeline::Pipeline;
     use crate::sources::{AuthState, Capabilities, Source};
 
     /// The first candidate of the group fails, the second is accepted, so
     /// "не добыто" means the list was truncated to one entry.
     struct Flaky {
         requested: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+        entered: Option<std::sync::Arc<tokio::sync::Notify>>,
+        candidates_gate: bool,
     }
 
     impl Flaky {
         fn new() -> Flaky {
             Flaky {
                 requested: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                gate: None,
+                entered: None,
+                candidates_gate: false,
             }
         }
     }
@@ -1030,6 +1169,12 @@ mod tests {
         }
 
         async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+            if let Some(gate) = &self.gate {
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                gate.notified().await;
+            }
             Ok(Vec::new())
         }
 
@@ -1038,6 +1183,14 @@ mod tests {
         }
 
         async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+            if self.candidates_gate
+                && let Some(gate) = &self.gate
+            {
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                gate.notified().await;
+            }
             Ok(vec![
                 candidate(release, "first.flac", 24, 96_000),
                 candidate(release, "second.flac", 16, 44_100),
@@ -1124,6 +1277,225 @@ mod tests {
         )
     }
 
+    fn gated_worker(
+        config: Config,
+        candidates: bool,
+    ) -> (
+        WorkerHandle,
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let mut source = Flaky::new();
+        source.gate = Some(gate.clone());
+        source.entered = Some(entered.clone());
+        source.candidates_gate = candidates;
+        let worker = worker::start_with(move || Ok(pipeline(source, &config))).unwrap();
+        (worker, entered, gate)
+    }
+
+    fn draw_test(app: &App) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+    }
+
+    async fn live_input_and_tick(app: &mut App, worker: &mut WorkerHandle, key: KeyCode) {
+        let event = select_event(
+            std::future::ready(Some(Ok(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))))),
+            std::future::pending(),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        step(app, worker, event).unwrap();
+        let event = select_event(
+            std::future::pending(),
+            std::future::ready(()),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        step(app, worker, event).unwrap();
+        draw_test(app);
+    }
+
+    async fn settle(app: &mut App, worker: &mut WorkerHandle) {
+        // Timeout is only a failure guard; successful advancement is event-driven.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.search_job.is_some()
+                || app.expand_job.is_some()
+                || app.download_job.is_some()
+                || app.sources_job.is_some()
+            {
+                let event = worker.events.recv().await;
+                step(app, worker, UiEvent::Worker(event)).unwrap();
+            }
+        })
+        .await
+        .expect("worker must deliver a terminal outcome");
+    }
+
+    #[tokio::test]
+    async fn background_candidates_keeps_input_live() {
+        let config = Config::default();
+        let (mut worker, entered, gate) = gated_worker(config.clone(), true);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("One")];
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        entered.notified().await;
+        live_input_and_tick(&mut app, &mut worker, KeyCode::Down).await;
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        step(&mut app, &worker, UiEvent::Tick).unwrap();
+        draw_test(&app);
+        assert_eq!(app.screen, Screen::Candidates);
+        assert!(app.expand_job.is_some());
+        gate.notify_one();
+        settle(&mut app, &mut worker).await;
+        assert_eq!(app.candidates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn superseded_results_are_ignored() {
+        let config = Config::default();
+        let (mut worker, entered, gate) = gated_worker(config.clone(), false);
+        let mut app = App::new(config);
+        apply_action(&mut app, &worker, Action::Search);
+        entered.notified().await;
+        let old = app.search_job.unwrap();
+        apply_action(&mut app, &worker, Action::Search);
+        let current = app.search_job.unwrap();
+        app.apply_worker_event(WorkerEvent::Search(old, Ok(vec![group("stale")])));
+        app.apply_worker_event(WorkerEvent::Finished(old));
+        assert!(app.groups.is_empty());
+        assert_eq!(app.search_job, Some(current));
+        entered.notified().await; // replacement starts without opening the old gate
+        gate.notify_one();
+        settle(&mut app, &mut worker).await;
+        app.groups = vec![group("one"), group("two")];
+        apply_action(&mut app, &worker, Action::Expand);
+        let old = app.expand_job.as_ref().unwrap().0;
+        app.selected = 1;
+        apply_action(&mut app, &worker, Action::Expand);
+        let new = app.expand_job.as_ref().unwrap().0;
+        app.apply_worker_event(WorkerEvent::Expand(old, Ok(Vec::new())));
+        assert_eq!(app.expand_job.as_ref().unwrap().0, new);
+        app.groups[1] = group("changed identity");
+        app.apply_worker_event(WorkerEvent::Expand(new, Ok(Vec::new())));
+        assert!(app.expanded.is_none());
+        assert!(app.expand_job.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_failure_clears_busy() {
+        let mut worker =
+            worker::start_with(|| anyhow::bail!("controlled startup failure")).unwrap();
+        let mut app = App::new(Config::default());
+        apply_action(&mut app, &worker, Action::Search);
+        let event = worker.events.recv().await;
+        step(&mut app, &worker, UiEvent::Worker(event)).unwrap();
+        assert!(app.search_job.is_none());
+        assert!(app.activity.contains("failure"));
+        app.search_job = Some(42);
+        app.expand_job = Some((43, 0, 0, group("one")));
+        step(&mut app, &worker, UiEvent::Worker(None)).unwrap();
+        assert!(app.search_job.is_none());
+        assert!(app.expand_job.is_none());
+    }
+
+    #[tokio::test]
+    async fn quit_does_not_wait_for_worker() {
+        let config = Config::default();
+        let (mut worker, entered, _gate) = gated_worker(config.clone(), false);
+        let mut app = App::new(config);
+        apply_action(&mut app, &worker, Action::Search);
+        entered.notified().await;
+        live_input_and_tick(&mut app, &mut worker, KeyCode::Char('/')).await;
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert!(app.should_quit);
+        drop(worker); // no join and no source gate release
+        app.apply_worker_event(WorkerEvent::Search(1, Ok(vec![group("late")])));
+        assert!(app.groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn download_snapshot_deduplicates_and_survives_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let (mut worker, entered, gate) = gated_worker(config.clone(), true);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("snapshot")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        entered.notified().await;
+        let job = app.download_job.unwrap();
+        apply_action(&mut app, &worker, Action::DownloadMarked);
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.download_job, Some(job));
+        app.groups.clear();
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        gate.notify_one();
+        settle(&mut app, &mut worker).await;
+        assert_eq!(app.downloads[0].title, "Daft Punk — snapshot");
+        assert_ne!(app.downloads[0].state, "ожидание");
+    }
+
+    #[tokio::test]
+    async fn background_search_keeps_input_and_ticks_live() {
+        let config = Config::default();
+        let (mut worker, entered, gate) = gated_worker(config.clone(), false);
+        let mut app = App::new(config);
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        entered.notified().await;
+        live_input_and_tick(&mut app, &mut worker, KeyCode::Char('/')).await;
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+        step(&mut app, &worker, UiEvent::Tick).unwrap();
+        draw_test(&app);
+        assert_eq!(app.query, "x");
+        assert!(app.search_job.is_some());
+        gate.notify_one();
+        settle(&mut app, &mut worker).await;
+        assert!(app.search_job.is_none());
+    }
+
     /// `a` must hand the whole ranked list to the pipeline so a failed first
     /// candidate falls back instead of reporting "не добыто".
     #[tokio::test]
@@ -1132,13 +1504,15 @@ mod tests {
         let config = config_in(dir.path());
         let source = Flaky::new();
         let requested = std::sync::Arc::clone(&source.requested);
-        let pipeline = pipeline(source, &config);
+        let worker_config = config.clone();
+        let mut worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
 
         let mut app = App::new(config);
         app.groups = vec![group("Get Lucky")];
         app.selected = 0;
 
-        download(&mut app, &pipeline, true).await;
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        settle(&mut app, &mut worker).await;
 
         let attempted: Vec<String> = requested.lock().map(|log| log.clone()).unwrap_or_default();
         assert_eq!(app.downloads.len(), 1, "one row per group");
@@ -1160,7 +1534,9 @@ mod tests {
     async fn the_candidates_screen_downloads_the_expanded_group() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(dir.path());
-        let pipeline = pipeline(Flaky::new(), &config);
+        let worker_config = config.clone();
+        let mut worker =
+            worker::start_with(move || Ok(pipeline(Flaky::new(), &worker_config))).unwrap();
 
         let mut app = App::new(config);
         app.groups = vec![group("One More Time"), group("Get Lucky")];
@@ -1172,7 +1548,8 @@ mod tests {
         ];
         app.screen = Screen::Candidates;
 
-        download(&mut app, &pipeline, false).await;
+        apply_action(&mut app, &worker, Action::DownloadMarked);
+        settle(&mut app, &mut worker).await;
 
         assert_eq!(app.downloads.len(), 1);
         assert_eq!(
