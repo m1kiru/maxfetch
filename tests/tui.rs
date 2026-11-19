@@ -21,9 +21,72 @@ fn tab_switches_between_screens() {
 #[test]
 fn q_quits() {
     let mut app = App::new(Config::default());
+    app.on_key(key(KeyCode::Esc)).unwrap();
     app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.should_quit);
+}
+
+#[test]
+fn search_reserved_chars_are_text_from_first_key() {
+    for first in ['q', 's', '?'] {
+        let mut app = App::new(Config::default());
+        let query = format!("{first}{first}qs?");
+        for character in query.chars() {
+            app.on_key(key(KeyCode::Char(character))).unwrap();
+            assert!(!app.should_quit);
+            assert_eq!(app.screen, Screen::Search);
+            assert!(!draw_text(&app, 100, 24).contains("Помощь"));
+        }
+        assert_eq!(app.query, query);
+    }
+}
+
+#[test]
+fn escape_restores_global_shortcuts_without_erasing_query() {
+    for shortcut in ['q', 's', '?'] {
+        let mut app = App::new(Config::default());
+        app.on_key(key(KeyCode::Char('x'))).unwrap();
+        app.on_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.query, "x");
+        app.on_key(key(KeyCode::Char(shortcut))).unwrap();
+        assert_eq!(app.query, "x");
+        assert_eq!(app.should_quit, shortcut == 'q');
+        assert_eq!(
+            app.screen,
+            if shortcut == 's' {
+                Screen::Settings
+            } else {
+                Screen::Search
+            }
+        );
+        assert_eq!(draw_text(&app, 100, 24).contains("Помощь"), shortcut == '?');
+    }
+
+    let mut app = App::new(Config::default());
+    app.on_key(key(KeyCode::Char('x'))).unwrap();
+    app.on_key(key(KeyCode::Esc)).unwrap();
+    app.on_key(key(KeyCode::Char('/'))).unwrap();
+    for character in "qs?".chars() {
+        app.on_key(key(KeyCode::Char(character))).unwrap();
+    }
+    assert_eq!(app.query, "xqs?");
+    assert_eq!(app.screen, Screen::Search);
+    assert!(!app.should_quit);
+    assert!(!draw_text(&app, 100, 24).contains("Помощь"));
+}
+
+#[test]
+fn tabs_keep_working_while_editing_search() {
+    let mut app = App::new(Config::default());
+    app.on_key(key(KeyCode::Char('x'))).unwrap();
+    app.on_key(key(KeyCode::Tab)).unwrap();
+    assert_eq!(app.screen, Screen::Results);
+    app.on_key(key(KeyCode::Char('s'))).unwrap();
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(app.query, "x");
+    app.on_key(key(KeyCode::BackTab)).unwrap();
+    assert_eq!(app.screen, Screen::Sources);
 }
 
 #[test]

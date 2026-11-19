@@ -181,6 +181,8 @@ pub struct App {
     pub(crate) marked: BTreeSet<usize>,
     pub(crate) pending: Vec<Action>,
     pub(crate) editing: bool,
+    /// Esc keeps Search in command mode until `/` explicitly resumes input.
+    search_command_mode: bool,
     pub(crate) dirty: bool,
     pub(crate) help: bool,
 }
@@ -206,6 +208,7 @@ impl App {
             marked: BTreeSet::new(),
             pending: Vec::new(),
             editing: false,
+            search_command_mode: false,
             dirty: false,
             help: false,
         }
@@ -281,7 +284,7 @@ impl App {
             return Ok(());
         }
 
-        // Global keys come first: they work on every screen.
+        // Screen navigation stays available even while editing.
         match key.code {
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.switch_screen(self.screen.previous());
@@ -295,6 +298,31 @@ impl App {
                 self.switch_screen(self.screen.next());
                 return Ok(());
             }
+            _ => {}
+        }
+
+        if self.editing || (self.screen == Screen::Search && !self.search_command_mode) {
+            match key.code {
+                KeyCode::Char('/') if !self.editing => self.editing = true,
+                KeyCode::Char(c) => {
+                    self.query.push(c);
+                    self.editing = true;
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                }
+                KeyCode::Esc => {
+                    self.editing = false;
+                    self.search_command_mode = true;
+                }
+                KeyCode::Enter => self.commit_edit(),
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // Character shortcuts apply only outside text input.
+        match key.code {
             KeyCode::Char('q') => {
                 self.should_quit = true;
                 return Ok(());
@@ -310,27 +338,10 @@ impl App {
             _ => {}
         }
 
-        if self.editing {
-            match key.code {
-                KeyCode::Char(c) => self.query.push(c),
-                KeyCode::Backspace => {
-                    self.query.pop();
-                }
-                KeyCode::Esc => {
-                    self.editing = false;
-                    self.query.clear();
-                }
-                KeyCode::Enter => self.commit_edit(),
-                _ => {}
-            }
-            return Ok(());
-        }
-
         match self.screen {
             Screen::Search => match key.code {
-                KeyCode::Char('/') => self.editing = true,
-                KeyCode::Char(c) => {
-                    self.query.push(c);
+                KeyCode::Char('/') => {
+                    self.search_command_mode = false;
                     self.editing = true;
                 }
                 KeyCode::Backspace => {
@@ -498,6 +509,7 @@ impl App {
         if self.screen == Screen::Settings && screen != Screen::Settings && self.dirty {
             self.pending.push(Action::SaveConfig);
         }
+        self.editing = false;
         self.screen = screen;
         self.results_scroll.reset();
         self.downloads_scroll.reset();
@@ -531,6 +543,9 @@ impl App {
     /// Ends the text-editing mode: commit on Settings, search everywhere else.
     fn commit_edit(&mut self) {
         self.editing = false;
+        if self.screen == Screen::Search {
+            self.search_command_mode = true;
+        }
         if self.screen != Screen::Settings {
             self.pending.push(Action::Search);
             return;
