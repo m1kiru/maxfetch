@@ -1,10 +1,9 @@
 //! The fetch pipeline: the single place where the domain meets the sources.
 //!
 //! A [`Pipeline`] owns the configuration, the library database and the set of
-//! sources. It searches (first through the release cache, then through the
-//! sources), ranks the downloadable candidates and downloads them one by one,
-//! verifying the measured quality of every file against what the source
-//! claimed.
+//! sources. It searches the sources (reporting results as they arrive), ranks
+//! the downloadable candidates and downloads them one by one, verifying the
+//! measured quality of every file against what the source claimed.
 //!
 //! Three rules follow from the stage contract:
 //!
@@ -18,17 +17,19 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::dedup;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
-use crate::matching::{ReleaseGroup, group_releases, match_key};
-use crate::model::{Candidate, Container, Quality, Release, SourceId};
+use crate::matching::{ReleaseGroup, group_releases};
+use crate::model::{Candidate, Container, Quality, SourceId};
 use crate::probe::{ProbeResult, probe};
 use crate::quality::{compare_quality, rank_candidates};
-use crate::sources::{Query, Source, SourceStatus, enabled_in, skip_reason};
+use crate::sources::{Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason};
 use crate::tags::{TagMeta, write_tags};
 
 /// Search, candidate ranking and verified downloading over the enabled sources.
@@ -108,65 +109,68 @@ impl Pipeline {
 
     /// Searches the sources, grouped and merged across sources.
     ///
-    /// A text query is answered from the release cache when a row for it is
-    /// still fresh; a file/URL query always goes to the sources. Each result
-    /// group is written back to the cache, and a text query additionally stores
-    /// one row under the key of the query itself so that the next identical
-    /// search hits the cache instead of the network.
+    /// A wrapper over [`Pipeline::search_observed`] with a no-op observer: the
+    /// final groups are identical, only the intermediate snapshots are dropped.
+    /// Every text query reaches the sources; the release cache is written back
+    /// but never consulted, so a fresh search cannot be masked by a stale row.
     pub async fn search(&self, q: &Query) -> anyhow::Result<Vec<ReleaseGroup>> {
-        let text = q.text.clone();
-        let cache_key = text.as_deref().map(query_key);
+        self.search_observed(q, &NoopObserver).await
+    }
 
-        if let Some(key) = cache_key.as_deref()
-            && self.db.release_is_fresh(key)?
-            && let Some(cached) = self.db.get_release(key)?
-        {
-            let source = cached.source;
-            return Ok(vec![ReleaseGroup {
-                primary: cached.clone(),
-                members: vec![cached],
-                sources: vec![source],
-            }]);
-        }
-
-        let by_text = text.is_some();
+    /// Searches the sources, reporting each one as soon as it answers.
+    ///
+    /// Every runnable source is queried in parallel. After a source completes,
+    /// the observer receives the full snapshot of everything accumulated so
+    /// far, so a caller can render results while slower sources are still
+    /// working. A failing source does not fail the search: it is logged, handed
+    /// to the observer and skipped.
+    ///
+    /// A text query always goes to the sources. The release cache is still
+    /// written back for every found group (and read by nothing here), so a
+    /// fresh search is never masked by a stale cached answer.
+    pub async fn search_observed(
+        &self,
+        q: &Query,
+        observer: &dyn SearchObserver,
+    ) -> anyhow::Result<Vec<ReleaseGroup>> {
+        let by_text = q.text.is_some();
         let sources = self.runnable_sources();
-        let results = futures_util::future::join_all(sources.iter().map(|source| async move {
-            let id = source.id();
-            let outcome = if by_text {
-                source.search(q).await
-            } else {
-                source.resolve(q).await
-            };
-            (id, outcome)
-        }))
-        .await;
+        let tolerance = self.config.matching.duration_tolerance_sec as f64;
+
+        // `FuturesUnordered` is what makes the streaming possible: `join_all`
+        // would hand back the answers only after the last source finished.
+        let mut pending: FuturesUnordered<_> = sources
+            .iter()
+            .map(|source| async move {
+                let id = source.id();
+                let outcome = if by_text {
+                    source.search_observed(q, observer).await
+                } else {
+                    source.resolve(q).await
+                };
+                (id, outcome)
+            })
+            .collect();
 
         let mut releases = Vec::new();
-        for (id, outcome) in results {
+        while let Some((id, outcome)) = pending.next().await {
             match outcome {
-                Ok(found) => releases.extend(found),
+                Ok(found) => {
+                    releases.extend(found);
+                    let groups = group_releases(releases.clone(), tolerance);
+                    observer.on_partial(&groups);
+                }
                 Err(err) => {
                     tracing::warn!(source = %id.as_str(), error = %err, "source search failed");
+                    observer.on_source_error(id, &format!("{err:#}"));
                 }
             }
         }
 
-        let groups = group_releases(releases, self.config.matching.duration_tolerance_sec as f64);
+        let groups = group_releases(releases, tolerance);
 
         for group in &groups {
             self.db.upsert_release(&group.primary)?;
-        }
-        if let Some(text) = text.as_deref()
-            && let Some(first) = groups.first()
-        {
-            let query_release = Release {
-                title: text.to_string(),
-                artist: String::new(),
-                album: None,
-                ..first.primary.clone()
-            };
-            self.db.upsert_release(&query_release)?;
         }
 
         Ok(groups)
@@ -406,23 +410,10 @@ impl Pipeline {
     }
 }
 
-/// The release cache key of a free-text query.
-///
-/// [`match_key`] of a release with an empty artist and album: the query text is
-/// the title, so the key never collides with a real release.
-fn query_key(text: &str) -> String {
-    match_key(&Release {
-        title: text.to_string(),
-        artist: String::new(),
-        album: None,
-        track_no: None,
-        duration_sec: None,
-        isrc: None,
-        year: None,
-        source: SourceId::Soulseek,
-        source_item_id: String::new(),
-    })
-}
+/// The observer used by [`Pipeline::search`]: it drops every signal.
+struct NoopObserver;
+
+impl SearchObserver for NoopObserver {}
 
 /// Formats an optional measurement for the rejection reason.
 fn show<T: std::fmt::Display>(value: Option<T>) -> String {

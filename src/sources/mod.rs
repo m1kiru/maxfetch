@@ -26,6 +26,7 @@ use async_trait::async_trait;
 
 use crate::config::{Config, Credentials};
 use crate::fetch::ProgressSink;
+use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, Release, SourceId};
 
 use bandcamp::BandcampSource;
@@ -92,6 +93,20 @@ pub struct SourceStatus {
     pub detail: Option<String>,
 }
 
+/// Receives results while a search is still running.
+///
+/// Every method has an empty default body, so an observer that only cares about
+/// one signal implements nothing else. Callbacks must be quick and must not
+/// block: they run on the search task, between source polls.
+pub trait SearchObserver {
+    /// The full snapshot of everything found so far, after one more source
+    /// answered. Later calls never shrink the set.
+    fn on_partial(&self, _groups: &[ReleaseGroup]) {}
+
+    /// One source failed; the rest of the search continues.
+    fn on_source_error(&self, _source: SourceId, _error: &str) {}
+}
+
 /// The contract every source implements.
 #[async_trait]
 pub trait Source: Send + Sync {
@@ -128,6 +143,18 @@ pub trait Source: Send + Sync {
 
     /// Searches by free text, URL or explicit items.
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>>;
+
+    /// Like [`Source::search`], but a source may report progress to `observer`.
+    ///
+    /// Defaults to the plain search, so every existing source streams naturally:
+    /// its whole answer is one partial snapshot.
+    async fn search_observed(
+        &self,
+        q: &Query,
+        _observer: &dyn SearchObserver,
+    ) -> anyhow::Result<Vec<Release>> {
+        self.search(q).await
+    }
 
     /// Resolves an explicit request into the releases it refers to.
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>>;

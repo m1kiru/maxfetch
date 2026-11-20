@@ -33,7 +33,7 @@ use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::model::{Quality, SourceId};
 use crate::pipeline::Pipeline;
-use crate::sources::{self, Capabilities, Query};
+use crate::sources::{self, Capabilities, Query, SearchObserver};
 
 /// Parsed command line of the `maxfetch` binary.
 #[derive(Debug, Parser)]
@@ -625,12 +625,56 @@ impl Columns {
     }
 }
 
+/// One source that failed during a search, as the CLI reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedSource {
+    /// Which source failed.
+    pub source: SourceId,
+    /// Human-readable reason; the chain is flattened with `{:#}`.
+    pub error: String,
+}
+
+/// Collector observer for `maxfetch search`: it keeps source failures so the
+/// command can report them once, after the results.
+///
+/// Partial snapshots are deliberately dropped: the terminal prints the final
+/// list only, and `--json` stays one payload.
+#[derive(Debug, Default)]
+pub struct SourceFailures {
+    failed: Mutex<Vec<FailedSource>>,
+}
+
+impl SourceFailures {
+    /// The failures collected so far, in arrival order.
+    pub fn failed(&self) -> Vec<FailedSource> {
+        match self.failed.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+impl SearchObserver for SourceFailures {
+    fn on_source_error(&self, source: SourceId, error: &str) {
+        let mut failed = match self.failed.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        failed.push(FailedSource {
+            source,
+            error: error.to_string(),
+        });
+    }
+}
+
 async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
     let query = Query {
         text: Some(text.to_string()),
         ..Query::default()
     };
-    let groups = session.pipeline.search(&query).await?;
+    let failures = SourceFailures::default();
+    let groups = session.pipeline.search_observed(&query, &failures).await?;
+    let failed = failures.failed();
 
     if session.mode.json {
         let rows: Vec<serde_json::Value> = groups
@@ -644,8 +688,34 @@ async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
                 })
             })
             .collect();
-        writeln!(session.out, "{}", serde_json::to_string(&rows)?)?;
+        // Without failures the payload stays the same array as before; only a
+        // search with errors switches to an object that carries them.
+        if failed.is_empty() {
+            writeln!(session.out, "{}", serde_json::to_string(&rows)?)?;
+        } else {
+            let failed: Vec<serde_json::Value> = failed
+                .iter()
+                .map(|failure| {
+                    serde_json::json!({
+                        "source": failure.source.as_str(),
+                        "error": failure.error,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({ "results": rows, "failed": failed });
+            writeln!(session.out, "{}", serde_json::to_string(&payload)?)?;
+        }
         return Ok(());
+    }
+
+    // A failed source never hides the answers of the others, so its warning is
+    // printed next to the results, not instead of them.
+    for failure in &failed {
+        session.human(&format!(
+            "источник {}: ошибка поиска: {}",
+            failure.source.as_str(),
+            failure.error
+        ))?;
     }
 
     if groups.is_empty() {

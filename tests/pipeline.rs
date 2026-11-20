@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use maxfetch::config::Config;
 use maxfetch::db::Db;
 use maxfetch::fetch::{NoopSink, ProgressSink};
-use maxfetch::matching::ReleaseGroup;
+use maxfetch::matching::{ReleaseGroup, match_key};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::pipeline::{DownloadResult, Pipeline};
-use maxfetch::sources::{AuthState, Capabilities, Query, Source};
+use maxfetch::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -91,6 +91,8 @@ struct Fake {
     quality: Quality,
     bytes: Vec<u8>,
     fail_search: bool,
+    /// How long `search`/`resolve` wait before answering; `None` answers at once.
+    delay: Option<std::time::Duration>,
 }
 
 impl Fake {
@@ -101,7 +103,14 @@ impl Fake {
             quality,
             bytes: flac_bytes(fixture_name),
             fail_search: false,
+            delay: None,
         }
+    }
+
+    /// The same fake, answering only after `delay`: a slow source in a stream.
+    fn slow(mut self, delay: std::time::Duration) -> Fake {
+        self.delay = Some(delay);
+        self
     }
 }
 
@@ -125,6 +134,9 @@ impl Source for Fake {
     }
 
     async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.fail_search {
             anyhow::bail!("fake search failure");
         }
@@ -132,6 +144,9 @@ impl Source for Fake {
     }
 
     async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.fail_search {
             anyhow::bail!("fake resolve failure");
         }
@@ -668,7 +683,7 @@ async fn a_three_of_twelve_release_is_a_partial_success_and_is_reported() {
 }
 
 #[tokio::test]
-async fn a_repeated_search_within_seven_days_uses_the_cache() {
+async fn a_repeated_text_search_requeries_the_sources_and_keeps_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     let searches = Arc::new(AtomicUsize::new(0));
     let counting = Counting {
@@ -687,14 +702,210 @@ async fn a_repeated_search_within_seven_days_uses_the_cache() {
     );
     let query = text_query("daft punk get lucky");
 
+    // A synthetic query row left by an older build must survive; it is no
+    // longer written, but nothing deletes it either.
+    let synthetic = Release {
+        title: "daft punk get lucky".to_string(),
+        artist: String::new(),
+        album: None,
+        track_no: None,
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source: SourceId::Soulseek,
+        source_item_id: String::new(),
+    };
+    pipeline.db().upsert_release(&synthetic).unwrap();
+
     let first = pipeline.search(&query).await.unwrap();
     assert_eq!(first.len(), 1);
     let after_first = searches.load(Ordering::SeqCst);
     assert!(after_first >= 1);
 
+    // A fresh text search always reaches the sources: the cached answer never
+    // masks the network.
     let second = pipeline.search(&query).await.unwrap();
     assert_eq!(second.len(), 1);
-    assert_eq!(searches.load(Ordering::SeqCst), after_first);
+    assert!(
+        searches.load(Ordering::SeqCst) > after_first,
+        "the second search must query the source again"
+    );
+
+    // The real release stays cached, and the old synthetic row is untouched.
+    assert!(
+        pipeline
+            .db()
+            .get_release(&match_key(&rel(SourceId::Soulseek)))
+            .unwrap()
+            .is_some(),
+        "the found release must stay in the cache"
+    );
+    assert!(
+        pipeline
+            .db()
+            .get_release(&match_key(&synthetic))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Records every partial snapshot and every source error, in arrival order.
+#[derive(Default)]
+struct Recorded {
+    partials: Mutex<Vec<Vec<(String, SourceId)>>>,
+    errors: Mutex<Vec<(SourceId, String)>>,
+}
+
+impl Recorded {
+    fn sizes(&self) -> Vec<usize> {
+        self.partials
+            .lock()
+            .expect("partials lock")
+            .iter()
+            .map(Vec::len)
+            .collect()
+    }
+
+    fn sources_at(&self, index: usize) -> Vec<SourceId> {
+        self.partials.lock().expect("partials lock")[index]
+            .iter()
+            .map(|(_, source)| *source)
+            .collect()
+    }
+
+    fn errors(&self) -> Vec<(SourceId, String)> {
+        self.errors.lock().expect("errors lock").clone()
+    }
+}
+
+impl SearchObserver for Recorded {
+    fn on_partial(&self, groups: &[ReleaseGroup]) {
+        self.partials.lock().expect("partials lock").push(
+            groups
+                .iter()
+                .map(|group| (group.primary.title.clone(), group.primary.source))
+                .collect(),
+        );
+    }
+
+    fn on_source_error(&self, source: SourceId, error: &str) {
+        self.errors
+            .lock()
+            .expect("errors lock")
+            .push((source, error.to_string()));
+    }
+}
+
+/// The fast source lands first with its own snapshot; the slow one then grows
+/// the same list. Both are queried in parallel, so the run takes about as long
+/// as the slowest source, not their sum.
+#[tokio::test]
+async fn partial_results_arrive_as_each_source_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut slow_release = rel(SourceId::Qobuz);
+    slow_release.title = "One More Time".to_string();
+    slow_release.source_item_id = "qobuz-2".to_string();
+    // A genuinely different track: no shared ISRC and no shared match key.
+    slow_release.isrc = None;
+    slow_release.duration_sec = None;
+    let fast = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let slow = Fake::flac(
+        SourceId::Qobuz,
+        vec![slow_release],
+        quality(24, 96000),
+        "sine_48000_s24.flac",
+    )
+    .slow(std::time::Duration::from_millis(150));
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(fast), Box::new(slow)],
+    );
+    let observer = Recorded::default();
+
+    let started = std::time::Instant::now();
+    let groups = pipeline
+        .search_observed(&text_query("daft punk"), &observer)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        observer.sizes(),
+        vec![1, 2],
+        "one snapshot per source, growing as results accumulate"
+    );
+    assert_eq!(observer.sources_at(0), vec![SourceId::Soulseek]);
+    assert!(observer.errors().is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_millis(400),
+        "sources must run in parallel, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_source_reports_an_error_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let failing = Fake {
+        fail_search: true,
+        ..Fake::flac(
+            SourceId::Beatport,
+            vec![rel(SourceId::Beatport)],
+            quality(16, 44100),
+            "sine_44100_s16.flac",
+        )
+    };
+    let healthy = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(failing), Box::new(healthy)],
+    );
+    let observer = Recorded::default();
+
+    let groups = pipeline
+        .search_observed(&text_query("daft punk get lucky"), &observer)
+        .await
+        .unwrap();
+
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].sources, vec![SourceId::Soulseek]);
+    let errors = observer.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, SourceId::Beatport);
+    assert!(
+        errors[0].1.contains("fake search failure"),
+        "{}",
+        errors[0].1
+    );
+
+    // The CLI collector sees the same failure and renders it for `--json`.
+    let failures = maxfetch::cli::SourceFailures::default();
+    let groups = pipeline
+        .search_observed(&text_query("daft punk get lucky"), &failures)
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 1);
+    let failed = failures.failed();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].source.as_str(), "beatport");
+    assert!(
+        failed[0].error.contains("fake search failure"),
+        "{}",
+        failed[0].error
+    );
+    assert!(!failed[0].error.is_empty());
 }
 
 #[tokio::test]
