@@ -13,7 +13,7 @@ use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::{DownloadResult, Pipeline};
-use crate::sources::{self, Query, SourceStatus};
+use crate::sources::{self, Query, SearchObserver, SourceStatus};
 
 pub(super) type JobId = u64;
 
@@ -66,6 +66,12 @@ pub(super) enum WorkerEvent {
     Ready(Vec<SourceStatus>),
     Failed(String),
     Search(JobId, Result<Vec<ReleaseGroup>, String>),
+    /// A full snapshot of the groups found so far, while the job still runs.
+    ///
+    /// Always a snapshot, never a delta: the newest one replaces the list.
+    SearchPartial(JobId, Vec<ReleaseGroup>),
+    /// A non-fatal message from inside a running job, for the journal.
+    Log(String),
     Expand(JobId, Result<Vec<Candidate>, String>),
     Download {
         job: JobId,
@@ -375,6 +381,41 @@ impl ProgressSink for LiveSink {
     }
 }
 
+/// Streams partial search snapshots from the pipeline into the event queue.
+///
+/// Modeled on [`LiveSink`], but a list cannot replace a single slot, so instead
+/// of a watch channel every snapshot is offered to the event queue with a
+/// non-blocking `try_send`: a full queue drops the snapshot (the next one
+/// catches up), so a partial can neither delay the worker nor take the place of
+/// the terminal event, which always travels on the blocking path.
+struct SearchStream {
+    job: JobId,
+    tx: mpsc::Sender<WorkerEvent>,
+}
+
+impl SearchStream {
+    fn new(job: JobId, tx: mpsc::Sender<WorkerEvent>) -> Self {
+        SearchStream { job, tx }
+    }
+}
+
+impl SearchObserver for SearchStream {
+    fn on_partial(&self, groups: &[ReleaseGroup]) {
+        // A full queue is a reason to drop this snapshot, never to wait.
+        let _ = self
+            .tx
+            .try_send(WorkerEvent::SearchPartial(self.job, groups.to_vec()));
+    }
+
+    fn on_source_error(&self, source: SourceId, error: &str) {
+        // One failed source does not fail the search; journal it instead.
+        let _ = self.tx.try_send(WorkerEvent::Log(format!(
+            "источник {}: поиск не удался: {error}",
+            source.as_str()
+        )));
+    }
+}
+
 async fn perform(
     pipeline: &Pipeline,
     id: JobId,
@@ -384,7 +425,14 @@ async fn perform(
 ) {
     let event = match work {
         Work::Search(query) => {
-            WorkerEvent::Search(id, pipeline.search(&query).await.map_err(|e| e.to_string()))
+            let observer = SearchStream::new(id, tx.clone());
+            WorkerEvent::Search(
+                id,
+                pipeline
+                    .search_observed(&query, &observer)
+                    .await
+                    .map_err(|e| e.to_string()),
+            )
         }
         Work::Expand(group) => WorkerEvent::Expand(
             id,
@@ -465,6 +513,131 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(WorkerEvent::Cancelled(1))));
         send.await.unwrap();
         assert!(matches!(rx.recv().await, Some(WorkerEvent::Finished(2))));
+    }
+
+    /// A `ReleaseGroup` with just a primary release, for adapter tests.
+    fn partial(title: &str) -> ReleaseGroup {
+        ReleaseGroup {
+            primary: crate::model::Release {
+                title: title.into(),
+                artist: "Daft Punk".into(),
+                album: None,
+                track_no: None,
+                duration_sec: None,
+                isrc: None,
+                year: None,
+                source: SourceId::Soulseek,
+                source_item_id: format!("{title}-1"),
+            },
+            members: Vec::new(),
+            sources: vec![SourceId::Soulseek],
+        }
+    }
+
+    /// Every partial becomes one `SearchPartial` carrying its own job id and a
+    /// copy of the whole snapshot; ordering is preserved.
+    #[tokio::test]
+    async fn search_stream_forwards_partials_with_the_job_id() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let stream = SearchStream::new(11, tx);
+        let first = vec![partial("one")];
+        let second = vec![partial("one"), partial("two")];
+
+        stream.on_partial(&first);
+        stream.on_partial(&second);
+
+        match rx.recv().await {
+            Some(WorkerEvent::SearchPartial(job, groups)) => {
+                assert_eq!(job, 11, "the snapshot carries the job it belongs to");
+                assert_eq!(groups, first);
+            }
+            other => panic!("expected the first partial, got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(WorkerEvent::SearchPartial(job, groups)) => {
+                assert_eq!(job, 11);
+                assert_eq!(groups, second, "the snapshot is the whole list");
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[1].primary.title, "two");
+            }
+            other => panic!("expected the second partial, got {other:?}"),
+        }
+    }
+
+    /// The observer must survive being called from another thread, which is how
+    /// an incremental source reports its snapshots.
+    #[tokio::test]
+    async fn search_stream_is_send_sync_and_callable_across_threads() {
+        fn assert_send_sync<T: Send + Sync>(_: &T) {}
+        let (tx, mut rx) = mpsc::channel(4);
+        let stream = SearchStream::new(3, tx);
+        assert_send_sync(&stream);
+
+        std::thread::spawn(move || stream.on_partial(&[partial("threaded")]))
+            .join()
+            .expect("the observer thread must not panic");
+
+        match rx.recv().await {
+            Some(WorkerEvent::SearchPartial(job, groups)) => {
+                assert_eq!(job, 3);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].primary.title, "threaded");
+            }
+            other => panic!("expected a partial from the other thread, got {other:?}"),
+        }
+    }
+
+    /// A full queue drops the partial instead of blocking, and the terminal
+    /// event still goes through the blocking path afterwards.
+    #[tokio::test]
+    async fn search_stream_drops_partials_on_a_full_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let stream = SearchStream::new(5, tx.clone());
+
+        // Fill the only slot, then offer a snapshot that must not block. A
+        // blocking implementation would hang this future instead of failing.
+        tx.try_send(WorkerEvent::Ready(Vec::new())).unwrap();
+        let offered = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || stream.on_partial(&[partial("dropped")])),
+        )
+        .await
+        .expect("a full queue must not block the observer");
+        offered.expect("the observer task must not panic");
+
+        // The terminal still waits for capacity and arrives.
+        let terminal = tx.send(WorkerEvent::Search(5, Ok(Vec::new())));
+        tokio::pin!(terminal);
+        assert!(
+            futures_util::poll!(&mut terminal).is_pending(),
+            "the terminal must wait, not be dropped"
+        );
+        assert!(matches!(rx.recv().await, Some(WorkerEvent::Ready(_))));
+        terminal.await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(WorkerEvent::Search(5, Ok(_)))
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "the dropped partial must not surface later"
+        );
+    }
+
+    /// A failed source is journaled rather than failing the whole search.
+    #[tokio::test]
+    async fn search_stream_journals_a_source_error() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let stream = SearchStream::new(9, tx);
+        stream.on_source_error(SourceId::Qobuz, "connection refused");
+
+        match rx.recv().await {
+            Some(WorkerEvent::Log(message)) => {
+                assert!(message.contains("qobuz"), "{message}");
+                assert!(message.contains("connection refused"), "{message}");
+            }
+            other => panic!("expected a log event, got {other:?}"),
+        }
     }
 
     #[tokio::test]

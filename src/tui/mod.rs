@@ -1021,6 +1021,28 @@ impl App {
         };
     }
 
+    /// Applies a partial search snapshot; only the job that still owns the
+    /// results may update them, and busy is never cleared here.
+    fn apply_partial(&mut self, id: JobId, groups: Vec<ReleaseGroup>) {
+        if self.should_quit || self.search_job != Some(id) {
+            return;
+        }
+        let before = self.groups.len();
+        self.groups = groups;
+        // The snapshot replaces the list wholesale, so the cursor may now point
+        // past the end; clamping keeps the same row when it still exists.
+        self.selected = self.selected.min(self.groups.len().saturating_sub(1));
+        self.marked.retain(|index| *index < self.groups.len());
+        self.results_scroll.scroll_by(0, self.groups.len());
+        if self.groups.len() != before {
+            self.log_line(
+                "поиск",
+                format!("промежуточно групп: {}", self.groups.len()),
+            );
+        }
+        self.refresh_activity();
+    }
+
     /// Applies the latest transfer snapshot; stale attempts change nothing.
     fn apply_live(&mut self, snapshot: Option<DownloadLive>) {
         let Some(live) = snapshot else { return };
@@ -1224,6 +1246,8 @@ impl App {
                 }
                 Err(err) => self.finish_job(id, Terminal::Failed(err)),
             },
+            WorkerEvent::SearchPartial(id, groups) => self.apply_partial(id, groups),
+            WorkerEvent::Log(message) => self.log_line("источник", message),
             WorkerEvent::Expand(id, result)
                 if self.expand_job.as_ref().is_some_and(|job| job.0 == id) =>
             {
@@ -1281,10 +1305,10 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::fetch::ProgressSink;
-    use crate::matching::ReleaseGroup;
+    use crate::matching::{ReleaseGroup, group_releases};
     use crate::model::{Container, Locator, Quality, Release};
     use crate::pipeline::Pipeline;
-    use crate::sources::{AuthState, Capabilities, Source};
+    use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
     /// The first candidate of the group fails, the second is accepted, so
     /// "не добыто" means the list was truncated to one entry.
@@ -1460,6 +1484,86 @@ mod tests {
         }
     }
 
+    /// A fake source that streams two snapshots through `search_observed`, then
+    /// waits for `gate` before answering, so a test can observe partials while
+    /// the search is still running.
+    struct Streaming {
+        gate: std::sync::Arc<tokio::sync::Notify>,
+        entered: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Source for Streaming {
+        fn id(&self) -> SourceId {
+            SourceId::Soulseek
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                audio: true,
+                metadata_only: false,
+                lossless: true,
+                needs_auth: false,
+            }
+        }
+
+        fn auth_state(&self) -> AuthState {
+            AuthState::NotNeeded
+        }
+
+        async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+            Ok(Vec::new())
+        }
+
+        /// Reports one release, then a second one, then blocks: the caller sees
+        /// two full snapshots before the search finishes.
+        async fn search_observed(
+            &self,
+            _q: &Query,
+            observer: &dyn SearchObserver,
+        ) -> anyhow::Result<Vec<Release>> {
+            let first = release("one");
+            observer.on_partial(&group_releases(vec![first.clone()], 0.0));
+            let mut found = vec![first.clone(), release("two")];
+            observer.on_partial(&group_releases(found.clone(), 0.0));
+            self.entered.notify_one();
+            self.gate.notified().await;
+            found.push(release("three"));
+            Ok(found)
+        }
+
+        async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+            Ok(Vec::new())
+        }
+
+        async fn candidates(&self, _release: &Release) -> anyhow::Result<Vec<Candidate>> {
+            Ok(Vec::new())
+        }
+
+        async fn download(
+            &self,
+            _candidate: &Candidate,
+            _dest: &Path,
+            _sink: &dyn ProgressSink,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn release(title: &str) -> Release {
+        Release {
+            title: title.to_string(),
+            artist: "Daft Punk".to_string(),
+            album: None,
+            track_no: None,
+            duration_sec: None,
+            isrc: None,
+            year: None,
+            source: SourceId::Soulseek,
+            source_item_id: format!("{title}-1"),
+        }
+    }
+
     fn config_in(root: &Path) -> Config {
         let mut config = Config::default();
         config.library.path = root.join("library");
@@ -1472,6 +1576,14 @@ mod tests {
             config.clone(),
             Db::open_in_memory().expect("in-memory database"),
             vec![Box::new(source)],
+        )
+    }
+
+    fn pipeline_generic(source: Box<dyn Source>, config: &Config) -> Pipeline {
+        Pipeline::new(
+            config.clone(),
+            Db::open_in_memory().expect("in-memory database"),
+            vec![source],
         )
     }
 
@@ -2083,5 +2195,158 @@ mod tests {
         drop(worker);
         assert_eq!(cancellations, 1, "exactly one Cancelled terminal");
         assert_eq!(finished, 0, "a cancelled job is never reported finished");
+    }
+
+    /// A partial snapshot paints the results while the job still runs: busy
+    /// stays, and the terminal event is the only thing that clears it.
+    #[tokio::test]
+    async fn search_partial_updates_groups_but_keeps_search_busy() {
+        let config = Config::default();
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let source = Streaming {
+            gate: gate.clone(),
+            entered: entered.clone(),
+        };
+        let worker_config = config.clone();
+        let mut worker =
+            worker::start_with(move || Ok(pipeline_generic(Box::new(source), &worker_config)))
+                .unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        apply_action(&mut app, &worker, Action::Search);
+        let job = app.search_job.expect("the search is running");
+        entered.notified().await;
+
+        // Drain the two partials the fake offered before blocking.
+        let mut seen = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen < 2 {
+                let Some(event) = worker.events.recv().await else {
+                    panic!("the worker must keep streaming");
+                };
+                let WorkerEvent::SearchPartial(id, groups) = event else {
+                    // Startup and footer events may interleave; they are not the
+                    // subject of this test.
+                    step(&mut app, &worker, UiEvent::Worker(Some(event))).unwrap();
+                    continue;
+                };
+                assert_eq!(id, job);
+                assert_eq!(groups.len(), seen + 1, "the snapshot is the whole list");
+                step(
+                    &mut app,
+                    &worker,
+                    UiEvent::Worker(Some(WorkerEvent::SearchPartial(id, groups))),
+                )
+                .unwrap();
+                seen += 1;
+            }
+        })
+        .await
+        .expect("the fake must stream two partials");
+
+        assert_eq!(app.groups.len(), 2, "partials reach the results list");
+        assert_eq!(app.groups[1].primary.title, "two");
+        assert_eq!(app.search_job, Some(job), "partials never clear busy");
+        assert!(app.activity.contains("поиск…"), "{}", app.activity);
+        assert!(!app.should_quit);
+        draw_test(&app);
+
+        // The terminal event finalizes: it lands last and clears busy.
+        gate.notify_one();
+        let mut finished = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !finished {
+                let event = worker.events.recv().await;
+                if matches!(event, Some(WorkerEvent::Finished(id)) if id == job) {
+                    finished = true;
+                }
+                step(&mut app, &worker, UiEvent::Worker(event)).unwrap();
+            }
+        })
+        .await
+        .expect("the terminal must arrive after the partials");
+        assert!(app.search_job.is_none(), "the terminal clears busy");
+        assert_eq!(app.groups.len(), 3, "the terminal list is authoritative");
+        assert_eq!(app.selected, 0);
+    }
+
+    /// A partial of a superseded job is dropped and cannot repaint the list.
+    #[tokio::test]
+    async fn stale_search_partial_is_dropped() {
+        let mut app = App::new(Config::default());
+        app.search_job = Some(5);
+        app.results_generation = 5;
+        app.groups = vec![group("current")];
+
+        app.apply_worker_event(WorkerEvent::SearchPartial(4, vec![group("stale")]));
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.groups[0].primary.title, "current");
+
+        // A partial that matched, then a newer search, then the same job again:
+        // the old id must stay dead for good.
+        app.apply_worker_event(WorkerEvent::SearchPartial(5, vec![group("fresh")]));
+        assert_eq!(app.groups[0].primary.title, "fresh");
+        app.search_job = Some(6);
+        app.apply_worker_event(WorkerEvent::SearchPartial(5, vec![group("late")]));
+        assert_eq!(app.groups[0].primary.title, "fresh", "late staleness wins");
+    }
+
+    /// Clamping keeps the cursor in range and never invents a selection.
+    #[test]
+    fn search_partial_clamps_the_selection_and_marked_rows() {
+        let mut app = App::new(Config::default());
+        app.search_job = Some(3);
+        app.groups = vec![group("a"), group("b"), group("c")];
+        app.selected = 2;
+        app.marked = [0, 1, 2].into_iter().collect();
+
+        app.apply_worker_event(WorkerEvent::SearchPartial(3, vec![group("a")]));
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.selected, 0, "the cursor clamps into the new length");
+        assert_eq!(app.marked, [0].into_iter().collect(), "marks are clamped");
+
+        // A snapshot that still holds the selected row keeps the cursor.
+        app.groups = vec![group("a"), group("b")];
+        app.selected = 1;
+        app.apply_worker_event(WorkerEvent::SearchPartial(
+            3,
+            vec![group("a"), group("b"), group("c")],
+        ));
+        assert_eq!(app.selected, 1);
+    }
+
+    /// A partial never resurrects a cancelled job or a quit shell.
+    #[test]
+    fn search_partial_is_ignored_for_a_cancelled_or_quit_job() {
+        let mut app = App::new(Config::default());
+        app.search_job = Some(8);
+        app.groups = vec![group("before")];
+        app.search_job = None; // cancelled
+        app.apply_worker_event(WorkerEvent::SearchPartial(8, vec![group("after")]));
+        assert_eq!(app.groups[0].primary.title, "before");
+
+        app.search_job = Some(9);
+        app.should_quit = true;
+        app.apply_worker_event(WorkerEvent::SearchPartial(9, vec![group("after")]));
+        assert_eq!(app.groups[0].primary.title, "before");
+    }
+
+    /// A source error inside a running search is journaled, never terminal.
+    #[test]
+    fn source_error_is_journaled_without_breaking_the_search() {
+        let mut app = App::new(Config::default());
+        app.search_job = Some(12);
+        app.apply_worker_event(WorkerEvent::Log(
+            "источник qobuz: поиск не удался: connection refused".into(),
+        ));
+        assert_eq!(app.search_job, Some(12), "the search keeps running");
+        let line = app
+            .log
+            .iter()
+            .find(|entry| entry.message.contains("qobuz"))
+            .expect("the failure must reach the journal");
+        assert_eq!(line.level, "источник");
     }
 }
