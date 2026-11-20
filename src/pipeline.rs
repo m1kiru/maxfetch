@@ -25,8 +25,8 @@ use crate::db::Db;
 use crate::dedup;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
-use crate::matching::{ReleaseGroup, group_releases};
-use crate::model::{Candidate, Container, Quality, SourceId};
+use crate::matching::{ReleaseGroup, group_releases, match_key};
+use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
 use crate::quality::{compare_quality, rank_candidates};
 use crate::sources::{Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason};
@@ -157,6 +157,7 @@ impl Pipeline {
             match outcome {
                 Ok(found) => {
                     releases.extend(found);
+                    sort_releases(&mut releases);
                     let groups = group_releases(releases.clone(), tolerance);
                     observer.on_partial(&groups);
                 }
@@ -167,6 +168,7 @@ impl Pipeline {
             }
         }
 
+        sort_releases(&mut releases);
         let groups = group_releases(releases, tolerance);
 
         for group in &groups {
@@ -408,6 +410,21 @@ impl Pipeline {
     ) -> anyhow::Result<DownloadResult> {
         self.download(std::slice::from_ref(candidate), sink).await
     }
+}
+
+/// Orders releases independently of which source answered first.
+///
+/// [`group_releases`] orders groups by the first member they see and keeps
+/// members in insertion order, so streaming results would otherwise make the
+/// output depend on network timing. The key is the matching identity plus the
+/// source and the source item id, which makes the order total and stable.
+fn sort_releases(releases: &mut [Release]) {
+    releases.sort_by(|a, b| {
+        match_key(a)
+            .cmp(&match_key(b))
+            .then_with(|| a.source.as_str().cmp(b.source.as_str()))
+            .then_with(|| a.source_item_id.cmp(&b.source_item_id))
+    });
 }
 
 /// The observer used by [`Pipeline::search`]: it drops every signal.

@@ -773,6 +773,13 @@ impl Recorded {
             .collect()
     }
 
+    fn titles_at(&self, index: usize) -> Vec<String> {
+        self.partials.lock().expect("partials lock")[index]
+            .iter()
+            .map(|(title, _)| title.clone())
+            .collect()
+    }
+
     fn errors(&self) -> Vec<(SourceId, String)> {
         self.errors.lock().expect("errors lock").clone()
     }
@@ -796,35 +803,36 @@ impl SearchObserver for Recorded {
     }
 }
 
-/// The fast source lands first with its own snapshot; the slow one then grows
-/// the same list. Both are queried in parallel, so the run takes about as long
-/// as the slowest source, not their sum.
+/// Two slow sources start together and answer in a fixed order. The run takes
+/// about as long as the slower one, not their sum: 300 ms and 400 ms in
+/// parallel stay well under the 600 ms a sequential run would need.
 #[tokio::test]
 async fn partial_results_arrive_as_each_source_finishes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut slow_release = rel(SourceId::Qobuz);
-    slow_release.title = "One More Time".to_string();
-    slow_release.source_item_id = "qobuz-2".to_string();
+    let mut other_release = rel(SourceId::Qobuz);
+    other_release.title = "One More Time".to_string();
+    other_release.source_item_id = "qobuz-2".to_string();
     // A genuinely different track: no shared ISRC and no shared match key.
-    slow_release.isrc = None;
-    slow_release.duration_sec = None;
-    let fast = Fake::flac(
+    other_release.isrc = None;
+    other_release.duration_sec = None;
+    let first = Fake::flac(
         SourceId::Soulseek,
         vec![rel(SourceId::Soulseek)],
         quality(16, 44100),
         "sine_44100_s16.flac",
-    );
-    let slow = Fake::flac(
+    )
+    .slow(std::time::Duration::from_millis(300));
+    let second = Fake::flac(
         SourceId::Qobuz,
-        vec![slow_release],
+        vec![other_release],
         quality(24, 96000),
         "sine_48000_s24.flac",
     )
-    .slow(std::time::Duration::from_millis(150));
+    .slow(std::time::Duration::from_millis(400));
     let pipeline = Pipeline::new(
         cfg_in(dir.path()),
         Db::open_in_memory().unwrap(),
-        vec![Box::new(fast), Box::new(slow)],
+        vec![Box::new(first), Box::new(second)],
     );
     let observer = Recorded::default();
 
@@ -842,11 +850,110 @@ async fn partial_results_arrive_as_each_source_finishes() {
         "one snapshot per source, growing as results accumulate"
     );
     assert_eq!(observer.sources_at(0), vec![SourceId::Soulseek]);
+    // The final snapshot holds both groups in the stable (sorted) order, which
+    // is why the source that answered second is not necessarily the last one.
+    assert_eq!(
+        observer.sources_at(1),
+        vec![SourceId::Soulseek, SourceId::Qobuz]
+    );
+    assert_eq!(
+        observer.titles_at(1),
+        vec!["Get Lucky".to_string(), "One More Time".to_string()]
+    );
     assert!(observer.errors().is_empty());
+    // The sequential floor is 700 ms; the parallel run costs about 400 ms.
     assert!(
-        elapsed < std::time::Duration::from_millis(400),
+        elapsed < std::time::Duration::from_millis(600),
         "sources must run in parallel, took {elapsed:?}"
     );
+}
+
+/// Same sources, opposite completion orders: the final list and the member
+/// order inside a merged group must not depend on who answered first.
+#[tokio::test]
+async fn the_final_order_does_not_depend_on_which_source_finishes_first() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Both sources report the same track (shared ISRC) plus one of their own,
+    // so the merged group has two members whose order is at stake.
+    let soulseek = || {
+        let mut shared = rel(SourceId::Soulseek);
+        shared.source_item_id = "soulseek-1".to_string();
+        let mut own = rel(SourceId::Soulseek);
+        own.title = "Aerodynamic".to_string();
+        own.source_item_id = "soulseek-2".to_string();
+        own.isrc = Some("FR123400002".to_string());
+        own.duration_sec = Some(200.0);
+        (shared, own)
+    };
+    let shared_from_qobuz = || {
+        let mut shared = rel(SourceId::Qobuz);
+        shared.source_item_id = "qobuz-1".to_string();
+        shared
+    };
+
+    let run = |soulseek_delay: u64, qobuz_delay: u64, dir: &Path| {
+        let (shared, own) = soulseek();
+        let qobuz_shared = shared_from_qobuz();
+        let first = Fake::flac(
+            SourceId::Soulseek,
+            vec![shared, own],
+            quality(16, 44100),
+            "sine_44100_s16.flac",
+        );
+        let first = if soulseek_delay == 0 {
+            first
+        } else {
+            first.slow(std::time::Duration::from_millis(soulseek_delay))
+        };
+        let second = Fake::flac(
+            SourceId::Qobuz,
+            vec![qobuz_shared],
+            quality(24, 96000),
+            "sine_48000_s24.flac",
+        );
+        let second = if qobuz_delay == 0 {
+            second
+        } else {
+            second.slow(std::time::Duration::from_millis(qobuz_delay))
+        };
+        Pipeline::new(
+            cfg_in(dir),
+            Db::open_in_memory().unwrap(),
+            vec![Box::new(first), Box::new(second)],
+        )
+    };
+
+    let slow_soulseek = run(150, 0, dir.path());
+    let slow_qobuz = run(0, 150, dir.path());
+    let query = text_query("daft punk");
+
+    let first = slow_soulseek.search(&query).await.unwrap();
+    let second = slow_qobuz.search(&query).await.unwrap();
+
+    assert_eq!(group_titles(&first), group_titles(&second));
+    assert_eq!(member_sources(&first), member_sources(&second));
+    assert_eq!(group_titles(&first), vec!["Aerodynamic", "Get Lucky"]);
+}
+
+/// `(title, member sources)` per group, flattened for an order comparison.
+fn member_sources(groups: &[ReleaseGroup]) -> Vec<(String, Vec<SourceId>)> {
+    groups
+        .iter()
+        .map(|group| {
+            (
+                group.primary.title.clone(),
+                group.members.iter().map(|member| member.source).collect(),
+            )
+        })
+        .collect()
+}
+
+fn group_titles(groups: &[ReleaseGroup]) -> Vec<String> {
+    groups
+        .iter()
+        .map(|group| group.primary.title.clone())
+        .collect()
 }
 
 #[tokio::test]

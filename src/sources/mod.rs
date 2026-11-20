@@ -98,7 +98,11 @@ pub struct SourceStatus {
 /// Every method has an empty default body, so an observer that only cares about
 /// one signal implements nothing else. Callbacks must be quick and must not
 /// block: they run on the search task, between source polls.
-pub trait SearchObserver {
+///
+/// `Send + Sync` keeps `&dyn SearchObserver` usable across the `Send` future a
+/// source's `#[async_trait]` method returns, and lets a source call back from
+/// its own worker thread.
+pub trait SearchObserver: Send + Sync {
     /// The full snapshot of everything found so far, after one more source
     /// answered. Later calls never shrink the set.
     fn on_partial(&self, _groups: &[ReleaseGroup]) {}

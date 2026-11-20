@@ -31,6 +31,7 @@ use crate::db::{Db, TrackRecord};
 use crate::dedup::{self, DeletionPlan};
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
+use crate::matching::ReleaseGroup;
 use crate::model::{Quality, SourceId};
 use crate::pipeline::Pipeline;
 use crate::sources::{self, Capabilities, Query, SearchObserver};
@@ -667,6 +668,39 @@ impl SearchObserver for SourceFailures {
     }
 }
 
+/// The `--json` payload of `maxfetch search`.
+///
+/// Without source failures the payload is the plain array of results, the shape
+/// callers already parse. A search that lost a source switches to an object
+/// that carries the failures next to the results, so nothing is silently
+/// dropped. `results` keeps the order the pipeline produced.
+pub fn search_json_payload(groups: &[ReleaseGroup], failed: &[FailedSource]) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = groups
+        .iter()
+        .map(|group| {
+            serde_json::json!({
+                "title": group.primary.title,
+                "artist": group.primary.artist,
+                "album": group.primary.album,
+                "sources": group.sources.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    if failed.is_empty() {
+        return serde_json::Value::Array(rows);
+    }
+    let failed: Vec<serde_json::Value> = failed
+        .iter()
+        .map(|failure| {
+            serde_json::json!({
+                "source": failure.source.as_str(),
+                "error": failure.error,
+            })
+        })
+        .collect();
+    serde_json::json!({ "results": rows, "failed": failed })
+}
+
 async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
     let query = Query {
         text: Some(text.to_string()),
@@ -677,34 +711,10 @@ async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
     let failed = failures.failed();
 
     if session.mode.json {
-        let rows: Vec<serde_json::Value> = groups
-            .iter()
-            .map(|group| {
-                serde_json::json!({
-                    "title": group.primary.title,
-                    "artist": group.primary.artist,
-                    "album": group.primary.album,
-                    "sources": group.sources.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
         // Without failures the payload stays the same array as before; only a
         // search with errors switches to an object that carries them.
-        if failed.is_empty() {
-            writeln!(session.out, "{}", serde_json::to_string(&rows)?)?;
-        } else {
-            let failed: Vec<serde_json::Value> = failed
-                .iter()
-                .map(|failure| {
-                    serde_json::json!({
-                        "source": failure.source.as_str(),
-                        "error": failure.error,
-                    })
-                })
-                .collect();
-            let payload = serde_json::json!({ "results": rows, "failed": failed });
-            writeln!(session.out, "{}", serde_json::to_string(&payload)?)?;
-        }
+        let payload = search_json_payload(&groups, &failed);
+        writeln!(session.out, "{}", serde_json::to_string(&payload)?)?;
         return Ok(());
     }
 

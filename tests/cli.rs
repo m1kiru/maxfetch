@@ -20,8 +20,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use clap::Parser;
 
-use maxfetch::cli::{Cli, read_input_csv, run_with, warn_if_credentials_too_open};
+use maxfetch::cli::{
+    Cli, FailedSource, read_input_csv, run_with, search_json_payload, warn_if_credentials_too_open,
+};
 use maxfetch::config::{Config, Credentials};
+use maxfetch::matching::ReleaseGroup;
+use maxfetch::model::{Release, SourceId};
 
 /// Serialises all environment mutation: the process environment is global,
 /// so tests that set/remove XDG variables must never run concurrently.
@@ -419,4 +423,80 @@ fn csv_without_header_uses_the_positional_order() {
     assert_eq!(rows[0].title, "Karma Police");
     assert_eq!(rows[0].album.as_deref(), Some("OK Computer"));
     assert_eq!(rows[0].isrc.as_deref(), Some("GBB971200101"));
+}
+
+/// A minimal group for the `--json` schema tests.
+fn search_group(title: &str, source: SourceId) -> ReleaseGroup {
+    let release = Release {
+        title: title.to_string(),
+        artist: "Daft Punk".to_string(),
+        album: None,
+        track_no: None,
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source,
+        source_item_id: format!("{title}-1"),
+    };
+    ReleaseGroup {
+        primary: release.clone(),
+        members: vec![release],
+        sources: vec![source],
+    }
+}
+
+/// The `--json` contract of `maxfetch search`: an array while every source
+/// answered, an object with `results`/`failed` once one did not.
+#[test]
+fn search_json_changes_schema_only_when_a_source_failed() {
+    let groups = vec![
+        search_group("Get Lucky", SourceId::Soulseek),
+        search_group("Aerodynamic", SourceId::Qobuz),
+    ];
+
+    let clean = search_json_payload(&groups, &[]);
+    assert!(clean.is_array(), "a clean search stays an array: {clean}");
+    assert_eq!(clean.as_array().unwrap().len(), 2);
+    assert_eq!(clean[0]["title"], "Get Lucky");
+    assert_eq!(clean[0]["sources"], serde_json::json!(["soulseek"]));
+
+    let failed = [FailedSource {
+        source: SourceId::Beatport,
+        error: "fake search failure".to_string(),
+    }];
+    let broken = search_json_payload(&groups, &failed);
+    assert!(
+        broken.is_object(),
+        "a failing search reports an object: {broken}"
+    );
+    assert_eq!(broken["results"].as_array().unwrap().len(), 2);
+    assert_eq!(broken["results"][1]["title"], "Aerodynamic");
+    assert_eq!(broken["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(broken["failed"][0]["source"], "beatport");
+    assert_eq!(broken["failed"][0]["error"], "fake search failure");
+}
+
+/// The collector the CLI passes to `Pipeline::search_observed` keeps every
+/// failure in arrival order and ignores the partial snapshots.
+#[test]
+fn the_cli_collector_records_source_failures() {
+    use maxfetch::sources::SearchObserver;
+
+    let failures = maxfetch::cli::SourceFailures::default();
+    failures.on_partial(&[search_group("Get Lucky", SourceId::Soulseek)]);
+    failures.on_source_error(SourceId::Beatport, "boom");
+    failures.on_source_error(SourceId::Qobuz, "also boom");
+
+    let failed: Vec<(String, String)> = failures
+        .failed()
+        .into_iter()
+        .map(|failure| (failure.source.as_str().to_string(), failure.error))
+        .collect();
+    assert_eq!(
+        failed,
+        vec![
+            ("beatport".to_string(), "boom".to_string()),
+            ("qobuz".to_string(), "also boom".to_string()),
+        ]
+    );
 }
