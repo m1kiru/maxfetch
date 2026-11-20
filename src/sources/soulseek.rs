@@ -7,17 +7,19 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use soulseek_rs::{Client, ClientSettings, DownloadStatus};
+use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult};
 
 use crate::config::{DownloadConfig, SoulseekCredentials};
 use crate::fetch::ProgressSink;
+use crate::matching::group_releases;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, Source};
+use crate::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
 
 /// Attribute code: bitrate in kbit/s, `0` for FLAC.
 pub const ATTR_BITRATE: u32 = 0;
@@ -389,23 +391,92 @@ fn client_settings(username: &str, password: &str) -> ClientSettings {
     }
 }
 
-/// Blocking search: connect, login, search, map files to peers.
-fn search_peers(
-    credentials: &SoulseekCredentials,
-    download: &DownloadConfig,
-    query: &str,
-) -> anyhow::Result<Vec<PeerCandidate>> {
-    // untested: requires network
-    let settings = client_settings(&credentials.username, &credentials.password);
-    let mut client = Client::with_settings(settings);
-    client.connect().context("soulseek connect failed")?;
-    if !client.login().context("soulseek login failed")? {
-        anyhow::bail!("Soulseek отклонил логин");
-    }
+/// How long the live search keeps waiting after the result count stopped
+/// growing; measured from the last growth, not from the start of the search.
+pub const IDLE_EXIT: Duration = Duration::from_secs(10);
 
-    let results = client.search(query, Duration::from_secs(download.timeout_sec))?;
+/// Timing knobs of [`stream_until_idle`], collected so tests can drive the
+/// loop without sleeping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollWindows {
+    /// Exit once this much time passes without the result count growing.
+    pub idle: Duration,
+    /// Sleep between polls.
+    pub poll: Duration,
+}
+
+impl Default for PollWindows {
+    fn default() -> Self {
+        PollWindows {
+            idle: IDLE_EXIT,
+            poll: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Why [`stream_until_idle`] stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The idle window expired: no new results for `windows.idle`.
+    Idle,
+    /// The search itself finished (the window ran out or it was cancelled).
+    Completed,
+}
+
+/// The live-search polling loop, with every effect injected.
+///
+/// `count` reports how many raw results the search holds now, `read` returns
+/// them all, `emit` receives a full snapshot whenever that count grows, `now`
+/// is the clock and `finished` says whether the search operation has returned.
+/// The returned peers come from one final `read`, so results that landed after
+/// the last poll are still included.
+///
+/// Snapshots are only emitted on growth, so they are cumulative and never
+/// repeat or shrink.
+pub fn stream_until_idle<C, R, G, N, F>(
+    mut count: C,
+    read: R,
+    mut emit: G,
+    now: N,
+    finished: F,
+    windows: PollWindows,
+) -> (Vec<PeerCandidate>, StopReason)
+where
+    C: FnMut() -> usize,
+    R: Fn() -> Vec<PeerCandidate>,
+    G: FnMut(&[PeerCandidate]),
+    N: Fn() -> Instant,
+    F: Fn() -> bool,
+{
+    let mut seen = 0usize;
+    let mut last_growth = now();
+    let reason = loop {
+        let found = count();
+        if found > seen {
+            seen = found;
+            last_growth = now();
+            emit(&read());
+        }
+        if finished() {
+            break StopReason::Completed;
+        }
+        if now().saturating_duration_since(last_growth) >= windows.idle {
+            break StopReason::Idle;
+        }
+        if !windows.poll.is_zero() {
+            std::thread::sleep(windows.poll);
+        }
+    };
+    (read(), reason)
+}
+
+/// Maps the crate's search results onto ranked-agnostic [`PeerCandidate`]s.
+///
+/// Shared by the classic search and the live one, so both agree on which files
+/// count and what quality they claim.
+pub fn peers_from_results(results: &[SearchResult]) -> Vec<PeerCandidate> {
     let mut peers = Vec::new();
-    for result in &results {
+    for result in results {
         for file in &result.files {
             if let Some(peer) = peer_from_file(
                 &result.username,
@@ -419,11 +490,92 @@ fn search_peers(
             }
         }
     }
-    Ok(peers)
+    peers
+}
+
+/// Builds and logs in a client through [`client_settings`]; the one place
+/// where search-side credentials touch the network.
+fn connect_client(credentials: &SoulseekCredentials) -> anyhow::Result<Client> {
+    // untested: requires network
+    let settings = client_settings(&credentials.username, &credentials.password);
+    let mut client = Client::with_settings(settings);
+    client.connect().context("soulseek connect failed")?;
+    if !client.login().context("soulseek login failed")? {
+        anyhow::bail!("Soulseek отклонил логин");
+    }
+    Ok(client)
+}
+
+/// Blocking search: connect, login, search, map files to peers.
+fn search_peers(
+    credentials: &SoulseekCredentials,
+    download: &DownloadConfig,
+    query: &str,
+) -> anyhow::Result<Vec<PeerCandidate>> {
+    // untested: requires network
+    let client = connect_client(credentials)?;
+    let results = client.search(query, Duration::from_secs(download.timeout_sec))?;
+    Ok(peers_from_results(&results))
+}
+
+/// Live search: one `FileSearch` on the wire for the whole window, results
+/// polled in the calling thread while a helper thread owns the window.
+///
+/// `search_with_cancel` both sends the query and sleeps out `FULL_WINDOW`, so it
+/// cannot be used as the poller itself: each call would register the query
+/// again and send another `FileSearch`. Running it once on a helper thread is
+/// what keeps the poller free. `Client` is `Send + Sync` (its shared state sits
+/// behind `Arc<RwLock<_>>`), so the same client can be read while the helper
+/// waits; no results are lost because the idempotent `get_search_results` read
+/// does not touch the search registration.
+fn search_streaming(
+    credentials: &SoulseekCredentials,
+    download: &DownloadConfig,
+    query: &str,
+    observer: &dyn SearchObserver,
+) -> anyhow::Result<Vec<PeerCandidate>> {
+    // untested: requires network
+    let client = Arc::new(connect_client(credentials)?);
+    let window = Duration::from_secs(download.timeout_sec);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let search_thread = {
+        let client = Arc::clone(&client);
+        let cancel = Arc::clone(&cancel);
+        let query = query.to_string();
+        std::thread::spawn(move || client.search_with_cancel(&query, window, Some(cancel)))
+    };
+
+    // Soulseek releases carry no duration, so grouping tolerance is moot here;
+    // the pipeline regroups the final answer with the configured tolerance.
+    let (_peers, _reason) = stream_until_idle(
+        || client.get_search_results_count(query),
+        || peers_from_results(&client.get_search_results(query)),
+        |snapshot| {
+            let releases: Vec<Release> = snapshot.iter().map(release_from_peer).collect();
+            observer.on_partial(&group_releases(releases, 0.0));
+        },
+        Instant::now,
+        || search_thread.is_finished(),
+        PollWindows::default(),
+    );
+
+    if !search_thread.is_finished() {
+        cancel.store(true, AtomicOrdering::Relaxed);
+    }
+    match search_thread.join() {
+        Ok(Ok(_results)) => {}
+        // The final read below is authoritative; the crate's answer is only
+        // used to surface a failure.
+        Ok(Err(err)) => return Err(anyhow::Error::new(err).context("soulseek search failed")),
+        Err(_) => anyhow::bail!("soulseek search thread panicked"),
+    }
+
+    Ok(peers_from_results(&client.get_search_results(query)))
 }
 
 /// Maps one search hit onto the pipeline's [`Release`].
-fn release_from_peer(peer: &PeerCandidate) -> Release {
+pub fn release_from_peer(peer: &PeerCandidate) -> Release {
     let (artist, title) = release_from_filename(&peer.filename);
     Release {
         title,
@@ -480,6 +632,20 @@ impl SoulseekSource {
         self.store_peers(peers.clone());
         Ok(peers)
     }
+
+    /// Live search behind [`tokio::task::block_in_place`].
+    fn search_stream_blocking(
+        &self,
+        query: &str,
+        observer: &dyn SearchObserver,
+    ) -> anyhow::Result<Vec<PeerCandidate>> {
+        // untested: requires network
+        let peers = tokio::task::block_in_place(|| {
+            search_streaming(&self.credentials, &self.download, query, observer)
+        })?;
+        self.store_peers(peers.clone());
+        Ok(peers)
+    }
 }
 
 #[async_trait::async_trait]
@@ -516,6 +682,27 @@ impl Source for SoulseekSource {
             anyhow::bail!("пустой поисковый запрос");
         }
         let peers = self.search_blocking(query)?;
+        Ok(peers.iter().map(release_from_peer).collect())
+    }
+
+    /// Live search: the partial snapshots are the whole point, so this one
+    /// streams through [`search_streaming`] instead of waiting for the window
+    /// to close before reporting anything.
+    async fn search_observed(
+        &self,
+        q: &Query,
+        observer: &dyn SearchObserver,
+    ) -> anyhow::Result<Vec<Release>> {
+        let query = q
+            .text
+            .as_deref()
+            .or(q.url.as_deref())
+            .unwrap_or_default()
+            .trim();
+        if query.is_empty() {
+            anyhow::bail!("пустой поисковый запрос");
+        }
+        let peers = self.search_stream_blocking(query, observer)?;
         Ok(peers.iter().map(release_from_peer).collect())
     }
 
@@ -579,6 +766,14 @@ impl Source for SoulseekSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The live search reads the same client from the poller while a helper
+    /// thread owns the search window; without `Sync` that split is unsound.
+    #[test]
+    fn client_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Client>();
+    }
 
     /// A client that does not listen never sends `SetWaitPort`, so peers never
     /// answer a search; the port is what the crate announces by default.
