@@ -28,6 +28,9 @@ pub const ATTR_SAMPLE_RATE: u32 = 4;
 /// Attribute code: bit depth.
 pub const ATTR_BIT_DEPTH: u32 = 5;
 
+/// Port the search client announces to peers; matches the crate default.
+const DEFAULT_LISTEN_PORT: u16 = 2234;
+
 /// One peer/file pair as returned by a search.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerCandidate {
@@ -370,6 +373,22 @@ impl Transfer for LibSoulseekTransfer {
     }
 }
 
+/// Settings for the search client.
+///
+/// The search client must listen: peers answer a `FileSearchResponse` by
+/// connecting back to the port announced via `SetWaitPort`, and a client that
+/// never binds (`enable_listen: false`) never sends it, so every search comes
+/// back empty. Port 2234 is what `soulseek-rs-lib` uses by default.
+fn client_settings(username: &str, password: &str) -> ClientSettings {
+    ClientSettings {
+        username: username.to_string(),
+        password: password.to_string(),
+        enable_listen: true,
+        listen_port: DEFAULT_LISTEN_PORT,
+        ..ClientSettings::default()
+    }
+}
+
 /// Blocking search: connect, login, search, map files to peers.
 fn search_peers(
     credentials: &SoulseekCredentials,
@@ -377,12 +396,7 @@ fn search_peers(
     query: &str,
 ) -> anyhow::Result<Vec<PeerCandidate>> {
     // untested: requires network
-    let settings = ClientSettings {
-        username: credentials.username.clone(),
-        password: credentials.password.clone(),
-        enable_listen: false,
-        ..ClientSettings::default()
-    };
+    let settings = client_settings(&credentials.username, &credentials.password);
     let mut client = Client::with_settings(settings);
     client.connect().context("soulseek connect failed")?;
     if !client.login().context("soulseek login failed")? {
@@ -559,5 +573,21 @@ impl Source for SoulseekSource {
         };
         tokio::task::block_in_place(|| download_ranked(&transfer, &peers, dest, sink))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that does not listen never sends `SetWaitPort`, so peers never
+    /// answer a search; the port is what the crate announces by default.
+    #[test]
+    fn search_client_listens_on_default_port() {
+        let settings = client_settings("user", "pass");
+        assert!(settings.enable_listen, "search client must listen");
+        assert_eq!(settings.listen_port, 2234);
+        assert_eq!(settings.username, "user");
+        assert_eq!(settings.password, "pass");
     }
 }
