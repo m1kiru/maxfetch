@@ -454,8 +454,10 @@ where
         let found = count();
         if found > seen {
             seen = found;
+            let snapshot = read();
+            emit(&snapshot);
+            // Set after emitting: a slow emit must not eat the idle budget.
             last_growth = now();
-            emit(&read());
         }
         if finished() {
             break StopReason::Completed;

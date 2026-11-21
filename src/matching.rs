@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use unicode_normalization::UnicodeNormalization;
 
 use crate::model::{Release, SourceId};
@@ -113,14 +115,34 @@ pub fn match_key(r: &Release) -> String {
     format!("{}|{}|{}", norm(&r.artist), norm(&r.title), album)
 }
 
-fn same_release(a: &Release, b: &Release, tol: f64) -> bool {
+/// Cached comparison keys for one release, mirroring what `same_release`
+/// compared (greedy first-match grouping, non-transitive semantics).
+struct ReleaseKeys {
+    isrc: Option<String>,
+    match_key: String,
+    artist_title_key: String,
+    duration_sec: Option<f64>,
+}
+
+impl ReleaseKeys {
+    fn new(r: &Release) -> Self {
+        ReleaseKeys {
+            isrc: r.isrc.clone(),
+            match_key: match_key(r),
+            artist_title_key: artist_title_key(r),
+            duration_sec: r.duration_sec,
+        }
+    }
+}
+
+fn keys_match(a: &ReleaseKeys, b: &ReleaseKeys, tol: f64) -> bool {
     match (&a.isrc, &b.isrc) {
         (Some(x), Some(y)) => x == y,
         _ => {
-            if match_key(a) == match_key(b) {
+            if a.match_key == b.match_key {
                 return true;
             }
-            if artist_title_key(a) != artist_title_key(b) {
+            if a.artist_title_key != b.artist_title_key {
                 return false;
             }
             match (a.duration_sec, b.duration_sec) {
@@ -160,23 +182,73 @@ fn pick_primary(members: &[Release]) -> Release {
 }
 
 pub fn group_releases(releases: Vec<Release>, duration_tolerance_sec: f64) -> Vec<ReleaseGroup> {
-    let mut groups: Vec<Vec<Release>> = Vec::new();
-    for r in releases {
-        let mut placed = false;
-        for g in groups.iter_mut() {
-            if g.iter().any(|m| same_release(m, &r, duration_tolerance_sec)) {
-                g.push(r.clone());
-                placed = true;
-                break;
+    let keys: Vec<ReleaseKeys> = releases.iter().map(ReleaseKeys::new).collect();
+    // Member indices per group, in group creation order.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    // Group id of each placed release.
+    let mut group_of: Vec<usize> = Vec::with_capacity(releases.len());
+    // Key -> release indices sharing that key (placed releases only).
+    let mut by_isrc: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_match_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_artist_title: HashMap<&str, Vec<usize>> = HashMap::new();
+
+    for idx in 0..releases.len() {
+        let k = &keys[idx];
+        // Superset of groups that could match under `keys_match`: candidates
+        // via equal ISRC, equal match key, or equal artist+title key.
+        let mut candidate_groups: Vec<usize> = Vec::new();
+        let mut push_candidates = |map: &HashMap<&str, Vec<usize>>, key: &str| {
+            if let Some(indices) = map.get(key) {
+                candidate_groups.extend(indices.iter().filter_map(|j| group_of.get(*j).copied()));
             }
+        };
+        if let Some(isrc) = &k.isrc {
+            push_candidates(&by_isrc, isrc);
         }
-        if !placed {
-            groups.push(vec![r]);
+        push_candidates(&by_match_key, &k.match_key);
+        push_candidates(&by_artist_title, &k.artist_title_key);
+        candidate_groups.sort_unstable();
+        candidate_groups.dedup();
+
+        let target = candidate_groups.into_iter().find(|gid| {
+            groups[*gid]
+                .iter()
+                .any(|m| keys_match(&keys[*m], k, duration_tolerance_sec))
+        });
+
+        let gid = match target {
+            Some(gid) => {
+                groups[gid].push(idx);
+                gid
+            }
+            None => {
+                groups.push(vec![idx]);
+                groups.len() - 1
+            }
+        };
+        group_of.push(gid);
+
+        // Only now make this release discoverable to later releases.
+        if let Some(isrc) = &k.isrc {
+            by_isrc.entry(isrc.as_str()).or_default().push(idx);
         }
+        by_match_key
+            .entry(k.match_key.as_str())
+            .or_default()
+            .push(idx);
+        by_artist_title
+            .entry(k.artist_title_key.as_str())
+            .or_default()
+            .push(idx);
     }
+
     groups
         .into_iter()
-        .map(|members| {
+        .map(|member_indices| {
+            let members: Vec<Release> = member_indices
+                .into_iter()
+                .map(|i| releases[i].clone())
+                .collect();
             let primary = pick_primary(&members);
             let mut sources: Vec<SourceId> = members.iter().map(|r| r.source).collect();
             sources.sort_by_key(|s| s.as_str());

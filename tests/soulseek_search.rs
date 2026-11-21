@@ -241,6 +241,46 @@ fn growth_resets_the_idle_window() {
 }
 
 #[test]
+fn emit_time_does_not_eat_the_idle_budget() {
+    // The count grows once; the emit call itself is slow (grouping a large
+    // snapshot). The idle window must start after the emit returns, or the
+    // search reports "idle" while it is still working.
+    let script = Script::new(vec![1], Duration::from_secs(1));
+    let base = Instant::now();
+    let emit_cost = Rc::new(Cell::new(Duration::ZERO));
+    let cost = Rc::clone(&emit_cost);
+    let mut first = true;
+
+    let (_final_peers, reason) = stream_until_idle(
+        || script.poll(),
+        || script.read(),
+        move |_| {
+            if first {
+                first = false;
+                cost.set(Duration::from_secs(12));
+            }
+        },
+        || script.now(base) + emit_cost.get(),
+        || false,
+        windows(),
+    );
+
+    assert_eq!(reason, StopReason::Idle);
+    assert!(
+        script.polls.get() > 1,
+        "the loop exited after {} poll(s): a slow emit consumed the whole idle budget",
+        script.polls.get()
+    );
+    // The deadline is measured from the end of the emit, so total time is the
+    // emit plus the full idle window.
+    assert!(
+        script.elapsed.get() + emit_cost.get() >= IDLE_EXIT + Duration::from_secs(12),
+        "idle window was measured from the start of the emit: {:?}",
+        script.elapsed.get() + emit_cost.get()
+    );
+}
+
+#[test]
 fn completed_search_stops_early_and_final_read_wins() {
     let script = Script::new(vec![1, 1], Duration::from_millis(100));
     let base = Instant::now();
