@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -702,10 +703,16 @@ pub struct SoundCloudSource {
     credentials_dir: PathBuf,
     yt_dlp_path: String,
     oauth_token: String,
+    /// Bound for every `yt-dlp` call: a hung binary must not hang the run.
+    timeout_sec: u64,
     /// The §8.9 profile of the last resolved track, kept for enrichment;
     /// `std::sync::Mutex` is not `Clone`, so the tokio one guards it.
     profile: Mutex<Option<SoundCloudUser>>,
 }
+
+/// The `yt-dlp` bound for the constructors that take no `Config`; it matches
+/// `config::default_timeout_sec`.
+const DEFAULT_YTDLP_TIMEOUT_SEC: u64 = 60;
 
 // A derived `Clone` is impossible: unlike the brief assumed, neither
 // `std::sync::Mutex` nor `tokio::sync::Mutex` implements it, and the tokio
@@ -719,6 +726,7 @@ impl Clone for SoundCloudSource {
             credentials_dir: self.credentials_dir.clone(),
             yt_dlp_path: self.yt_dlp_path.clone(),
             oauth_token: self.oauth_token.clone(),
+            timeout_sec: self.timeout_sec,
             profile: Mutex::new(None),
         }
     }
@@ -747,6 +755,7 @@ impl SoundCloudSource {
                 .as_ref()
                 .map(|section| section.oauth_token.clone())
                 .unwrap_or_default(),
+            timeout_sec: config.download.timeout_sec,
             profile: Mutex::new(None),
         }
     }
@@ -770,6 +779,7 @@ impl SoundCloudSource {
             credentials_dir: credentials_dir.to_path_buf(),
             yt_dlp_path: yt_dlp_path.to_string(),
             oauth_token: String::new(),
+            timeout_sec: DEFAULT_YTDLP_TIMEOUT_SEC,
             profile: Mutex::new(None),
         }
     }
@@ -786,6 +796,7 @@ impl SoundCloudSource {
             credentials_dir: crate::config::config_dir(),
             yt_dlp_path,
             oauth_token: creds.oauth_token,
+            timeout_sec: DEFAULT_YTDLP_TIMEOUT_SEC,
             profile: Mutex::new(None),
         }
     }
@@ -879,6 +890,79 @@ impl SoundCloudSource {
             locator: Locator::SoundCloud {
                 track_id: release.source_item_id.clone(),
                 format: SoundCloudFormat::Aac160,
+            },
+        })
+    }
+
+    /// The candidates `transcodings` yield, best first.
+    ///
+    /// The progressive original is only offered when an OAuth token is
+    /// configured: without one [`Self::download_original`] bails, so offering
+    /// it would burn an attempt and hide the AAC transcode behind it. The AAC
+    /// transcode follows the original so the pipeline can fall back to it.
+    pub fn candidates_from_transcodings(
+        &self,
+        release: &Release,
+        transcodings: &[Transcoding],
+    ) -> anyhow::Result<Vec<Candidate>> {
+        let classified: Vec<AudioFormat> = transcodings
+            .iter()
+            .filter_map(AudioFormat::from_transcoding)
+            .collect();
+        let original = classified
+            .iter()
+            .find(|format| matches!(format, AudioFormat::ProgressiveOriginal { .. }))
+            .filter(|_| !self.oauth_token.is_empty());
+        let aac = self.aac_fallback(release, transcodings);
+        if original.is_none() && aac.is_none() {
+            anyhow::bail!(
+                "у трека SoundCloud {} нет доступных потоков",
+                release.source_item_id
+            );
+        }
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(original) = original {
+            candidates.push(Candidate {
+                source: SourceId::SoundCloud,
+                release: release.clone(),
+                quality: original.quality(),
+                // SoundCloud does not advertise a size before the transfer.
+                size_bytes: None,
+                locator: Locator::SoundCloud {
+                    track_id: release.source_item_id.clone(),
+                    format: format_of(original),
+                },
+            });
+        }
+        if let Some(aac) = aac {
+            candidates.push(aac);
+        }
+        Ok(candidates)
+    }
+
+    /// The best AAC transcode of `transcodings` as a lossy candidate, or `None`
+    /// when the track carries none.
+    ///
+    /// Unlike [`Self::aac_candidate`], this one is driven by the list the API
+    /// just returned, so the pipeline never retries a preset the track lacks.
+    fn aac_fallback(&self, release: &Release, transcodings: &[Transcoding]) -> Option<Candidate> {
+        let picked = transcodings
+            .iter()
+            .filter_map(AudioFormat::from_transcoding)
+            .filter_map(|format| match format {
+                AudioFormat::LossyAac { bitrate_kbps } => Some((bitrate_kbps, format)),
+                AudioFormat::ProgressiveOriginal { .. } => None,
+            })
+            .max_by_key(|(bitrate_kbps, _)| *bitrate_kbps)
+            .map(|(_, format)| format)?;
+        Some(Candidate {
+            source: SourceId::SoundCloud,
+            release: release.clone(),
+            quality: picked.quality(),
+            size_bytes: None,
+            locator: Locator::SoundCloud {
+                track_id: release.source_item_id.clone(),
+                format: format_of(&picked),
             },
         })
     }
@@ -1014,7 +1098,13 @@ impl SoundCloudSource {
     /// A broken or missing `yt-dlp` only logs and yields an empty list: it
     /// must not abort the run.
     async fn fetch_ytdlp_ids(&self, target: &str) -> anyhow::Result<Vec<Release>> {
-        let json = match run_json(&self.yt_dlp_path, &["-J", "--flat-playlist", target]) {
+        let json = match run_json(
+            &self.yt_dlp_path,
+            &["-J", "--flat-playlist", target],
+            Duration::from_secs(self.timeout_sec),
+        )
+        .await
+        {
             Ok(json) => json,
             Err(error) => {
                 tracing::warn!("soundcloud: yt-dlp не смог разобрать {target}: {error}");
@@ -1112,20 +1202,7 @@ impl Source for SoundCloudSource {
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
         let track_id = release.source_item_id.clone();
         let track = parse_track(&self.api_get(&format!("/tracks/{track_id}")).await?)?;
-        let picked = AudioFormat::pick(&track.transcodings).ok_or_else(|| {
-            anyhow::anyhow!("у трека SoundCloud {track_id} нет доступных потоков")
-        })?;
-        Ok(vec![Candidate {
-            source: SourceId::SoundCloud,
-            release: release.clone(),
-            quality: picked.quality(),
-            // SoundCloud does not advertise a size before the transfer.
-            size_bytes: None,
-            locator: Locator::SoundCloud {
-                track_id,
-                format: format_of(&picked),
-            },
-        }])
+        self.candidates_from_transcodings(release, &track.transcodings)
     }
 
     async fn download(

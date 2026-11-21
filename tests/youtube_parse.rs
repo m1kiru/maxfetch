@@ -82,8 +82,8 @@ fn bestaudio_is_opus_at_160_kbps_and_is_lossy() {
     assert_eq!(q.bitrate_kbps, Some(160));
 }
 
-#[test]
-fn the_fake_binary_answers_with_the_canned_json() {
+#[tokio::test]
+async fn the_fake_binary_answers_with_the_canned_json() {
     let v = run_json(
         fake_ytdlp().to_str().unwrap(),
         &[
@@ -91,14 +91,22 @@ fn the_fake_binary_answers_with_the_canned_json() {
             "--flat-playlist",
             "https://www.youtube.com/playlist?list=PL1",
         ],
+        std::time::Duration::from_secs(30),
     )
+    .await
     .unwrap();
     assert_eq!(v["entries"].as_array().unwrap().len(), 3);
 }
 
-#[test]
-fn a_missing_binary_is_an_error_not_a_panic() {
-    let err = run_json("/nonexistent/yt-dlp", &["-J", "x"]).unwrap_err();
+#[tokio::test]
+async fn a_missing_binary_is_an_error_not_a_panic() {
+    let err = run_json(
+        "/nonexistent/yt-dlp",
+        &["-J", "x"],
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap_err();
     assert!(format!("{err}").contains("yt-dlp"));
     assert!(
         binary_status("/nonexistent/yt-dlp")

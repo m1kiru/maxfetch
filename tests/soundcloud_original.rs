@@ -222,3 +222,71 @@ async fn an_original_locator_downloads_through_the_oauth_path() {
     assert!(probed.container.is_lossless());
     assert_eq!(probed.sample_rate, Some(44100));
 }
+
+#[tokio::test]
+async fn a_track_with_an_original_lists_it_before_the_aac_fallback() {
+    // DIK-57: the candidate list keeps the lossless original first and the
+    // 160k AAC transcode second, so the pipeline can fall back when the
+    // original download fails.
+    let src = SoundCloudSource::with_ytdlp(
+        SoundCloudCredentials {
+            client_id: "cid".into(),
+            oauth_token: "tok".into(),
+        },
+        fake_ytdlp(),
+    );
+    let track = parse_track(&fixture("track_progressive.json")).unwrap();
+    let rel = src.release_from_track(&track);
+    let candidates = src
+        .candidates_from_transcodings(&rel, &track.transcodings)
+        .unwrap();
+    assert_eq!(candidates.len(), 2, "original plus the AAC fallback");
+    assert!(
+        matches!(
+            candidates[0].locator,
+            Locator::SoundCloud {
+                format: SoundCloudFormat::Original,
+                ..
+            }
+        ),
+        "the lossless original comes first"
+    );
+    assert_eq!(
+        candidates[1].locator,
+        Locator::SoundCloud {
+            track_id: "880018".into(),
+            format: SoundCloudFormat::Aac160
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_track_without_an_oauth_token_lists_only_the_aac_fallback() {
+    let src = SoundCloudSource::without_credentials();
+    let track = parse_track(&fixture("track_progressive.json")).unwrap();
+    let rel = src.release_from_track(&track);
+    let candidates = src
+        .candidates_from_transcodings(&rel, &track.transcodings)
+        .unwrap();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "the OAuth-only original is not offered without a token"
+    );
+    assert!(matches!(
+        candidates[0].locator,
+        Locator::SoundCloud {
+            format: SoundCloudFormat::Aac160,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn a_track_with_no_usable_transcoding_is_an_error() {
+    let src = SoundCloudSource::without_credentials();
+    let err = src
+        .candidates_from_transcodings(&release(), &[])
+        .unwrap_err();
+    assert!(format!("{err}").contains("нет доступных потоков"));
+}

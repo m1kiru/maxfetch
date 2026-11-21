@@ -194,7 +194,11 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
         credentials.soulseek.clone().unwrap_or_default(),
         config.download.clone(),
     )));
-    sources.push(Box::new(YoutubeSource::new(&config.youtube, &config.media)));
+    sources.push(Box::new(YoutubeSource::new(
+        &config.youtube,
+        &config.media,
+        &config.download,
+    )));
 
     let api: Arc<dyn SpotifyApi> = match &credentials.spotify {
         Some(spotify) if !spotify.client_id.is_empty() && !spotify.client_secret.is_empty() => {

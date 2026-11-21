@@ -4,7 +4,8 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -191,12 +192,46 @@ pub fn bestaudio_quality(json: &serde_json::Value) -> Quality {
     }
 }
 
+/// Runs a `yt-dlp` command and collects its output, killing the child once
+/// `timeout` expires.
+///
+/// `kill_on_drop` is what makes the deadline real: when the timeout fires the
+/// pending `wait_with_output` future is dropped together with the child, so a
+/// stalled `yt-dlp` is killed instead of outliving the error.
+async fn output_with_timeout(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    program: &str,
+) -> anyhow::Result<std::process::Output> {
+    command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command
+        .spawn()
+        .with_context(|| format!("не удалось запустить yt-dlp: {program}"))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result.with_context(|| format!("yt-dlp не отдал вывод: {program}")),
+        Err(_) => anyhow::bail!(
+            "yt-dlp превысил таймаут {} с и был остановлен: {program}",
+            timeout.as_secs()
+        ),
+    }
+}
+
 /// Runs `yt-dlp` with `args` and parses its stdout as JSON.
-pub fn run_json(yt_dlp_path: &str, args: &[&str]) -> anyhow::Result<serde_json::Value> {
-    let output = Command::new(yt_dlp_path)
-        .args(args)
-        .output()
-        .with_context(|| format!("не удалось запустить yt-dlp: {yt_dlp_path}"))?;
+///
+/// `timeout` bounds the whole call: a `yt-dlp` that hangs on a stalled network
+/// read is killed and reported as an error instead of blocking the caller.
+pub async fn run_json(
+    yt_dlp_path: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<serde_json::Value> {
+    let mut command = tokio::process::Command::new(yt_dlp_path);
+    command.args(args);
+    let output = output_with_timeout(command, timeout, yt_dlp_path).await?;
     // untested: the plan only covers the spawn failure, not a non-zero exit
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -251,18 +286,19 @@ pub struct FinalizedAudio {
 /// The output template is `<work_dir>/<video_id>.%(ext)s`, so exactly one file
 /// with that stem is expected. A `yt-dlp` failure is reported with the tail of
 /// its stderr. Progress is not parsed: only [`ProgressSink::on_finished`] runs.
-pub fn download_audio(
+/// `timeout` bounds the subprocess: a hung transfer is killed and reported.
+pub async fn download_audio(
     yt_dlp_path: &str,
     video_id: &str,
     url: &str,
     work_dir: &Path,
     sink: &dyn ProgressSink,
+    timeout: Duration,
 ) -> anyhow::Result<PathBuf> {
     let template = format!("{}/{}.%(ext)s", work_dir.display(), video_id);
-    let output = Command::new(yt_dlp_path)
-        .args(["-f", "bestaudio", "-o", &template, url])
-        .output()
-        .with_context(|| format!("не удалось запустить yt-dlp: {yt_dlp_path}"))?;
+    let mut command = tokio::process::Command::new(yt_dlp_path);
+    command.args(["-f", "bestaudio", "-o", &template, url]);
+    let output = output_with_timeout(command, timeout, yt_dlp_path).await?;
 
     if !output.status.success() {
         anyhow::bail!(

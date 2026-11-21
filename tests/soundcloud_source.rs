@@ -309,6 +309,69 @@ async fn a_lossy_download_goes_through_ytdlp_with_the_hls_preset() {
 }
 
 #[tokio::test]
+async fn a_track_with_an_original_but_no_token_offers_only_the_aac_stream() {
+    // DIK-57: "Inside Algorithm" is a track whose API response carries a
+    // progressive original *and* aac_160k. Without an OAuth token the original
+    // is unreachable (`download_original` bails), so offering it first made the
+    // whole fetch fail: the pipeline never reached the AAC fallback.
+    let server = MockServer::start(vec![
+        Route::new(
+            "/tracks/880018",
+            vec![Reply::ok(
+                "application/json",
+                read("soundcloud/track_progressive.json"),
+            )],
+        ),
+        Route::new(
+            "/users/77",
+            vec![Reply::ok("application/json", read("soundcloud/user.json"))],
+        ),
+        Route::new(
+            "/",
+            vec![Reply::ok("text/html", read("soundcloud/home.html"))],
+        ),
+        Route::new(
+            "/assets/50-late.js",
+            vec![Reply::ok(
+                "application/javascript",
+                read("soundcloud/bundle_late.js"),
+            )],
+        ),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let src = SoundCloudSource::with_api_base(&server.base_url(), dir.path(), "yt-dlp");
+    let release = src
+        .resolve(&Query {
+            text: None,
+            url: None,
+            items: vec![maxfetch::sources::QueryItem::Track {
+                source: SourceId::SoundCloud,
+                id: "880018".into(),
+            }],
+        })
+        .await
+        .unwrap()[0]
+        .clone();
+    let candidates = src.candidates(&release).await.unwrap();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "an anonymous client must not be offered the OAuth-only original"
+    );
+    assert!(!candidates[0].quality.lossless);
+    assert_eq!(candidates[0].quality.container, Container::M4aAac);
+    assert_eq!(candidates[0].quality.bitrate_kbps, Some(160));
+    assert_eq!(
+        candidates[0].locator,
+        Locator::SoundCloud {
+            track_id: "880018".into(),
+            format: SoundCloudFormat::Aac160
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_source_with_an_oauth_token_advertises_lossless() {
     let mut cfg = Config::default();
     let mut creds = maxfetch::config::Credentials::default();

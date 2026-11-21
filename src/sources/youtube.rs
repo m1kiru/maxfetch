@@ -1,18 +1,19 @@
 //! YouTube as a `Source`: playlist/video search over `yt-dlp` and audio download.
 
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use anyhow::Context;
 
-use crate::config::{MediaConfig, YoutubeConfig};
+use crate::config::{DownloadConfig, MediaConfig, YoutubeConfig};
 use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Locator, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, Source};
 use crate::youtube::{
-    FinalizedAudio, YoutubeTrackMeta, YoutubeVideo, bestaudio_quality, download_audio, finalize,
-    is_playlist_url, parse_flat_playlist, parse_video, run_json,
+    YoutubeTrackMeta, YoutubeVideo, bestaudio_quality, download_audio, finalize, is_playlist_url,
+    parse_flat_playlist, parse_video, run_json,
 };
 
 /// Splits `<artist> - <title>.<ext>` on the first literal ` - ` separator.
@@ -40,25 +41,43 @@ pub fn split_artist_title(filename: &str) -> Option<(String, String)> {
 pub struct YoutubeSource {
     yt_dlp_path: String,
     ffmpeg_path: String,
+    timeout_sec: u64,
 }
 
 impl YoutubeSource {
     /// Copies the configured binary paths; nothing is read from disk.
-    pub fn new(config: &YoutubeConfig, media: &MediaConfig) -> YoutubeSource {
+    ///
+    /// `download.timeout_sec` bounds every `yt-dlp` call: the binary can hang on
+    /// a stalled network read, and an unbounded search would block forever.
+    pub fn new(
+        config: &YoutubeConfig,
+        media: &MediaConfig,
+        download: &DownloadConfig,
+    ) -> YoutubeSource {
         YoutubeSource {
             yt_dlp_path: config.yt_dlp_path.clone(),
             ffmpeg_path: media.ffmpeg_path.clone(),
+            timeout_sec: download.timeout_sec,
         }
     }
 
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_sec)
+    }
+
     /// Resolves one URL — playlist or single video — into releases.
-    fn releases_for_url(&self, url: &str) -> anyhow::Result<Vec<Release>> {
+    async fn releases_for_url(&self, url: &str) -> anyhow::Result<Vec<Release>> {
         if is_playlist_url(url) {
-            let json = run_json(&self.yt_dlp_path, &["-J", "--flat-playlist", url])?;
+            let json = run_json(
+                &self.yt_dlp_path,
+                &["-J", "--flat-playlist", url],
+                self.timeout(),
+            )
+            .await?;
             let videos = parse_flat_playlist(&json)?;
             return Ok(videos.iter().map(release_from_video).collect());
         }
-        let json = run_json(&self.yt_dlp_path, &["-J", url])?;
+        let json = run_json(&self.yt_dlp_path, &["-J", url], self.timeout()).await?;
         Ok(vec![release_from_json(&json)?])
     }
 }
@@ -94,7 +113,7 @@ impl Source for YoutubeSource {
             .map(str::trim)
             .filter(|url| !url.is_empty());
         if let Some(url) = url {
-            return self.releases_for_url(url);
+            return self.releases_for_url(url).await;
         }
         let text = q
             .text
@@ -103,7 +122,12 @@ impl Source for YoutubeSource {
             .filter(|text| !text.is_empty())
             .ok_or_else(|| anyhow::anyhow!("пустой поисковый запрос YouTube"))?;
         let query = format!("ytsearch10:{text}");
-        let json = run_json(&self.yt_dlp_path, &["-J", "--flat-playlist", &query])?;
+        let json = run_json(
+            &self.yt_dlp_path,
+            &["-J", "--flat-playlist", &query],
+            self.timeout(),
+        )
+        .await?;
         let videos = parse_flat_playlist(&json)?;
         Ok(videos.iter().map(release_from_video).collect())
     }
@@ -117,12 +141,12 @@ impl Source for YoutubeSource {
         let Some(url) = url else {
             anyhow::bail!("пустая ссылка YouTube");
         };
-        self.releases_for_url(url)
+        self.releases_for_url(url).await
     }
 
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
         let url = format!("https://www.youtube.com/watch?v={}", release.source_item_id);
-        let json = run_json(&self.yt_dlp_path, &["-J", &url])?;
+        let json = run_json(&self.yt_dlp_path, &["-J", &url], self.timeout()).await?;
         // `bestaudio_quality` has no `Result` and never fails; an item without
         // usable formats still yields the default lossy quality.
         let quality = bestaudio_quality(&json);
@@ -160,12 +184,23 @@ impl Source for YoutubeSource {
             album: candidate.release.album.clone(),
         };
 
-        // `yt-dlp` and `ffmpeg` are blocking, so they run on the runtime's
-        // blocking pool the same way `SoulseekSource` does it.
-        let result = tokio::task::block_in_place(|| -> anyhow::Result<FinalizedAudio> {
-            let downloaded = download_audio(&self.yt_dlp_path, video_id, url, &work_dir, sink)?;
-            finalize(&self.ffmpeg_path, &downloaded, dest, video_id, &meta)
-        });
+        // `yt-dlp` runs on the async runtime under a hard deadline; `ffmpeg`
+        // stays on the blocking pool the same way `SoulseekSource` does it.
+        let result = async {
+            let downloaded = download_audio(
+                &self.yt_dlp_path,
+                video_id,
+                url,
+                &work_dir,
+                sink,
+                self.timeout(),
+            )
+            .await?;
+            tokio::task::block_in_place(|| {
+                finalize(&self.ffmpeg_path, &downloaded, dest, video_id, &meta)
+            })
+        }
+        .await;
 
         // The work directory is removed on both paths; a cleanup failure must
         // not mask the original outcome.

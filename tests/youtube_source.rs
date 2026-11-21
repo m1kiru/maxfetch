@@ -22,7 +22,7 @@ fn source(args: &[&str], fixture: &str) -> (tempfile::TempDir, YoutubeSource) {
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut config = Config::default();
     config.youtube.yt_dlp_path = binary.to_str().unwrap().into();
-    let source = YoutubeSource::new(&config.youtube, &config.media);
+    let source = YoutubeSource::new(&config.youtube, &config.media, &config.download);
     (dir, source)
 }
 
