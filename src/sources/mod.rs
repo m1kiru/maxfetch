@@ -185,11 +185,11 @@ pub trait Source: Send + Sync {
 /// not "what is enabled". Selection happens in [`enabled_in`], so a
 /// registered but disabled source stays visible and does not participate
 /// in a run. The order is fixed — Soulseek, YouTube, Spotify, Bandcamp,
-/// SoundCloud, Qobuz, Tidal, Deezer, Beatport — so the CLI and the TUI
-/// render a stable list. No constructor opens a socket or reads
+/// SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent — so the CLI and the
+/// TUI render a stable list. No constructor opens a socket or reads
 /// `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
-    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(9);
+    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(10);
 
     sources.push(Box::new(SoulseekSource::new(
         credentials.soulseek.clone().unwrap_or_default(),
@@ -237,6 +237,13 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
     // Beatport has no `Default`: it takes the `Option` itself.
     sources.push(Box::new(beatport::BeatportSource::new(
         credentials.beatport.clone(),
+    )));
+    // Torrent goes last: the engine opens its session lazily, so construction
+    // stays offline even though the source needs Prowlarr credentials.
+    sources.push(Box::new(torrent::TorrentSource::new(
+        credentials.prowlarr.as_ref(),
+        Arc::new(torrent::RqbitEngine::new()),
+        config.download.timeout_sec,
     )));
 
     sources

@@ -12,10 +12,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
+use librqbit::api::TorrentIdOrHash;
+use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session};
 use serde::Deserialize;
+use tokio::sync::OnceCell;
 
 use crate::config::ProwlarrCredentials;
 use crate::fetch::ProgressSink;
@@ -470,5 +474,379 @@ impl Source for TorrentSource {
         let written = self.engine.download_audio(&fetch, sink).await?;
         sink.on_finished(written);
         Ok(())
+    }
+}
+
+// --- RqbitEngine -----------------------------------------------------------
+//
+// The transfer side of the source. librqbit owns the BitTorrent session; this
+// module maps one [`TorrentFetch`] onto two `add_torrent` calls (metadata
+// first, the chosen file second) and writes the final file atomically.
+//
+// Ruling 7: the engine reports progress only. `on_finished` belongs to
+// [`TorrentSource::download`], which calls it once after the rename.
+
+/// How long the metadata phase may run before the attempt is abandoned.
+const METADATA_TIMEOUT_SEC: u64 = 60;
+
+/// The interval between `stats()` polls while the transfer runs.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Builds the magnet link for an info hash.
+pub fn build_magnet(info_hash: &str) -> String {
+    format!("magnet:?xt=urn:btih:{info_hash}")
+}
+
+/// Downloads the `.torrent` body behind Prowlarr's proxy link.
+///
+/// Returns the raw bytes: the answer is bencoded torrent data, not JSON. The
+/// API key travels in `X-Api-Key`, the same header the search uses.
+pub async fn fetch_torrent_bytes(
+    url: &str,
+    api_key: &str,
+    timeout_sec: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let http = crate::fetch::http_client(timeout_sec)?;
+    let response = http
+        .get(url)
+        .header("X-Api-Key", api_key)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "torrent: prowlarr download request failed");
+            anyhow!("Prowlarr: не удалось скачать .torrent по ссылке раздачи")
+        })?;
+
+    let status = response.status().as_u16();
+    if status == 401 || status == 403 {
+        bail!(
+            "Prowlarr: ключ API отклонён (HTTP {status}), проверьте [prowlarr] api_key \
+             в credentials.toml"
+        );
+    }
+    if !(200..300).contains(&status) {
+        bail!("Prowlarr: скачивание .torrent ответило HTTP {status}");
+    }
+
+    let bytes = response.bytes().await.map_err(|error| {
+        tracing::warn!(error = %error, "torrent: prowlarr download body unreadable");
+        anyhow!("Prowlarr: не удалось прочитать тело .torrent")
+    })?;
+    Ok(bytes.to_vec())
+}
+
+/// A file inside the torrent: its path relative to the torrent root and size.
+type TorrentFile = (String, u64);
+
+/// Picks the audio file to pull out of a torrent.
+///
+/// Every candidate must carry an extension [`Container::from_ext`] knows; the
+/// priority is (1) lossless whose name matches the title, (2) the biggest
+/// lossless, (3) lossy whose name matches the title, (4) the biggest lossy.
+/// The name match is a plain lowercase substring test, because a torrent
+/// exposes no audio metadata before its files are downloaded.
+pub fn choose_file(files: &[TorrentFile], title: &str) -> Option<usize> {
+    let needle = title.trim().to_lowercase();
+    let matches = |path: &str| !needle.is_empty() && path.to_lowercase().contains(&needle);
+
+    let mut chosen: [Option<(usize, u64)>; 4] = [None; 4];
+    for (index, (path, len)) in files.iter().enumerate() {
+        let Some(container) = Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(Container::from_ext)
+        else {
+            continue;
+        };
+        let group = match (container.is_lossless(), matches(path)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        let slot = &mut chosen[group];
+        if slot.is_none_or(|(_, size)| *len > size) {
+            *slot = Some((index, *len));
+        }
+    }
+
+    chosen.into_iter().flatten().next().map(|(index, _)| index)
+}
+
+/// The default session folder: `~/.cache/maxfetch/torrents`.
+fn torrent_cache_dir() -> PathBuf {
+    let base = dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
+        .unwrap_or_else(|| PathBuf::from(".cache"));
+    base.join("maxfetch").join("torrents")
+}
+
+/// The real engine: a lazily opened librqbit session over the torrent cache.
+pub struct RqbitEngine {
+    session: OnceCell<Arc<Session>>,
+    cache_dir: PathBuf,
+}
+
+impl Default for RqbitEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RqbitEngine {
+    /// Creates the engine without touching the network: the session is opened
+    /// on the first download, so the registry stays a pure constructor.
+    pub fn new() -> RqbitEngine {
+        RqbitEngine {
+            session: OnceCell::new(),
+            cache_dir: torrent_cache_dir(),
+        }
+    }
+
+    /// The lazily created session; DHT stays on, no listener is opened.
+    async fn session(&self) -> anyhow::Result<Arc<Session>> {
+        self.session
+            .get_or_try_init(|| async {
+                tokio::fs::create_dir_all(&self.cache_dir)
+                    .await
+                    .with_context(|| {
+                        format!("не удалось создать каталог {}", self.cache_dir.display())
+                    })?;
+                Session::new(self.cache_dir.clone())
+                    .await
+                    .context("не удалось открыть сессию BitTorrent")
+            })
+            .await
+            .cloned()
+    }
+
+    /// Metadata phase: list the files without downloading them.
+    async fn list_files(
+        &self,
+        session: &Arc<Session>,
+        fetch: &TorrentFetch,
+    ) -> anyhow::Result<librqbit::ListOnlyResponse> {
+        let magnet = build_magnet(&fetch.info_hash);
+        let add = match &fetch.download_url {
+            Some(url) => match fetch_torrent_bytes(url, &fetch.api_key, fetch.timeout_sec).await {
+                Ok(bytes) => AddTorrent::from_bytes(bytes),
+                Err(error) => {
+                    // A private indexer refuses the proxy often enough that a
+                    // magnet fallback is worth the attempt: the info hash is
+                    // already known, only the metadata fetch differs.
+                    tracing::warn!(
+                        error = %error,
+                        "torrent: .torrent download failed, falling back to the magnet"
+                    );
+                    AddTorrent::from_url(magnet.as_str())
+                }
+            },
+            None => AddTorrent::from_url(magnet.as_str()),
+        };
+        let options = AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+        let listing = tokio::time::timeout(
+            Duration::from_secs(METADATA_TIMEOUT_SEC),
+            session.add_torrent(add, Some(options)),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("не удалось получить метаданные торрента за {METADATA_TIMEOUT_SEC} с")
+        })?
+        .context("не удалось добавить торрент в сессию")?;
+
+        match listing {
+            AddTorrentResponse::ListOnly(listing) => Ok(listing),
+            AddTorrentResponse::Added(_, _) | AddTorrentResponse::AlreadyManaged(_, _) => {
+                bail!("торрент: вместо списка файлов сессия начала загрузку")
+            }
+        }
+    }
+
+    /// Transfer phase: add the torrent with only `index` selected, poll the
+    /// progress and copy the finished file into `fetch.dest`.
+    ///
+    /// The torrent entry is removed from the session in every outcome; the
+    /// downloaded files are deleted with it except when the copy itself fails,
+    /// because then the per-hash folder is the only copy of the data.
+    async fn download_index(
+        &self,
+        session: &Arc<Session>,
+        fetch: &TorrentFetch,
+        listing: librqbit::ListOnlyResponse,
+        index: usize,
+        relative: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<u64> {
+        let file_len = listing
+            .info
+            .iter_file_details()
+            .nth(index)
+            .map(|file| file.len)
+            .unwrap_or(0);
+        let torrent_dir = self.cache_dir.join(listing.info_hash.as_string());
+        match tokio::fs::remove_dir_all(&torrent_dir).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("не удалось очистить {}", torrent_dir.display()));
+            }
+        }
+        let output_folder = torrent_dir.to_string_lossy().into_owned();
+        let options = || AddTorrentOptions {
+            only_files: Some(vec![index]),
+            output_folder: Some(output_folder.clone()),
+            overwrite: false,
+            ..Default::default()
+        };
+
+        let torrent_bytes = listing.torrent_bytes;
+        let mut response = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes.clone()),
+                Some(options()),
+            )
+            .await
+            .context("не удалось добавить торрент в сессию")?;
+        let (id, handle) = match &response {
+            AddTorrentResponse::Added(id, handle) => (*id, handle.clone()),
+            AddTorrentResponse::AlreadyManaged(id, _) => {
+                // A previous attempt left the hash registered. Our own per-hash
+                // folder was just cleared, so dropping the entry (without
+                // deleting files) lets the retry start from a clean slate.
+                session
+                    .delete(TorrentIdOrHash::Id(*id), false)
+                    .await
+                    .context("не удалось снять прежнюю попытку с сессии")?;
+                response = session
+                    .add_torrent(AddTorrent::from_bytes(torrent_bytes), Some(options()))
+                    .await
+                    .context("не удалось добавить торрент в сессию")?;
+                match &response {
+                    AddTorrentResponse::Added(id, handle) => (*id, handle.clone()),
+                    AddTorrentResponse::AlreadyManaged(..) => {
+                        bail!("торрент: сессия снова считает раздачу уже добавленной")
+                    }
+                    AddTorrentResponse::ListOnly(_) => {
+                        bail!("торрент: вместо добавления получен список файлов")
+                    }
+                }
+            }
+            AddTorrentResponse::ListOnly(_) => {
+                bail!("торрент: вместо добавления получен список файлов")
+            }
+        };
+
+        let wait = async {
+            let completion = handle.wait_until_completed();
+            tokio::pin!(completion);
+            let poll = async {
+                loop {
+                    let stats = handle.stats();
+                    sink.on_progress(
+                        stats.file_progress.get(index).copied().unwrap_or(0),
+                        Some(file_len),
+                    );
+                    if stats.finished {
+                        return;
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            };
+            tokio::pin!(poll);
+            tokio::select! {
+                result = &mut completion => result,
+                () = &mut poll => Ok(()),
+            }
+        };
+        let completed = tokio::time::timeout(Duration::from_secs(fetch.timeout_sec), wait).await;
+        let mut copy_failed = false;
+        let outcome = match completed {
+            Ok(Ok(())) => {
+                // The completion race can beat the last poll; report the whole
+                // file before handing the bytes over.
+                sink.on_progress(file_len, Some(file_len));
+                let copied = copy_file(&torrent_dir.join(relative), &fetch.dest).await;
+                copy_failed = copied.is_err();
+                copied
+            }
+            Ok(Err(error)) => Err(error.context("не удалось скачать торрент")),
+            Err(_) => Err(anyhow!(
+                "не удалось скачать торрент за {} с",
+                fetch.timeout_sec
+            )),
+        };
+
+        // The session entry always goes away with its files, except when the
+        // copy itself failed: then the per-hash folder is the only copy of the
+        // data and stays for inspection (the next attempt clears it anyway).
+        if let Err(error) = session.delete(TorrentIdOrHash::Id(id), !copy_failed).await {
+            tracing::warn!(error = %error, "torrent: session cleanup failed");
+        }
+        if !copy_failed {
+            let _ = tokio::fs::remove_dir_all(&torrent_dir).await;
+        }
+
+        outcome
+    }
+}
+
+/// Copies `source` into `dest` through a `.part` sibling, then renames.
+async fn copy_file(source: &Path, dest: &Path) -> anyhow::Result<u64> {
+    let part = dest.with_extension("part");
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("не удалось создать каталог {}", parent.display()))?;
+    }
+    let written = match tokio::fs::copy(source, &part).await {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(error)
+                .with_context(|| format!("не удалось скопировать {}", source.display()));
+        }
+    };
+    tokio::fs::rename(&part, dest).await.with_context(|| {
+        format!(
+            "не удалось переименовать {} в {}",
+            part.display(),
+            dest.display()
+        )
+    })?;
+    Ok(written)
+}
+
+#[async_trait]
+impl TorrentEngine for RqbitEngine {
+    async fn download_audio(
+        &self,
+        fetch: &TorrentFetch,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<u64> {
+        let session = self.session().await?;
+        let listing = self.list_files(&session, fetch).await?;
+
+        let files: Vec<TorrentFile> = listing
+            .info
+            .iter_file_details()
+            .map(|file| {
+                (
+                    file.filename.to_pathbuf().to_string_lossy().into_owned(),
+                    file.len,
+                )
+            })
+            .collect();
+        let index = choose_file(&files, &fetch.title)
+            .ok_or_else(|| anyhow!("в торренте нет аудиофайла"))?;
+        let relative = Path::new(&files[index].0).to_path_buf();
+
+        self.download_index(&session, fetch, listing, index, &relative, sink)
+            .await
     }
 }

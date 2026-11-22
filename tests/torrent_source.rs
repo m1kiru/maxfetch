@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use maxfetch::auth::auth_status;
-use maxfetch::config::{Credentials, ProwlarrCredentials};
+use maxfetch::config::{Config, Credentials, ProwlarrCredentials};
 use maxfetch::fetch::ProgressSink;
 use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
-use maxfetch::sources::torrent::{TorrentEngine, TorrentFetch, TorrentSource};
-use maxfetch::sources::{AuthState, Query, Source};
+use maxfetch::sources::torrent::{
+    TorrentEngine, TorrentFetch, TorrentSource, build_magnet, choose_file, fetch_torrent_bytes,
+};
+use maxfetch::sources::{AuthState, Query, Source, registry, skip_reason};
 
 #[test]
 fn source_id_torrent_roundtrip() {
@@ -780,4 +782,137 @@ async fn download_overwrites_stale_part() {
 
     assert_eq!(std::fs::read(&dest).unwrap(), bytes);
     assert!(!stale.exists(), "the stale .part is replaced and renamed");
+}
+
+// --- RqbitEngine helpers (no network) --------------------------------------
+
+#[test]
+fn build_magnet_from_info_hash() {
+    assert_eq!(
+        build_magnet(HASH_FLAC),
+        format!("magnet:?xt=urn:btih:{HASH_FLAC}")
+    );
+}
+
+const FLAC_SMALL: u64 = 1_000;
+const FLAC_BIG: u64 = 9_000;
+const MP3_SMALL: u64 = 100;
+const MP3_BIG: u64 = 900;
+
+#[test]
+fn choose_file_prefers_lossless_name_match() {
+    // A lossy file matches the title and is bigger than nothing; the lossless
+    // name match still wins, and the biggest non-matching lossless loses too.
+    let files = vec![
+        ("Album/Get Lucky.flac".to_string(), FLAC_SMALL),
+        ("Album/Other Big.flac".to_string(), FLAC_BIG),
+        ("Album/Get Lucky.mp3".to_string(), MP3_SMALL),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky"), Some(0));
+}
+
+#[test]
+fn choose_file_falls_back_to_biggest_lossless() {
+    let files = vec![
+        ("Album/One.flac".to_string(), FLAC_SMALL),
+        ("Album/Two.flac".to_string(), FLAC_BIG),
+        ("Album/Get Lucky.mp3".to_string(), MP3_BIG),
+    ];
+    assert_eq!(
+        choose_file(&files, "Get Lucky"),
+        Some(1),
+        "without a lossless name match the biggest lossless file wins"
+    );
+}
+
+#[test]
+fn choose_file_lossy_name_match_before_biggest_lossy() {
+    let files = vec![
+        ("Album/Get Lucky.mp3".to_string(), MP3_SMALL),
+        ("Album/Other.mp3".to_string(), MP3_BIG),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky"), Some(0));
+}
+
+#[test]
+fn choose_file_falls_back_to_biggest_lossy() {
+    let files = vec![
+        ("Album/One.mp3".to_string(), MP3_SMALL),
+        ("Album/Two.mp3".to_string(), MP3_BIG),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky"), Some(1));
+}
+
+#[test]
+fn choose_file_none_without_audio() {
+    let files = vec![
+        ("Album/cover.jpg".to_string(), MP3_BIG),
+        ("Album/notes.txt".to_string(), MP3_SMALL),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky"), None);
+}
+
+#[tokio::test]
+async fn fetch_torrent_bytes_sends_api_key() {
+    // The mock answers with the body as-is; `.torrent` payloads are binary, so
+    // the helper must hand back bytes, not parsed JSON.
+    let body = "d8:announce4:http4:infod4:name8:track.flacee";
+    let server = MockProwlarr::new(200, body.to_string());
+    let url = format!("{}/api/v1/search/download/1", server.url());
+
+    let bytes = fetch_torrent_bytes(&url, "secret", 5)
+        .await
+        .expect("a 200 answer yields the torrent bytes");
+
+    assert_eq!(bytes, body.as_bytes());
+    let requests = server.requests();
+    assert_eq!(
+        requests[0].api_key.as_deref(),
+        Some("secret"),
+        "the Prowlarr proxy needs the API key"
+    );
+}
+
+#[tokio::test]
+async fn fetch_torrent_bytes_401_is_an_error() {
+    let server = MockProwlarr::new(401, r#"{"error":"Unauthorized"}"#.to_string());
+    let url = format!("{}/api/v1/search/download/1", server.url());
+
+    let error = fetch_torrent_bytes(&url, "wrong", 5)
+        .await
+        .expect_err("a rejected key must be an error");
+
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("ключ") || message.contains("авториза"),
+        "the error must name the key/authorisation problem: {message}"
+    );
+}
+
+// --- Registry integration --------------------------------------------------
+
+#[test]
+fn registry_contains_torrent() {
+    let sources = registry(&Config::default(), &Credentials::default());
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.id() == SourceId::Torrent),
+        "the torrent source must be registered"
+    );
+}
+
+#[test]
+fn torrent_skip_reason_without_creds() {
+    let sources = registry(&Config::default(), &Credentials::default());
+    let torrent = sources
+        .iter()
+        .find(|source| source.id() == SourceId::Torrent)
+        .expect("the torrent source is registered");
+    assert_eq!(torrent.auth_state(), AuthState::Missing);
+    let reason = skip_reason(torrent.as_ref()).expect("a source without creds is skipped");
+    assert!(
+        reason.contains("нет авторизации"),
+        "the skip reason must be a Russian sentence: {reason}"
+    );
 }

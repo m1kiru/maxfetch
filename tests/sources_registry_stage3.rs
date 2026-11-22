@@ -35,6 +35,7 @@ fn all_ids() -> Vec<SourceId> {
         SourceId::Tidal,
         SourceId::Deezer,
         SourceId::Beatport,
+        SourceId::Torrent,
     ]
 }
 
