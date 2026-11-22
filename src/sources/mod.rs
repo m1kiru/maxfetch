@@ -17,6 +17,7 @@ pub mod soulseek;
 pub mod soundcloud;
 pub mod spotify;
 pub mod tidal;
+pub mod torrent;
 pub mod youtube;
 
 use std::path::Path;
