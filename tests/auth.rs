@@ -64,7 +64,7 @@ async fn login_is_not_implemented_in_the_core_build() {
 #[test]
 fn status_covers_every_source_once() {
     let statuses = auth_status(&Credentials::default());
-    assert_eq!(statuses.len(), 9);
+    assert_eq!(statuses.len(), 10);
 
     let expected = [
         SourceId::Soulseek,
@@ -76,6 +76,7 @@ fn status_covers_every_source_once() {
         SourceId::Tidal,
         SourceId::Deezer,
         SourceId::Beatport,
+        SourceId::Torrent,
     ];
     let ids: Vec<SourceId> = statuses.iter().map(|s| s.id).collect();
     assert_eq!(ids, expected, "one status per source, in as_str order");

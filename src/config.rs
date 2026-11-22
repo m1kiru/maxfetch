@@ -228,6 +228,14 @@ pub struct BeatportCredentials {
     pub password: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProwlarrCredentials {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
@@ -246,6 +254,8 @@ pub struct Credentials {
     pub deezer: Option<DeezerCredentials>,
     #[serde(default)]
     pub beatport: Option<BeatportCredentials>,
+    #[serde(default)]
+    pub prowlarr: Option<ProwlarrCredentials>,
 }
 
 fn xdg_or_home(xdg: &str, home_fallback: PathBuf) -> PathBuf {

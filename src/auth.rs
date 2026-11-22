@@ -164,7 +164,7 @@ pub const BEATPORT_LOGIN_HINT: &str =
     "нужны client_id/client_secret Beatport: это ваша пара, и логин с паролем аккаунта";
 
 /// Every source this build knows, in the order of [`SourceId::as_str`].
-const ALL: [SourceId; 9] = [
+const ALL: [SourceId; 10] = [
     SourceId::Soulseek,
     SourceId::Bandcamp,
     SourceId::Youtube,
@@ -174,6 +174,7 @@ const ALL: [SourceId; 9] = [
     SourceId::Tidal,
     SourceId::Deezer,
     SourceId::Beatport,
+    SourceId::Torrent,
 ];
 
 /// Static capabilities of `id`, until the registry starts returning sources.
@@ -235,6 +236,12 @@ const fn capabilities(id: SourceId) -> Capabilities {
             lossless: true,
             needs_auth: true,
         },
+        SourceId::Torrent => Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: true,
+        },
     }
 }
 
@@ -280,8 +287,10 @@ pub fn describe_status(status: &SourceStatus) -> String {
 
 /// Maps the credential section of `id` onto an [`AuthState`].
 ///
-/// Presence only: an empty section counts as configured, because validating
-/// the contents would need I/O and this function must stay pure.
+/// Presence only, except Torrent: an empty section counts as configured,
+/// because validating the contents would need I/O and this function must stay
+/// pure. Torrent needs both Prowlarr fields filled, since an empty section
+/// cannot search.
 fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
     let present = match id {
         SourceId::Soulseek => credentials.soulseek.is_some(),
@@ -290,6 +299,10 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
         SourceId::Tidal => credentials.tidal.is_some(),
         SourceId::Deezer => credentials.deezer.is_some(),
         SourceId::Beatport => credentials.beatport.is_some(),
+        SourceId::Torrent => credentials
+            .prowlarr
+            .as_ref()
+            .is_some_and(|prowlarr| !prowlarr.url.is_empty() && !prowlarr.api_key.is_empty()),
         // YouTube needs no account (spec section 6.6, stage 1); Bandcamp and
         // SoundCloud need none in Stage 1b either (spec sections 8.2 and 8.9).
         SourceId::Youtube | SourceId::Bandcamp | SourceId::SoundCloud => {

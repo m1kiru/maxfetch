@@ -12,6 +12,7 @@ pub enum SourceId {
     Tidal,
     Deezer,
     Beatport,
+    Torrent,
 }
 
 impl SourceId {
@@ -26,6 +27,7 @@ impl SourceId {
             SourceId::Tidal => "tidal",
             SourceId::Deezer => "deezer",
             SourceId::Beatport => "beatport",
+            SourceId::Torrent => "torrent",
         }
     }
 
@@ -40,6 +42,7 @@ impl SourceId {
             "tidal" => Some(SourceId::Tidal),
             "deezer" => Some(SourceId::Deezer),
             "beatport" => Some(SourceId::Beatport),
+            "torrent" => Some(SourceId::Torrent),
             _ => None,
         }
     }
@@ -162,6 +165,12 @@ pub enum Locator {
     },
     Beatport {
         track_id: String,
+    },
+    Prowlarr {
+        info_hash: String,
+        seeders: Option<u32>,
+        indexer: String,
+        download_url: Option<String>,
     },
 }
 
