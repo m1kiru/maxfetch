@@ -10,7 +10,7 @@
 //! Quality is an honest heuristic over the release title only, because a
 //! torrent advertises no audio metadata before it is downloaded.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail};
@@ -24,9 +24,6 @@ use crate::sources::{AuthState, Capabilities, Query, Source};
 
 /// The Russian diagnosis shown while the Prowlarr section is incomplete.
 const MISSING_DETAIL: &str = "укажите [prowlarr] url и api_key в credentials.toml";
-
-/// Default request timeout for the search endpoint.
-pub const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
 
 /// One audio file to pull out of a torrent.
 ///
@@ -54,7 +51,10 @@ pub struct TorrentFetch {
 ///
 /// The engine owns the BitTorrent session: it resolves metadata, picks the
 /// audio file, reports progress, writes `dest` atomically and returns the size
-/// of the written file. The source only builds the request.
+/// of the written file. The source only builds the request. The engine speaks
+/// through [`ProgressSink::on_progress`]; [`ProgressSink::on_finished`] belongs
+/// to the source, which calls it once with the returned size after the engine
+/// reports success.
 #[async_trait]
 pub trait TorrentEngine: Send + Sync {
     /// Downloads the audio file described by `fetch`, reporting progress to
@@ -147,13 +147,14 @@ fn urlencode(value: &str) -> String {
 /// Only the fields this source consumes are declared; Prowlarr sends many
 /// more and they are ignored. `magnetUrl` is part of the documented shape but
 /// the magnet is built from the info hash later, so it is only kept for
-/// debugging.
+/// debugging. `title` and `size` are optional because Prowlarr emits `null`
+/// for them on some indexers: such a record is skipped, not fatal.
 #[derive(Debug, Deserialize)]
 struct ProwlarrSearchItem {
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    size: u64,
+    size: Option<u64>,
     #[serde(default)]
     indexer: String,
     #[serde(rename = "infoHash", default)]
@@ -177,23 +178,34 @@ impl ProwlarrSearchItem {
         self.info_hash.as_deref().unwrap_or_default()
     }
 
+    /// The record's title, or an empty string when Prowlarr sent `null`.
+    fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or_default()
+    }
+
     /// Whether this record is a usable torrent result.
     ///
     /// Usenet records are out of scope, a record without an info hash cannot
     /// be addressed again, and a torrent with zero seeders cannot be fetched.
     /// An unknown seeder count (`null`) is kept: Prowlarr reports it for
     /// trackers that do not expose stats, and the release may still work.
+    /// A record with a `null` title or size is skipped: there is nothing to
+    /// match the audio file against and nothing to rank it by.
     fn is_usable(&self) -> bool {
         let torrent = self
             .protocol
             .as_deref()
             .is_some_and(|protocol| protocol.eq_ignore_ascii_case("torrent"));
-        torrent && !self.info_hash().is_empty() && self.seeders != Some(0)
+        torrent
+            && !self.info_hash().is_empty()
+            && self.seeders != Some(0)
+            && !self.title().trim().is_empty()
+            && self.size.is_some()
     }
 
     /// Builds the release for this record; `query` is the fallback artist.
     fn to_release(&self, query: &str) -> Release {
-        let (artist, title) = split_title(&self.title, query);
+        let (artist, title) = split_title(self.title(), query);
         Release {
             title,
             artist,
@@ -212,8 +224,8 @@ impl ProwlarrSearchItem {
         Candidate {
             source: SourceId::Torrent,
             release: release.clone(),
-            quality: quality_from_title(&self.title),
-            size_bytes: Some(self.size),
+            quality: quality_from_title(self.title()),
+            size_bytes: self.size,
             locator: Locator::Prowlarr {
                 info_hash: self.info_hash().to_string(),
                 seeders: self.seeders,
@@ -355,17 +367,36 @@ impl TorrentSource {
 
     /// The search text of a query, or a Russian error when it is empty.
     fn query_text(q: &Query) -> anyhow::Result<String> {
-        let text = q
-            .text
-            .as_deref()
-            .or(q.url.as_deref())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let text = q.text.as_deref().unwrap_or_default().trim().to_string();
         if text.is_empty() {
             bail!("пустой поисковый запрос");
         }
         Ok(text)
+    }
+
+    /// The engine request for `candidate`, or a Russian error when the
+    /// candidate is not a Prowlarr locator.
+    ///
+    /// The Prowlarr download proxy is the only path to private indexers, so the
+    /// API key travels with the request even though it is also needed for the
+    /// search: the engine sends it to `download_url`.
+    fn fetch_for(&self, candidate: &Candidate, dest: &Path) -> anyhow::Result<TorrentFetch> {
+        let Locator::Prowlarr {
+            info_hash,
+            download_url,
+            ..
+        } = &candidate.locator
+        else {
+            bail!("торрент-источник получил кандидата другого источника");
+        };
+        Ok(TorrentFetch {
+            info_hash: info_hash.clone(),
+            download_url: download_url.clone(),
+            api_key: self.api_key()?.to_string(),
+            title: candidate.release.title.clone(),
+            dest: dest.to_path_buf(),
+            timeout_sec: self.timeout_sec,
+        })
     }
 }
 
@@ -424,12 +455,20 @@ impl Source for TorrentSource {
 
     async fn download(
         &self,
-        _candidate: &Candidate,
-        _dest: &std::path::Path,
-        _sink: &dyn ProgressSink,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
     ) -> anyhow::Result<()> {
-        // The transfer lands with the engine implementation; until then the
-        // source must not pretend a file was written.
-        Err(anyhow!("торрент-движок ещё не подключён"))
+        // The engine owns the transfer: it resolves metadata, picks the audio
+        // file, reports progress, writes `dest` atomically and cleans up its
+        // own files. The source only maps the candidate onto the request, then
+        // closes the attempt with the size the engine reports, so the sink
+        // hears exactly one `on_finished` and only after the rename. An engine
+        // error is returned unchanged so its Russian diagnosis reaches the
+        // user.
+        let fetch = self.fetch_for(candidate, dest)?;
+        let written = self.engine.download_audio(&fetch, sink).await?;
+        sink.on_finished(written);
+        Ok(())
     }
 }

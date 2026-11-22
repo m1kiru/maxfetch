@@ -4,6 +4,7 @@
 //! `tiny_http` mock bound to `127.0.0.1:0`, and the credential tests only read
 //! `Credentials` values.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use async_trait::async_trait;
 use maxfetch::auth::auth_status;
 use maxfetch::config::{Credentials, ProwlarrCredentials};
 use maxfetch::fetch::ProgressSink;
-use maxfetch::model::{Container, Locator, SourceId};
+use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
 use maxfetch::sources::torrent::{TorrentEngine, TorrentFetch, TorrentSource};
 use maxfetch::sources::{AuthState, Query, Source};
 
@@ -172,6 +173,7 @@ struct MockProwlarr {
     server: Arc<tiny_http::Server>,
     port: u16,
     recorded: Arc<Mutex<Vec<Recorded>>>,
+    stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -180,11 +182,20 @@ impl MockProwlarr {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let port = server.server_addr().to_ip().unwrap().port();
         let recorded = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker = Arc::clone(&server);
         let log = Arc::clone(&recorded);
+        let halt = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
-            // `recv_timeout` keeps the loop responsive to `unblock()` in `Drop`.
-            while let Ok(Some(request)) = worker.recv_timeout(Duration::from_millis(200)) {
+            // `recv_timeout` keeps the loop responsive to the shutdown flag in
+            // `Drop`. An idle tick (`Ok(None)`) or a recoverable accept error
+            // (`Err`) must not end the worker: it keeps waiting for the next
+            // request until the test tears the mock down.
+            while !halt.load(Ordering::SeqCst) {
+                let request = match worker.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Some(request)) => request,
+                    Ok(None) | Err(_) => continue,
+                };
                 let api_key = request
                     .headers()
                     .iter()
@@ -210,6 +221,7 @@ impl MockProwlarr {
             server,
             port,
             recorded,
+            stop,
             worker: Some(handle),
         }
     }
@@ -225,6 +237,9 @@ impl MockProwlarr {
 
 impl Drop for MockProwlarr {
     fn drop(&mut self) {
+        // The flag is what actually ends the loop; `unblock()` only wakes the
+        // worker out of its `recv_timeout` wait so the join is immediate.
+        self.stop.store(true, Ordering::SeqCst);
         self.server.unblock();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -390,7 +405,7 @@ async fn candidates_cross_source() {
 
     // A release found on another source: Prowlarr is a cross-source fallback,
     // so every torrent candidate is offered, not only an info-hash match.
-    let release = maxfetch::model::Release {
+    let release = Release {
         title: "Get Lucky".into(),
         artist: "Daft Punk".into(),
         album: None,
@@ -452,9 +467,317 @@ async fn candidates_torrent_release_info_hash_match() {
     assert!(!candidates[0].quality.lossless);
 
     // An info hash the mock does not return is an empty list, never an error.
-    let vanished = maxfetch::model::Release {
+    let vanished = Release {
         source_item_id: HASH_DEAD.into(),
         ..mp3.clone()
     };
     assert!(source.candidates(&vanished).await.unwrap().is_empty());
+}
+
+// --- Ruling 6: protocol filter and null records -----------------------------
+
+#[tokio::test]
+async fn search_filters_non_torrent_protocol() {
+    let body = format!(
+        r#"[
+  {{
+    "title": "Daft Punk - Get Lucky (FLAC)",
+    "size": 52428800,
+    "indexer": "UsenetIndexer",
+    "infoHash": "{HASH_FLAC}",
+    "seeders": 10,
+    "protocol": "usenet",
+    "downloadUrl": null
+  }},
+  {{
+    "title": "Daft Punk - Get Lucky (MP3 320)",
+    "size": 10485760,
+    "indexer": "1337x",
+    "infoHash": "{HASH_MP3}",
+    "seeders": 10,
+    "protocol": "torrent",
+    "downloadUrl": null
+  }}
+]"#
+    );
+    let server = MockProwlarr::new(200, body);
+    let creds = ProwlarrCredentials {
+        url: server.url(),
+        api_key: "secret".into(),
+    };
+    let source = source_for(Some(creds));
+
+    let releases = source
+        .search(&text_query("Daft Punk Get Lucky"))
+        .await
+        .unwrap();
+
+    assert_eq!(releases.len(), 1, "a usenet record is not a torrent result");
+    assert_eq!(releases[0].source_item_id, HASH_MP3);
+}
+
+#[tokio::test]
+async fn search_skips_null_title_and_size() {
+    // Prowlarr may send `null` for either field; a single such record must not
+    // poison the whole answer.
+    let body = format!(
+        r#"[
+  {{
+    "title": null,
+    "size": 52428800,
+    "indexer": "RuTracker",
+    "infoHash": "{HASH_FLAC}",
+    "seeders": 3,
+    "protocol": "torrent",
+    "downloadUrl": null
+  }},
+  {{
+    "title": "Daft Punk - Get Lucky (FLAC)",
+    "size": null,
+    "indexer": "RuTracker",
+    "infoHash": "{HASH_DEAD}",
+    "seeders": 3,
+    "protocol": "torrent",
+    "downloadUrl": null
+  }},
+  {{
+    "title": "Daft Punk - Get Lucky (MP3 320)",
+    "size": 10485760,
+    "indexer": "1337x",
+    "infoHash": "{HASH_MP3}",
+    "seeders": 3,
+    "protocol": "torrent",
+    "downloadUrl": null
+  }}
+]"#
+    );
+    let server = MockProwlarr::new(200, body);
+    let creds = ProwlarrCredentials {
+        url: server.url(),
+        api_key: "secret".into(),
+    };
+    let source = source_for(Some(creds));
+
+    let releases = source
+        .search(&text_query("Daft Punk Get Lucky"))
+        .await
+        .expect("a null field must not fail the whole answer");
+
+    assert_eq!(
+        releases.len(),
+        1,
+        "records with a null title or size are skipped"
+    );
+    assert_eq!(releases[0].source_item_id, HASH_MP3);
+}
+
+// --- Download through TorrentEngine ----------------------------------------
+
+const DOWNLOAD_URL: &str = "http://127.0.0.1:9696/api/v1/search/download/1";
+
+/// A scripted engine: writes `bytes` atomically, replays the configured
+/// progress events, or fails with `error` before touching the disk.
+struct FakeEngine {
+    bytes: Vec<u8>,
+    progress: Vec<(u64, Option<u64>)>,
+    error: Option<String>,
+    seen: Mutex<Option<TorrentFetch>>,
+}
+
+impl FakeEngine {
+    fn new(bytes: &[u8], progress: &[(u64, Option<u64>)]) -> FakeEngine {
+        FakeEngine {
+            bytes: bytes.to_vec(),
+            progress: progress.to_vec(),
+            error: None,
+            seen: Mutex::new(None),
+        }
+    }
+
+    fn failing(message: &str) -> FakeEngine {
+        FakeEngine {
+            bytes: Vec::new(),
+            progress: Vec::new(),
+            error: Some(message.to_string()),
+            seen: Mutex::new(None),
+        }
+    }
+
+    fn seen(&self) -> Option<TorrentFetch> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl TorrentEngine for FakeEngine {
+    async fn download_audio(
+        &self,
+        fetch: &TorrentFetch,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<u64> {
+        *self.seen.lock().unwrap() = Some(fetch.clone());
+        if let Some(message) = &self.error {
+            anyhow::bail!("{message}");
+        }
+        let part = fetch.dest.with_extension("part");
+        if let Some(parent) = fetch.dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&part, &self.bytes)?;
+        for (transferred, total) in &self.progress {
+            sink.on_progress(*transferred, *total);
+        }
+        std::fs::rename(&part, &fetch.dest)?;
+        Ok(self.bytes.len() as u64)
+    }
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    progress: Mutex<Vec<(u64, Option<u64>)>>,
+    finished: Mutex<Vec<u64>>,
+}
+
+impl ProgressSink for RecordingSink {
+    fn on_progress(&self, transferred: u64, total: Option<u64>) {
+        self.progress.lock().unwrap().push((transferred, total));
+    }
+
+    fn on_finished(&self, transferred: u64) {
+        self.finished.lock().unwrap().push(transferred);
+    }
+}
+
+fn torrent_candidate() -> Candidate {
+    Candidate {
+        source: SourceId::Torrent,
+        release: Release {
+            title: "Get Lucky (FLAC)".into(),
+            artist: "Daft Punk".into(),
+            album: None,
+            track_no: None,
+            duration_sec: None,
+            isrc: None,
+            year: None,
+            source: SourceId::Torrent,
+            source_item_id: HASH_FLAC.into(),
+        },
+        quality: maxfetch::sources::torrent::quality_from_title("Get Lucky (FLAC)"),
+        size_bytes: Some(52_428_800),
+        locator: Locator::Prowlarr {
+            info_hash: HASH_FLAC.into(),
+            seeders: Some(1),
+            indexer: "RuTracker".into(),
+            download_url: Some(DOWNLOAD_URL.into()),
+        },
+    }
+}
+
+fn source_with(engine: Arc<dyn TorrentEngine>) -> TorrentSource {
+    let creds = ProwlarrCredentials {
+        url: "http://127.0.0.1:9696".into(),
+        api_key: "secret".into(),
+    };
+    TorrentSource::new(Some(&creds), engine, 7)
+}
+
+#[tokio::test]
+async fn download_copies_and_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let bytes = b"fLaC-fake-audio-payload";
+    let total = bytes.len() as u64;
+    let engine = Arc::new(FakeEngine::new(
+        bytes,
+        &[(6, Some(total)), (total, Some(total))],
+    ));
+    let source = source_with(engine.clone());
+    let sink = RecordingSink::default();
+
+    source
+        .download(&torrent_candidate(), &dest, &sink)
+        .await
+        .expect("the fake engine writes the file");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert!(
+        !dest.with_extension("part").exists(),
+        "the engine must rename its .part into place"
+    );
+    assert!(
+        sink.progress.lock().unwrap().len() >= 2,
+        "at least two progress events are forwarded"
+    );
+    assert_eq!(*sink.finished.lock().unwrap(), vec![total]);
+
+    let fetch = engine.seen().expect("the engine was called");
+    assert_eq!(fetch.info_hash, HASH_FLAC);
+    assert_eq!(fetch.download_url.as_deref(), Some(DOWNLOAD_URL));
+    assert_eq!(fetch.api_key, "secret");
+    assert_eq!(fetch.title, "Get Lucky (FLAC)");
+    assert_eq!(fetch.dest, dest);
+    assert_eq!(fetch.timeout_sec, 7);
+}
+
+#[tokio::test]
+async fn download_engine_timeout_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let message = "не удалось скачать торрент за 60 с";
+    let source = source_with(Arc::new(FakeEngine::failing(message)));
+    let sink = RecordingSink::default();
+
+    let error = source
+        .download(&torrent_candidate(), &dest, &sink)
+        .await
+        .expect_err("an engine timeout must surface as an error");
+
+    assert_eq!(error.to_string(), message, "the engine text is propagated");
+    assert!(
+        !dest.exists(),
+        "a failed transfer leaves no destination file"
+    );
+    assert!(sink.finished.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn download_no_audio_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let message = "в торренте нет аудиофайла";
+    let source = source_with(Arc::new(FakeEngine::failing(message)));
+    let sink = RecordingSink::default();
+
+    let error = source
+        .download(&torrent_candidate(), &dest, &sink)
+        .await
+        .expect_err("a torrent without audio must be an error");
+
+    assert_eq!(error.to_string(), message);
+    assert!(!dest.exists());
+    assert!(sink.finished.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn download_overwrites_stale_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let stale = dest.with_extension("part");
+    std::fs::write(&stale, b"stale garbage from a previous attempt").unwrap();
+
+    let bytes = b"fresh-audio-payload";
+    let engine = Arc::new(FakeEngine::new(
+        bytes,
+        &[(bytes.len() as u64, Some(bytes.len() as u64))],
+    ));
+    let source = source_with(engine);
+    let sink = RecordingSink::default();
+
+    source
+        .download(&torrent_candidate(), &dest, &sink)
+        .await
+        .expect("a stale .part must not block the transfer");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert!(!stale.exists(), "the stale .part is replaced and renamed");
 }
