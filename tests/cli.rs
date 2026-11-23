@@ -182,6 +182,65 @@ fn run_composes_json_payload_with_ndjson_events() {
     }
 }
 
+/// Ruling 5 inside a dry run: a source that cannot list candidates is named on
+/// stderr. stdout carries the plan, so the warning must not land there.
+///
+/// The fake `yt-dlp` answers the search (a group exists) and fails the
+/// per-video call, which is what makes `candidates` fail. Without the warning
+/// the dry run would look like a source that simply has nothing.
+#[test]
+fn dry_run_reports_a_failing_source_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("yt-dlp");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/youtube/playlist.json"
+    );
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+             '-J https://www.youtube.com/watch'*) echo 'нет потоков' >&2; exit 1 ;;\n\
+             esac\n\
+             cat '{fixture}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let config_dir = dir.path().join("xdg").join("maxfetch");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        format!("[youtube]\nyt_dlp_path = \"{}\"\n", binary.display()),
+    )
+    .unwrap();
+
+    let (stdout, stderr) = run_binary(
+        &[
+            "fetch",
+            "--dry-run",
+            "--source",
+            "youtube",
+            "daft punk get lucky",
+        ],
+        &dir,
+    );
+
+    assert!(
+        stdout.contains("план:"),
+        "the plan stays on stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("предупреждение: источник youtube"),
+        "the failing source must be named on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("нет потоков"),
+        "the cause must reach the user: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn dry_run_downloads_nothing_and_reports_the_plan() {
     let dir = tempfile::tempdir().unwrap();

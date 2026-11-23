@@ -33,7 +33,7 @@ use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::matching::ReleaseGroup;
 use crate::model::{Quality, SourceId};
-use crate::pipeline::{CandidateReport, Pipeline};
+use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::{self, Capabilities, Query, SearchObserver};
 
 /// Parsed command line of the `maxfetch` binary.
@@ -349,6 +349,19 @@ impl<'a, 'w> Session<'a, 'w> {
         } else {
             self.human(&format!("план: {detail}"))?;
         }
+        Ok(())
+    }
+
+    /// A diagnostic line: stderr, never the payload, and never in a machine
+    /// mode. Ruling 5 lives here: a cause the user cannot see is a cause the
+    /// user cannot act on.
+    fn warn(&mut self, text: &str) -> Result<()> {
+        if self.mode.machine() {
+            return Ok(());
+        }
+        let mut stderr = std::io::stderr();
+        writeln!(stderr, "{text}")?;
+        stderr.flush()?;
         Ok(())
     }
 
@@ -798,6 +811,11 @@ async fn fetch(
                 let groups = session.pipeline.search(&query).await?;
                 for group in &groups {
                     let candidates = session.pipeline.candidates_reporting(group).await;
+                    // Ruling 5: a dry run that silently drops a broken source
+                    // looks like a source with nothing to offer.
+                    for (id, error) in &candidates.errors {
+                        session.warn(&candidate_error_line(*id, error))?;
+                    }
                     for candidate in &candidates.candidates {
                         planned += 1;
                         let path = absolute_path(
