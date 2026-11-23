@@ -163,19 +163,12 @@ pub const DEEZER_LOGIN_HINT: &str =
 pub const BEATPORT_LOGIN_HINT: &str =
     "нужны client_id/client_secret Beatport: это ваша пара, и логин с паролем аккаунта";
 
+/// What a Torrent setup asks for: there is no interactive login, only a file.
+pub const TORRENT_LOGIN_HINT: &str =
+    "для torrent укажите [prowlarr] url и api_key в credentials.toml";
+
 /// Every source this build knows, in the order of [`SourceId::as_str`].
-const ALL: [SourceId; 10] = [
-    SourceId::Soulseek,
-    SourceId::Bandcamp,
-    SourceId::Youtube,
-    SourceId::Spotify,
-    SourceId::SoundCloud,
-    SourceId::Qobuz,
-    SourceId::Tidal,
-    SourceId::Deezer,
-    SourceId::Beatport,
-    SourceId::Torrent,
-];
+const ALL: [SourceId; 10] = SourceId::ALL;
 
 /// Static capabilities of `id`, until the registry starts returning sources.
 ///
@@ -319,9 +312,10 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
 /// What the interactive login of each source asks for.
 ///
 /// Bandcamp, SoundCloud and Qobuz take optional extras; the stage-3 sources
-/// take their own client pairs, cookies and account lines. The text is
-/// Russian, like every CLI line. `None` means the source has no interactive
-/// flow at all (soulseek, youtube).
+/// take their own client pairs, cookies and account lines. Torrent has no
+/// interactive flow either: its hint names the `[prowlarr]` section instead.
+/// The text is Russian, like every CLI line. `None` means the source has no
+/// flow and no setup hint at all (soulseek, youtube).
 pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
     match source {
         "bandcamp" => Some(BANDCAMP_LOGIN_HINT),
@@ -330,8 +324,22 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
         "tidal" => Some(TIDAL_LOGIN_HINT),
         "deezer" => Some(DEEZER_LOGIN_HINT),
         "beatport" => Some(BEATPORT_LOGIN_HINT),
+        "torrent" => Some(TORRENT_LOGIN_HINT),
         _ => None,
     }
+}
+
+/// The Russian Prowlarr line for `auth status`, or `None` without credentials.
+///
+/// The ping itself lives in [`crate::sources::torrent::prowlarr_ping`]; this
+/// wrapper only decides whether there is anything to ping, so the CLI keeps a
+/// single call and a test can drive the whole status line offline.
+pub async fn prowlarr_status_line(credentials: &Credentials) -> Option<String> {
+    let prowlarr = credentials.prowlarr.as_ref()?;
+    if prowlarr.url.is_empty() || prowlarr.api_key.is_empty() {
+        return None;
+    }
+    Some(crate::sources::torrent::prowlarr_ping(&prowlarr.url, &prowlarr.api_key).await)
 }
 
 /// Performs the interactive login of `source` and stores the result.
@@ -425,6 +433,7 @@ pub async fn login_with(
             credentials.save_to(&options.dir)?;
             Ok(())
         }
+        "torrent" => anyhow::bail!(TORRENT_LOGIN_HINT),
         _ => anyhow::bail!("login for {source} is not implemented in the core build"),
     }
 }

@@ -45,6 +45,9 @@ pub struct TorrentFetch {
     pub api_key: String,
     /// Release title, used to choose the audio file inside the torrent.
     pub title: String,
+    /// The indexer's magnet link when Prowlarr sent one; it may carry the
+    /// private tracker's passkey.
+    pub magnet_url: Option<String>,
     /// Final file path; the engine writes it atomically.
     pub dest: PathBuf,
     /// Overall limit for the transfer phase, in seconds.
@@ -149,10 +152,10 @@ fn urlencode(value: &str) -> String {
 /// One record of the Prowlarr search answer.
 ///
 /// Only the fields this source consumes are declared; Prowlarr sends many
-/// more and they are ignored. `magnetUrl` is part of the documented shape but
-/// the magnet is built from the info hash later, so it is only kept for
-/// debugging. `title` and `size` are optional because Prowlarr emits `null`
-/// for them on some indexers: such a record is skipped, not fatal.
+/// more and they are ignored. `magnetUrl` is kept because a private indexer
+/// puts its passkey there; see [`magnet_link`]. `title` and `size` are optional
+/// because Prowlarr emits `null` for them on some indexers: such a record is
+/// skipped, not fatal.
 #[derive(Debug, Deserialize)]
 struct ProwlarrSearchItem {
     #[serde(default)]
@@ -169,9 +172,10 @@ struct ProwlarrSearchItem {
     protocol: Option<String>,
     #[serde(rename = "downloadUrl", default)]
     download_url: Option<String>,
-    // Declared to document the shape; magnets are rebuilt from the info hash
-    // later (`build_magnet` in the engine task), so nothing reads it yet.
-    #[allow(dead_code)]
+    /// The indexer's own magnet link, when it sends one.
+    ///
+    /// A private indexer puts its passkey into this link, so it beats a magnet
+    /// rebuilt from the info hash; [`magnet_link`] makes that choice.
     #[serde(rename = "magnetUrl", default)]
     magnet_url: Option<String>,
 }
@@ -235,6 +239,10 @@ impl ProwlarrSearchItem {
                 seeders: self.seeders,
                 indexer: self.indexer.clone(),
                 download_url: self.download_url.clone(),
+                magnet_url: self
+                    .magnet_url
+                    .clone()
+                    .filter(|magnet| magnet.starts_with("magnet:")),
             },
         }
     }
@@ -388,6 +396,7 @@ impl TorrentSource {
         let Locator::Prowlarr {
             info_hash,
             download_url,
+            magnet_url,
             ..
         } = &candidate.locator
         else {
@@ -398,6 +407,7 @@ impl TorrentSource {
             download_url: download_url.clone(),
             api_key: self.api_key()?.to_string(),
             title: candidate.release.title.clone(),
+            magnet_url: magnet_url.clone(),
             dest: dest.to_path_buf(),
             timeout_sec: self.timeout_sec,
         })
@@ -492,10 +502,80 @@ const METADATA_TIMEOUT_SEC: u64 = 60;
 /// The interval between `stats()` polls while the transfer runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Builds the magnet link for an info hash.
+/// The public trackers appended to every self-built magnet.
+///
+/// A private tracker often disables DHT, and a magnet without a `tr=` has no
+/// way to find peers then. These three are the well-known public ones.
+pub const TRACKERS: [&str; 3] = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+];
+
+/// Builds the magnet link for an info hash, with the public trackers.
 pub fn build_magnet(info_hash: &str) -> String {
-    format!("magnet:?xt=urn:btih:{info_hash}")
+    let mut magnet = format!("magnet:?xt=urn:btih:{info_hash}");
+    for tracker in TRACKERS {
+        magnet.push_str("&tr=");
+        magnet.push_str(&urlencode(tracker));
+    }
+    magnet
 }
+
+/// The magnet to hand the engine: the indexer's own link when it is one,
+/// otherwise [`build_magnet`].
+///
+/// A private indexer embeds its passkey into `magnetUrl`; rebuilding the link
+/// from the info hash would lose it, so a value that already starts with
+/// `magnet:` wins untouched.
+pub fn magnet_link(info_hash: &str, magnet_url: Option<&str>) -> String {
+    match magnet_url {
+        Some(magnet) if magnet.starts_with("magnet:") => magnet.to_string(),
+        _ => build_magnet(info_hash),
+    }
+}
+
+/// Checks that Prowlarr answers with the stored key.
+///
+/// One `GET {url}/api/v1/indexer`, the cheapest authenticated endpoint. The
+/// answer is a Russian sentence for `auth status`: a 401/403 names the key, any
+/// other non-2xx or a transport error says the service is unavailable. This
+/// function never fails: the status line has to be printable either way.
+pub async fn prowlarr_ping(url: &str, api_key: &str) -> String {
+    let base = url.trim().trim_end_matches('/');
+    let endpoint = format!("{base}/api/v1/indexer");
+    let client = match crate::fetch::http_client(PING_TIMEOUT_SEC) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(error = %error, "torrent: http client for the ping failed");
+            return "Prowlarr недоступен".to_string();
+        }
+    };
+    let response = client
+        .get(&endpoint)
+        .header("X-Api-Key", api_key)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(error = %error, "torrent: prowlarr ping request failed");
+            return "Prowlarr недоступен".to_string();
+        }
+    };
+
+    match response.status().as_u16() {
+        200..=299 => "Prowlarr доступен".to_string(),
+        401 | 403 => "Prowlarr: неверный API-ключ".to_string(),
+        _ => "Prowlarr недоступен".to_string(),
+    }
+}
+
+/// How long the `auth status` ping may take, in seconds.
+///
+/// Short on purpose: `auth status` is interactive and a wrong host must not
+/// stall the whole table.
+pub const PING_TIMEOUT_SEC: u64 = 5;
 
 /// Downloads the `.torrent` body behind Prowlarr's proxy link.
 ///
@@ -538,16 +618,64 @@ pub async fn fetch_torrent_bytes(
 /// A file inside the torrent: its path relative to the torrent root and size.
 type TorrentFile = (String, u64);
 
+/// The quality and packaging tokens stripped before comparing names.
+///
+/// Prowlarr titles and scene file names are full of them, but they never
+/// identify the track, so keeping them kills the substring match.
+const QUALITY_TOKENS: [&str; 12] = [
+    "flac",
+    "24bit",
+    "96khz",
+    "192khz",
+    "320kbps",
+    "mp3",
+    "lossless",
+    "hires",
+    "official",
+    "video",
+    "remastered",
+    "remaster",
+];
+
+/// Lower-cases a name and drops the parts that do not identify the track:
+/// bracketed groups (`(…)`, `[…]`), [`QUALITY_TOKENS`], and extra spaces.
+///
+/// Both the release title and every torrent file name go through this, so the
+/// substring match compares like with like: `"Get Lucky (FLAC) [24bit]"` and
+/// `"Get Lucky.flac"` turn into `"get lucky"` and `"get lucky.flac"`, which
+/// still meet.
+pub fn normalize_title(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut depth = 0u32;
+    for ch in text.to_lowercase().chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            _ => cleaned.push(ch),
+        }
+    }
+
+    let words: Vec<String> = cleaned
+        .split_whitespace()
+        .filter(|word| !QUALITY_TOKENS.contains(word))
+        .map(str::to_string)
+        .collect();
+    words.join(" ")
+}
+
 /// Picks the audio file to pull out of a torrent.
 ///
 /// Every candidate must carry an extension [`Container::from_ext`] knows; the
 /// priority is (1) lossless whose name matches the title, (2) the biggest
 /// lossless, (3) lossy whose name matches the title, (4) the biggest lossy.
-/// The name match is a plain lowercase substring test, because a torrent
-/// exposes no audio metadata before its files are downloaded.
+/// Both sides of the name match are run through [`normalize_title`] first, so
+/// `"Get Lucky (FLAC) [24bit]"` still finds `Get Lucky.flac`; the comparison
+/// itself stays a plain substring test, because a torrent exposes no audio
+/// metadata before its files are downloaded.
 pub fn choose_file(files: &[TorrentFile], title: &str) -> Option<usize> {
-    let needle = title.trim().to_lowercase();
-    let matches = |path: &str| !needle.is_empty() && path.to_lowercase().contains(&needle);
+    let needle = normalize_title(title);
+    let matches = |path: &str| !needle.is_empty() && normalize_title(path).contains(&needle);
 
     let mut chosen: [Option<(usize, u64)>; 4] = [None; 4];
     for (index, (path, len)) in files.iter().enumerate() {
@@ -626,7 +754,7 @@ impl RqbitEngine {
         session: &Arc<Session>,
         fetch: &TorrentFetch,
     ) -> anyhow::Result<librqbit::ListOnlyResponse> {
-        let magnet = build_magnet(&fetch.info_hash);
+        let magnet = magnet_link(&fetch.info_hash, fetch.magnet_url.as_deref());
         let add = match &fetch.download_url {
             Some(url) => match fetch_torrent_bytes(url, &fetch.api_key, fetch.timeout_sec).await {
                 Ok(bytes) => AddTorrent::from_bytes(bytes),

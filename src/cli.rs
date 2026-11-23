@@ -1062,6 +1062,11 @@ async fn auth(
             for status in &statuses {
                 session.human(&describe_status(status))?;
             }
+            // The torrent source has a network check worth doing: a stored URL
+            // and key only prove the section parses, not that Prowlarr answers.
+            if let Some(line) = crate::auth::prowlarr_status_line(credentials).await {
+                session.human(&line)?;
+            }
             session.human("вход для soulseek и youtube появится в следующем этапе")?;
             Ok(())
         }

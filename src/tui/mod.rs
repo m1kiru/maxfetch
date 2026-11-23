@@ -674,22 +674,14 @@ impl App {
 
 /// Source names offered as toggles on the Settings screen.
 ///
-/// `SourceId::ALL` arrives with the authentication stage; until then the list
-/// is every id this build already knows plus any extra names the config
-/// carries. Selection itself stays in [`sources::enabled_in`].
+/// Derived from [`SourceId::ALL`], so a source added to the enum cannot be
+/// silently missing from the screen, plus any extra names the config carries.
+/// Selection itself stays in [`sources::enabled_in`].
 pub(crate) fn source_names(config: &Config) -> Vec<String> {
-    const KNOWN: [&str; 9] = [
-        "soulseek",
-        "bandcamp",
-        "youtube",
-        "spotify",
-        "soundcloud",
-        "qobuz",
-        "tidal",
-        "deezer",
-        "beatport",
-    ];
-    let mut names: Vec<String> = KNOWN.iter().map(|name| (*name).to_string()).collect();
+    let mut names: Vec<String> = SourceId::ALL
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect();
     for name in &config.sources.enabled {
         if !names.contains(name) {
             names.push(name.clone());
@@ -2348,5 +2340,35 @@ mod tests {
             .find(|entry| entry.message.contains("qobuz"))
             .expect("the failure must reach the journal");
         assert_eq!(line.level, "источник");
+    }
+
+    /// The Settings toggles come from the registry itself, so a source added to
+    /// `SourceId` cannot be silently missing from the screen.
+    #[test]
+    fn source_names_cover_every_registered_source() {
+        let config = Config::default();
+        let names = source_names(&config);
+        for source in crate::sources::registry(&config, &crate::config::Credentials::default()) {
+            let id = source.id().as_str();
+            assert!(
+                names.iter().any(|name| name == id),
+                "the settings screen must offer {id}: {names:?}"
+            );
+        }
+    }
+
+    /// `torrent` is a known toggle but stays off by default.
+    #[test]
+    fn source_names_include_torrent_but_not_by_default() {
+        let config = Config::default();
+        let names = source_names(&config);
+        assert!(
+            names.iter().any(|name| name == "torrent"),
+            "torrent must be togglable: {names:?}"
+        );
+        assert!(
+            !config.sources.enabled.iter().any(|name| name == "torrent"),
+            "torrent must not be enabled by default"
+        );
     }
 }

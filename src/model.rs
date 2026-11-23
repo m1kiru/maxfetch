@@ -16,6 +16,20 @@ pub enum SourceId {
 }
 
 impl SourceId {
+    /// Every source this build knows, in the order of [`SourceId::as_str`].
+    pub const ALL: [SourceId; 10] = [
+        SourceId::Soulseek,
+        SourceId::Bandcamp,
+        SourceId::Youtube,
+        SourceId::Spotify,
+        SourceId::SoundCloud,
+        SourceId::Qobuz,
+        SourceId::Tidal,
+        SourceId::Deezer,
+        SourceId::Beatport,
+        SourceId::Torrent,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             SourceId::Soulseek => "soulseek",
@@ -171,6 +185,9 @@ pub enum Locator {
         seeders: Option<u32>,
         indexer: String,
         download_url: Option<String>,
+        /// The indexer's own magnet link, which may carry a private passkey.
+        #[serde(default)]
+        magnet_url: Option<String>,
     },
 }
 

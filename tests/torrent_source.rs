@@ -15,8 +15,9 @@ use maxfetch::fetch::ProgressSink;
 use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
 use maxfetch::sources::torrent::{
     TorrentEngine, TorrentFetch, TorrentSource, build_magnet, choose_file, fetch_torrent_bytes,
+    magnet_link, normalize_title, prowlarr_ping,
 };
-use maxfetch::sources::{AuthState, Query, Source, registry, skip_reason};
+use maxfetch::sources::{AuthState, Query, Source, enabled_in, registry, skip_reason};
 
 #[test]
 fn source_id_torrent_roundtrip() {
@@ -322,6 +323,7 @@ async fn search_maps_prowlarr_results() {
             seeders,
             indexer,
             download_url,
+            magnet_url,
         } => {
             assert_eq!(info_hash, HASH_FLAC);
             assert_eq!(*seeders, Some(1));
@@ -329,6 +331,11 @@ async fn search_maps_prowlarr_results() {
             assert_eq!(
                 download_url.as_deref(),
                 Some("http://127.0.0.1:1/api/v1/search/download/1")
+            );
+            assert_eq!(
+                magnet_url.as_deref(),
+                Some(format!("magnet:?xt=urn:btih:{HASH_FLAC}").as_str()),
+                "the indexer magnet reaches the locator"
             );
         }
         other => panic!("expected a Prowlarr locator, got {other:?}"),
@@ -671,6 +678,7 @@ fn torrent_candidate() -> Candidate {
             seeders: Some(1),
             indexer: "RuTracker".into(),
             download_url: Some(DOWNLOAD_URL.into()),
+            magnet_url: None,
         },
     }
 }
@@ -681,6 +689,47 @@ fn source_with(engine: Arc<dyn TorrentEngine>) -> TorrentSource {
         api_key: "secret".into(),
     };
     TorrentSource::new(Some(&creds), engine, 7)
+}
+
+/// A configured source over a panic-on-call engine: enough to build a fetch.
+#[tokio::test]
+async fn download_carries_the_indexer_magnet() {
+    // A private indexer's magnet carries its passkey, so the locator has to
+    // keep it and the fetch has to hand it to the engine.
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("track.flac");
+    let bytes = b"fLaC-fake-audio-payload";
+    let given = format!("magnet:?xt=urn:btih:{HASH_FLAC}&tr=http%3A%2F%2Fprivate");
+
+    let mut candidate = torrent_candidate();
+    if let Locator::Prowlarr { magnet_url, .. } = &mut candidate.locator {
+        *magnet_url = Some(given.clone());
+    }
+    let engine = Arc::new(FakeEngine::new(
+        bytes,
+        &[(bytes.len() as u64, Some(bytes.len() as u64))],
+    ));
+    let source = source_with(engine.clone());
+    source
+        .download(&candidate, &dest, &RecordingSink::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.seen().unwrap().magnet_url.as_deref(),
+        Some(given.as_str())
+    );
+
+    // A locator without the field leaves the engine to build its own magnet.
+    let (dest2, engine2) = (
+        dir.path().join("second.flac"),
+        Arc::new(FakeEngine::new(bytes, &[])),
+    );
+    let source = source_with(engine2.clone());
+    source
+        .download(&torrent_candidate(), &dest2, &RecordingSink::default())
+        .await
+        .unwrap();
+    assert_eq!(engine2.seen().unwrap().magnet_url, None);
 }
 
 #[tokio::test]
@@ -788,10 +837,36 @@ async fn download_overwrites_stale_part() {
 
 #[test]
 fn build_magnet_from_info_hash() {
-    assert_eq!(
-        build_magnet(HASH_FLAC),
-        format!("magnet:?xt=urn:btih:{HASH_FLAC}")
+    let magnet = build_magnet(HASH_FLAC);
+    assert!(
+        magnet.starts_with(&format!("magnet:?xt=urn:btih:{HASH_FLAC}&tr=")),
+        "the info hash comes first, then the trackers: {magnet}"
     );
+    // A DHT-disabled private tracker only resolves when the magnet names a
+    // tracker, so the three public ones travel with every built link.
+    for tracker in [
+        "tracker.opentrackr.org",
+        "open.demonii.com",
+        "exodus.desync.com",
+    ] {
+        assert!(magnet.contains(tracker), "missing {tracker} in {magnet}");
+    }
+    assert_eq!(magnet.matches("&tr=").count(), 3);
+}
+
+#[test]
+fn magnet_link_prefers_the_indexer_magnet() {
+    // Prowlarr's own magnet carries the indexer passkey, so it wins whenever
+    // it is a magnet at all.
+    let given = format!("magnet:?xt=urn:btih:{HASH_FLAC}&tr=http%3A%2F%2Fprivate");
+    assert_eq!(magnet_link(HASH_FLAC, Some(&given)), given);
+
+    // A non-magnet value (a plain download URL) is ignored.
+    assert_eq!(
+        magnet_link(HASH_FLAC, Some("http://127.0.0.1:1/download/1")),
+        build_magnet(HASH_FLAC)
+    );
+    assert_eq!(magnet_link(HASH_FLAC, None), build_magnet(HASH_FLAC));
 }
 
 const FLAC_SMALL: u64 = 1_000;
@@ -844,6 +919,53 @@ fn choose_file_falls_back_to_biggest_lossy() {
 }
 
 #[test]
+fn choose_file_matches_the_title_inside_its_tags() {
+    // The release title carries tags; the file inside the torrent does not.
+    // Only normalisation makes them meet.
+    let files = vec![
+        ("Album/Get Lucky.flac".to_string(), FLAC_SMALL),
+        ("Album/Another Track.flac".to_string(), FLAC_BIG),
+    ];
+    assert_eq!(
+        choose_file(&files, "Get Lucky (FLAC) [24bit/96kHz]"),
+        Some(0)
+    );
+}
+
+#[test]
+fn choose_file_ignores_quality_tokens_and_brackets_in_names() {
+    let files = vec![
+        (
+            "Album/Get Lucky [Official Video] (Remastered).flac".to_string(),
+            FLAC_SMALL,
+        ),
+        ("Album/Other Lossless 320kbps.flac".to_string(), FLAC_BIG),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky"), Some(0));
+}
+
+#[test]
+fn choose_file_normalises_case_on_both_sides() {
+    let files = vec![("ALBUM/GET LUCKY.FLAC".to_string(), FLAC_SMALL)];
+    assert_eq!(choose_file(&files, "get lucky (hires)"), Some(0));
+}
+
+#[test]
+fn normalize_title_strips_tags_and_quality_tokens() {
+    assert_eq!(
+        normalize_title("Daft Punk - Get Lucky (FLAC) [Official Video]"),
+        "daft punk - get lucky"
+    );
+    assert_eq!(
+        normalize_title(
+            "Get Lucky FLAC 24bit 96khz 192khz 320kbps mp3 lossless hires remaster remastered"
+        ),
+        "get lucky"
+    );
+    assert_eq!(normalize_title("  Get   Lucky  "), "get lucky");
+}
+
+#[test]
 fn choose_file_none_without_audio() {
     let files = vec![
         ("Album/cover.jpg".to_string(), MP3_BIG),
@@ -887,6 +1009,113 @@ async fn fetch_torrent_bytes_401_is_an_error() {
         message.contains("ключ") || message.contains("авториза"),
         "the error must name the key/authorisation problem: {message}"
     );
+}
+
+#[tokio::test]
+async fn prowlarr_ping_ok() {
+    let server = MockProwlarr::new(200, "[]".to_string());
+    let line = prowlarr_ping(&server.url(), "secret").await;
+    assert!(
+        line.contains("доступен"),
+        "a 200 answer must report the service is available: {line}"
+    );
+    let requests = server.requests();
+    assert!(
+        requests[0].url.starts_with("/api/v1/indexer"),
+        "the ping must hit the indexer listing: {}",
+        requests[0].url
+    );
+    assert_eq!(requests[0].api_key.as_deref(), Some("secret"));
+}
+
+#[tokio::test]
+async fn prowlarr_ping_rejects_the_key() {
+    let server = MockProwlarr::new(401, r#"{"error":"Unauthorized"}"#.to_string());
+    let line = prowlarr_ping(&server.url(), "wrong").await;
+    assert!(
+        line.contains("ключ"),
+        "a 401 must name the API key problem: {line}"
+    );
+
+    let forbidden = MockProwlarr::new(403, "{}".to_string());
+    let line = prowlarr_ping(&forbidden.url(), "wrong").await;
+    assert!(
+        line.contains("ключ"),
+        "a 403 must name the API key problem: {line}"
+    );
+}
+
+#[tokio::test]
+async fn prowlarr_ping_unreachable() {
+    let line = prowlarr_ping("http://127.0.0.1:9", "secret").await;
+    assert!(
+        line.contains("недоступен"),
+        "a refused connection must say the service is unreachable: {line}"
+    );
+}
+
+// --- CLI auth status line ------------------------------------------------
+
+#[tokio::test]
+async fn auth_status_pings_prowlarr_when_configured() {
+    let server = MockProwlarr::new(200, "[]".to_string());
+    let credentials = Credentials {
+        prowlarr: Some(ProwlarrCredentials {
+            url: server.url(),
+            api_key: "secret".into(),
+        }),
+        ..Credentials::default()
+    };
+
+    let line = maxfetch::auth::prowlarr_status_line(&credentials)
+        .await
+        .expect("configured Prowlarr credentials produce a status line");
+    assert!(
+        line.contains("доступен"),
+        "the status line must carry the ping result: {line}"
+    );
+    assert_eq!(
+        server.requests()[0].api_key.as_deref(),
+        Some("secret"),
+        "the ping must send the stored key"
+    );
+}
+
+#[tokio::test]
+async fn auth_status_skips_the_ping_without_credentials() {
+    assert!(
+        maxfetch::auth::prowlarr_status_line(&Credentials::default())
+            .await
+            .is_none(),
+        "without a [prowlarr] section there is nothing to ping"
+    );
+}
+
+#[test]
+fn torrent_login_hint_points_at_the_credentials_file() {
+    let hint = maxfetch::auth::stage1b_login_hint("torrent")
+        .expect("torrent has a hint even without an interactive login");
+    assert!(
+        hint.contains("[prowlarr]"),
+        "the hint names the section: {hint}"
+    );
+    assert!(
+        hint.contains("credentials.toml"),
+        "the hint names the file: {hint}"
+    );
+}
+
+#[test]
+fn empty_enabled_list_includes_torrent() {
+    // An empty `sources.enabled` means "everything the registry has", so the
+    // torrent source is switched on without being named in the config.
+    let mut cfg = Config::default();
+    cfg.sources.enabled = Vec::new();
+    let ids: Vec<SourceId> = registry(&cfg, &Credentials::default())
+        .iter()
+        .map(|source| source.id())
+        .collect();
+    assert!(enabled_in(&ids, &cfg).contains(&SourceId::Torrent));
 }
 
 // --- Registry integration --------------------------------------------------
