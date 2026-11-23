@@ -12,7 +12,7 @@ use crate::db::Db;
 use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
-use crate::pipeline::{DownloadResult, Pipeline};
+use crate::pipeline::{CandidateReport, DownloadResult, Pipeline};
 use crate::sources::{self, Query, SearchObserver, SourceStatus};
 
 pub(super) type JobId = u64;
@@ -434,24 +434,33 @@ async fn perform(
                     .map_err(|e| e.to_string()),
             )
         }
-        Work::Expand(group) => WorkerEvent::Expand(
-            id,
-            pipeline.candidates(&group).await.map_err(|e| e.to_string()),
-        ),
+        Work::Expand(group) => {
+            let report = pipeline.candidates_reporting(&group).await;
+            // The TUI has no stderr console, so a failure has to travel in the
+            // event: the reasons are shown when nothing could be offered, and
+            // otherwise the sources that answered stay usable.
+            let outcome = if report.candidates.is_empty() && !report.errors.is_empty() {
+                Err(report.absence_reason())
+            } else {
+                Ok(report.candidates)
+            };
+            WorkerEvent::Expand(id, outcome)
+        }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
         Work::Downloads(requests) => {
             for request in requests {
                 let sink = LiveSink::new(id, request.row, request.source, live.clone());
-                let candidates = match request.candidates {
-                    Some(candidates) => Ok(candidates),
-                    None => pipeline.candidates(&request.group).await,
+                let report = match request.candidates {
+                    Some(candidates) => CandidateReport {
+                        candidates,
+                        errors: Vec::new(),
+                    },
+                    None => pipeline.candidates_reporting(&request.group).await,
                 };
-                let result = match candidates {
-                    Ok(candidates) if candidates.is_empty() => {
-                        Err(anyhow!("{}: кандидатов нет", request.title))
-                    }
-                    Ok(candidates) => pipeline.download(&candidates, &sink).await,
-                    Err(err) => Err(err),
+                let result = if report.candidates.is_empty() {
+                    Err(anyhow!("{}: {}", request.title, report.absence_reason()))
+                } else {
+                    pipeline.download(&report.candidates, &sink).await
                 }
                 .map_err(|err| err.to_string());
                 if tx

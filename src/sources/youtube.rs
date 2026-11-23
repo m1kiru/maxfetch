@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use anyhow::Context;
-
 use crate::config::{DownloadConfig, MediaConfig, YoutubeConfig};
 use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Locator, Release, SourceId};
@@ -206,7 +204,10 @@ impl Source for YoutubeSource {
         // not mask the original outcome.
         let _ = std::fs::remove_dir_all(&work_dir);
 
-        result.with_context(|| format!("скачивание с YouTube не удалось: {url}"))?;
+        // The cause is inlined with `{:#}`: the wrapper is the only text some
+        // callers show, and a bare `with_context` would hide the `yt-dlp`
+        // timeout behind "скачивание с YouTube не удалось".
+        result.map_err(|err| anyhow::anyhow!("скачивание с YouTube не удалось: {url}: {err:#}"))?;
         Ok(())
     }
 }

@@ -476,6 +476,30 @@ fn search_json_changes_schema_only_when_a_source_failed() {
     assert_eq!(broken["failed"][0]["error"], "fake search failure");
 }
 
+/// The reason shown for a track that produced no file: the pipeline's own
+/// reason when it has one, otherwise the sources' failures with their chain.
+#[test]
+fn a_rejected_download_names_the_failing_source() {
+    use maxfetch::pipeline::CandidateReport;
+
+    let mut report = CandidateReport::default();
+    report.errors.push((
+        SourceId::SoundCloud,
+        "soundcloud candidates: у трека soundcloud-1 нет доступных потоков".to_string(),
+    ));
+
+    let reason = maxfetch::cli::download_failure_reason(None, &report);
+    assert!(reason.contains("нет доступных потоков"), "{reason}");
+    assert!(reason.contains("soundcloud"), "{reason}");
+    assert!(
+        !reason.eq("нет подходящего кандидата"),
+        "the generic line alone hides the cause: {reason}"
+    );
+
+    let own = maxfetch::cli::download_failure_reason(Some("probe failed: no audio"), &report);
+    assert_eq!(own, "probe failed: no audio");
+}
+
 /// The collector the CLI passes to `Pipeline::search_observed` keeps every
 /// failure in arrival order and ignores the partial snapshots.
 #[test]

@@ -1258,6 +1258,160 @@ async fn a_youtube_sidecar_follows_the_file_into_the_library() {
     assert_eq!(std::fs::read(&sidecar).unwrap(), b"{}");
 }
 
+/// A source that hands out one candidate and then fails the transfer with a
+/// wrapped cause, the way the YouTube wrapper does.
+struct ChainedFailure;
+
+#[async_trait]
+impl Source for ChainedFailure {
+    fn id(&self) -> SourceId {
+        SourceId::Soulseek
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: false,
+        }
+    }
+
+    fn auth_state(&self) -> AuthState {
+        AuthState::NotNeeded
+    }
+
+    async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        Ok(Vec::new())
+    }
+
+    async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        Ok(Vec::new())
+    }
+
+    async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        Ok(vec![Candidate {
+            source: SourceId::Soulseek,
+            release: release.clone(),
+            quality: quality(16, 44100),
+            size_bytes: Some(1),
+            locator: locator(SourceId::Soulseek),
+        }])
+    }
+
+    async fn download(
+        &self,
+        _candidate: &Candidate,
+        _dest: &Path,
+        _sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("yt-dlp превысил таймаут 5 с")
+            .context("скачивание с YouTube не удалось: https://example/watch?v=abc"))
+    }
+}
+
+/// A source that cannot even list candidates, e.g. a track without streams.
+struct BrokenCandidates;
+
+#[async_trait]
+impl Source for BrokenCandidates {
+    fn id(&self) -> SourceId {
+        SourceId::Soulseek
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: false,
+        }
+    }
+
+    fn auth_state(&self) -> AuthState {
+        AuthState::NotNeeded
+    }
+
+    async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        Ok(Vec::new())
+    }
+
+    async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+        Ok(Vec::new())
+    }
+
+    async fn candidates(&self, _release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        Err(
+            anyhow::anyhow!("у трека soundcloud-1 нет доступных потоков")
+                .context("soundcloud candidates"),
+        )
+    }
+
+    async fn download(
+        &self,
+        _candidate: &Candidate,
+        _dest: &Path,
+        _sink: &dyn ProgressSink,
+    ) -> anyhow::Result<()> {
+        unreachable!("no candidate can be offered")
+    }
+}
+
+#[tokio::test]
+async fn a_failed_download_reports_the_whole_cause_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(ChainedFailure)],
+    );
+    let group = ReleaseGroup {
+        primary: rel(SourceId::Soulseek),
+        members: Vec::new(),
+        sources: vec![SourceId::Soulseek],
+    };
+
+    let candidates = pipeline.candidates(&group).await.unwrap();
+    let result = pipeline.download(&candidates, &NoopSink).await.unwrap();
+
+    assert!(result.rejected);
+    let reason = result.reason.unwrap_or_default();
+    assert!(
+        reason.contains("скачивание с YouTube не удалось"),
+        "the wrapper must survive: {reason}"
+    );
+    assert!(
+        reason.contains("yt-dlp превысил таймаут"),
+        "the cause must not be masked by the wrapper: {reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_candidate_source_is_reported_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(BrokenCandidates)],
+    );
+    let group = ReleaseGroup {
+        primary: rel(SourceId::Soulseek),
+        members: Vec::new(),
+        sources: vec![SourceId::Soulseek],
+    };
+
+    let report = pipeline.candidates_reporting(&group).await;
+
+    assert!(report.candidates.is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, SourceId::Soulseek);
+    assert!(report.errors[0].1.contains("soundcloud candidates"));
+    assert!(report.errors[0].1.contains("нет доступных потоков"));
+    let absence = report.absence_reason();
+    assert!(absence.contains("нет доступных потоков"), "{absence}");
+    assert!(absence.contains("soulseek"), "{absence}");
+}
+
 /// Every regular file under `root`, recursively; a missing root is empty.
 fn library_files(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();

@@ -33,7 +33,7 @@ use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::matching::ReleaseGroup;
 use crate::model::{Quality, SourceId};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{CandidateReport, Pipeline};
 use crate::sources::{self, Capabilities, Query, SearchObserver};
 
 /// Parsed command line of the `maxfetch` binary.
@@ -797,8 +797,8 @@ async fn fetch(
                 session.plan(&label)?;
                 let groups = session.pipeline.search(&query).await?;
                 for group in &groups {
-                    let candidates = session.pipeline.candidates(group).await?;
-                    for candidate in &candidates {
+                    let candidates = session.pipeline.candidates_reporting(group).await;
+                    for candidate in &candidates.candidates {
                         planned += 1;
                         let path = absolute_path(
                             library_root,
@@ -835,17 +835,15 @@ async fn download_groups(
 ) -> Result<()> {
     let groups = session.pipeline.search(query).await?;
     for group in &groups {
-        let candidates = session.pipeline.candidates(group).await?;
+        let report = session.pipeline.candidates_reporting(group).await;
         let result = session
             .pipeline
-            .download(&candidates, &session.sink)
+            .download(&report.candidates, &session.sink)
             .await?;
         session.drain()?;
 
         if result.rejected || result.path.as_os_str().is_empty() {
-            let reason = result
-                .reason
-                .unwrap_or_else(|| "no usable candidate".to_string());
+            let reason = download_failure_reason(result.reason.as_deref(), &report);
             *failed += 1;
             if session.mode.ndjson {
                 session.event(
@@ -872,6 +870,19 @@ async fn download_groups(
         }));
     }
     Ok(())
+}
+
+/// The reason shown for a track that produced no file.
+///
+/// The pipeline's own reason wins when it has one. Without one, the sources
+/// that failed to offer a candidate are named with their whole cause chain
+/// (flattened with `{:#}`), so the user sees "у трека … нет доступных
+/// потоков" instead of a generic line.
+pub fn download_failure_reason(reason: Option<&str>, report: &CandidateReport) -> String {
+    match reason {
+        Some(reason) => reason.to_string(),
+        None => report.absence_reason(),
+    }
 }
 
 fn write_fetch_summary(

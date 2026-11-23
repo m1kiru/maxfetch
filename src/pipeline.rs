@@ -56,6 +56,42 @@ pub struct DownloadResult {
     pub attempts: usize,
 }
 
+/// Candidates for one group plus the reasons the sources gave for offering none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CandidateReport {
+    /// Ranked candidates from every source that answered.
+    pub candidates: Vec<Candidate>,
+    /// One `(source, reason)` per source that failed; the chain is flattened
+    /// with `{:#}`, so the reason alone tells the whole story.
+    pub errors: Vec<(SourceId, String)>,
+}
+
+impl CandidateReport {
+    /// Why nothing can be downloaded, naming every source that failed with its
+    /// whole cause chain (flattened with `{:#}`).
+    ///
+    /// This is the text shown when no candidate survived; it says "у трека …
+    /// нет доступных потоков" instead of a generic "no candidate".
+    pub fn absence_reason(&self) -> String {
+        let mut text = String::from("нет подходящего кандидата");
+        for (source, error) in &self.errors {
+            text.push_str(&format!("; источник {}: {error}", source.as_str()));
+        }
+        text
+    }
+}
+
+/// The stderr line for a source that failed while listing candidates.
+///
+/// Printed by [`Pipeline::candidates`]: no tracing subscriber is installed, so
+/// a `tracing::warn!` there would never reach the user.
+pub fn candidate_error_line(source: SourceId, error: &str) -> String {
+    format!(
+        "предупреждение: источник {} не дал кандидатов: {error}",
+        source.as_str()
+    )
+}
+
 impl Pipeline {
     pub fn new(config: Config, db: Db, sources: Vec<Box<dyn Source>>) -> Pipeline {
         Pipeline {
@@ -183,8 +219,26 @@ impl Pipeline {
     /// The group's primary release is the one handed to the sources. A source
     /// switched off in the config is not queried; one without credentials is
     /// skipped with the Russian reason from [`skip_reason`]. A source that fails
-    /// is logged and skipped.
+    /// is reported and skipped.
+    ///
+    /// The failures are printed to stderr: no tracing subscriber is installed
+    /// by this binary, so a `tracing::warn!` here would be invisible to the
+    /// user. Callers that want to fold the reasons into their own message use
+    /// [`Pipeline::candidates_reporting`] instead.
     pub async fn candidates(&self, group: &ReleaseGroup) -> anyhow::Result<Vec<Candidate>> {
+        let report = self.candidates_reporting(group).await;
+        for (id, error) in &report.errors {
+            eprintln!("{}", candidate_error_line(*id, error));
+        }
+        Ok(report.candidates)
+    }
+
+    /// Same collection as [`Pipeline::candidates`], with the failures returned
+    /// instead of printed.
+    ///
+    /// Every error keeps its whole cause chain (flattened with `{:#}`), so a
+    /// caller can hand the real reason to the user instead of a generic line.
+    pub async fn candidates_reporting(&self, group: &ReleaseGroup) -> CandidateReport {
         let sources = self.runnable_sources();
         let primary = &group.primary;
         let results = futures_util::future::join_all(sources.iter().map(|source| async move {
@@ -193,17 +247,16 @@ impl Pipeline {
         }))
         .await;
 
-        let mut all = Vec::new();
+        let mut report = CandidateReport::default();
         for (id, outcome) in results {
             match outcome {
-                Ok(found) => all.extend(found),
-                Err(err) => {
-                    tracing::warn!(source = %id.as_str(), error = %err, "source candidates failed");
-                }
+                Ok(found) => report.candidates.extend(found),
+                Err(err) => report.errors.push((id, format!("{err:#}"))),
             }
         }
 
-        Ok(rank_candidates(&all))
+        report.candidates = rank_candidates(&report.candidates);
+        report
     }
 
     /// Downloads the first candidate that survives verification.
@@ -270,7 +323,7 @@ impl Pipeline {
 
             if let Err(err) = source.download(candidate, &tmp_path, sink).await {
                 rejected = true;
-                reason = Some(format!("download failed: {err}"));
+                reason = Some(format!("download failed: {err:#}"));
                 discard(&tmp_path).await;
                 continue;
             }
@@ -283,7 +336,7 @@ impl Pipeline {
                 Ok(result) => result,
                 Err(err) => {
                     rejected = true;
-                    reason = Some(format!("probe failed: {err}"));
+                    reason = Some(format!("probe failed: {err:#}"));
                     discard(&tmp_path).await;
                     continue;
                 }

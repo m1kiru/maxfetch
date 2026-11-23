@@ -93,6 +93,28 @@ async fn a_hanging_download_is_killed_at_the_configured_timeout() {
 }
 
 #[tokio::test]
+async fn a_hanging_download_reports_the_timeout_in_the_plain_message() {
+    let (dir, source) = hanging_source(1);
+    let dest = dir.path().join("out.flac");
+    let err = source
+        .download(&candidate(), &dest, &NoopSink)
+        .await
+        .unwrap_err();
+    // The pipeline stores `reason` as `format!("{err:#}")`, but the wrapper is
+    // also read directly by callers that show only `Display`, so the cause has
+    // to be inside the message itself, not only in the alternate form.
+    let plain = format!("{err}");
+    assert!(
+        plain.contains("превысил таймаут"),
+        "the wrapper must carry the yt-dlp timeout in its own text: {plain}"
+    );
+    assert!(
+        plain.contains("скачивание с YouTube не удалось"),
+        "the Russian wrapper must stay readable: {plain}"
+    );
+}
+
+#[tokio::test]
 async fn the_child_is_gone_after_the_timeout_fires() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("yt-dlp");
