@@ -1,6 +1,10 @@
 use std::cmp::Ordering;
 
-use crate::model::Candidate;
+use crate::model::{Candidate, Quality};
+
+/// How far below a lossy claim a measured bitrate may sit before the download
+/// is treated as a lie. One kbps absorbs the rounding encoders do and nothing more.
+pub const BITRATE_TOLERANCE_KBPS: u32 = 1;
 
 pub fn compare_quality(a: &Candidate, b: &Candidate) -> Ordering {
     match (a.quality.lossless, b.quality.lossless) {
@@ -24,6 +28,43 @@ fn cmp_opt_desc<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
         (None, Some(_)) => Ordering::Less,
         (None, None) => Ordering::Equal,
     }
+}
+
+/// Whether a measured file falls short of the quality a source claimed.
+///
+/// A lossy download never satisfies a lossless claim, while lossless audio always
+/// beats a lossy claim. Within one family only a real downgrade counts: lossless
+/// compares bit depth and sample rate exactly, lossy compares bitrate with
+/// [`BITRATE_TOLERANCE_KBPS`] of slack. A field missing on either side is unknown
+/// rather than worse, so it never rejects a download on its own.
+pub fn is_worse_than_claim(measured: &Quality, claimed: &Quality) -> bool {
+    match (measured.lossless, claimed.lossless) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => {
+            worse_u8(measured.bit_depth, claimed.bit_depth)
+                || worse_u32(measured.sample_rate, claimed.sample_rate)
+        }
+        (false, false) => {
+            bitrate_worse(measured.bitrate_kbps, claimed.bitrate_kbps)
+                || worse_u32(measured.sample_rate, claimed.sample_rate)
+        }
+    }
+}
+
+fn worse_u8(measured: Option<u8>, claimed: Option<u8>) -> bool {
+    matches!((measured, claimed), (Some(measured), Some(claimed)) if measured < claimed)
+}
+
+fn worse_u32(measured: Option<u32>, claimed: Option<u32>) -> bool {
+    matches!((measured, claimed), (Some(measured), Some(claimed)) if measured < claimed)
+}
+
+fn bitrate_worse(measured: Option<u32>, claimed: Option<u32>) -> bool {
+    matches!(
+        (measured, claimed),
+        (Some(measured), Some(claimed)) if measured + BITRATE_TOLERANCE_KBPS < claimed
+    )
 }
 
 pub fn rank_candidates(candidates: &[Candidate]) -> Vec<Candidate> {

@@ -61,6 +61,16 @@ fn quality(bit_depth: u8, sample_rate: u32) -> Quality {
     }
 }
 
+fn lossy_quality(kbps: u32, sample_rate: u32) -> Quality {
+    Quality {
+        lossless: false,
+        container: Container::Mp3,
+        bit_depth: None,
+        sample_rate: Some(sample_rate),
+        bitrate_kbps: Some(kbps),
+    }
+}
+
 fn locator(source: SourceId) -> Locator {
     match source {
         SourceId::Soulseek => Locator::Soulseek {
@@ -637,6 +647,74 @@ async fn rejects_a_claimed_24_96_that_is_really_16_44_1_and_tries_the_next_candi
     // The measured quality lands in the database, never the claim.
     assert_eq!(tracks[0].bit_depth, Some(16));
     assert_eq!(tracks[0].sample_rate, Some(44100));
+}
+
+/// The real numbers of a lossy fixture, so the tests below assert about drift
+/// rather than about the encoder's exact bitrate.
+fn probed_lossy_fixture(name: &str) -> (u32, u32) {
+    let probed = maxfetch::probe::probe(&fixture(name)).unwrap();
+    (
+        probed
+            .bitrate_kbps
+            .expect("a bitrate in the fixture header"),
+        probed
+            .sample_rate
+            .expect("a sample rate in the fixture header"),
+    )
+}
+
+#[tokio::test]
+async fn accepts_a_lossy_download_within_one_kbps_of_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bitrate, sample_rate) = probed_lossy_fixture("sine_128k.mp3");
+    let fake = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        lossy_quality(bitrate + 1, sample_rate),
+        "sine_128k.mp3",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(fake)],
+    );
+
+    let groups = pipeline
+        .search(&text_query("daft punk get lucky"))
+        .await
+        .unwrap();
+    let candidates = pipeline.candidates(&groups[0]).await.unwrap();
+    let result = pipeline.download(&candidates, &NoopSink).await.unwrap();
+
+    assert!(!result.rejected);
+    assert!(result.path.exists());
+}
+
+#[tokio::test]
+async fn rejects_a_lossy_claim_far_above_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bitrate, sample_rate) = probed_lossy_fixture("sine_128k.mp3");
+    let fake = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        lossy_quality(bitrate + 50, sample_rate),
+        "sine_128k.mp3",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(fake)],
+    );
+
+    let groups = pipeline
+        .search(&text_query("daft punk get lucky"))
+        .await
+        .unwrap();
+    let candidates = pipeline.candidates(&groups[0]).await.unwrap();
+    let result = pipeline.download(&candidates, &NoopSink).await.unwrap();
+
+    assert!(result.rejected);
+    assert!(result.reason.unwrap().contains("kbps"));
 }
 
 #[tokio::test]

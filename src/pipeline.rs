@@ -13,7 +13,6 @@
 //! * nothing here transcodes or re-containerises: the measured file is moved
 //!   into the library as-is.
 
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -28,7 +27,7 @@ use crate::library::absolute_path;
 use crate::matching::{ReleaseGroup, group_releases, match_key};
 use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
-use crate::quality::{compare_quality, rank_candidates};
+use crate::quality::{is_worse_than_claim, rank_candidates};
 use crate::sources::{Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason};
 use crate::tags::{TagMeta, write_tags};
 
@@ -351,21 +350,25 @@ impl Pipeline {
             };
             last_probe = Some(probed.clone());
 
-            // `compare_quality` compares candidates, so the honest measurement is
-            // wrapped in a copy of the candidate that carried the claim.
-            let measured_candidate = Candidate {
-                quality: measured.clone(),
-                ..candidate.clone()
-            };
-            if compare_quality(&measured_candidate, candidate) == Ordering::Less {
+            // `is_worse_than_claim` compares the honest measurement against the
+            // claim the source made, tolerating the rounding lossy encoders do.
+            if is_worse_than_claim(&measured, &candidate.quality) {
                 rejected = true;
-                reason = Some(format!(
-                    "claimed {} bit / {} Hz, measured {} bit / {} Hz",
-                    show(candidate.quality.bit_depth),
-                    show(candidate.quality.sample_rate),
-                    show(measured.bit_depth),
-                    show(measured.sample_rate),
-                ));
+                reason = Some(if candidate.quality.lossless {
+                    format!(
+                        "claimed {} bit / {} Hz, measured {} bit / {} Hz",
+                        show(candidate.quality.bit_depth),
+                        show(candidate.quality.sample_rate),
+                        show(measured.bit_depth),
+                        show(measured.sample_rate),
+                    )
+                } else {
+                    format!(
+                        "claimed {} kbps, measured {} kbps",
+                        show(candidate.quality.bitrate_kbps),
+                        show(measured.bitrate_kbps),
+                    )
+                });
                 discard(&tmp_path).await;
                 continue;
             }
