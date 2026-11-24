@@ -499,6 +499,56 @@ const METADATA_TIMEOUT_SEC: u64 = 60;
 /// The interval between `stats()` polls while the transfer runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Which phase of the attempt ran out of time.
+///
+/// The two phases fail for different reasons: metadata without peers means the
+/// swarm is empty, a stalled transfer with some bytes means it is just slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorrentPhase {
+    /// Resolving the info dictionary; no file has been touched yet.
+    Metadata,
+    /// Copying the chosen file's pieces into the session.
+    Transfer,
+}
+
+/// Explains a timeout so a dead torrent is not mistaken for a slow one.
+///
+/// `progress_bytes` is the last observed progress of the chosen file (always
+/// zero in the metadata phase), `seen_peers` says whether the engine observed
+/// any peer of this torrent, and `limit_sec` is the limit that actually
+/// expired. `seen_peers == false` in the metadata phase also covers the case
+/// where librqbit exposes peer stats only after the metadata arrives, so the
+/// wording names the missing swarm as a likelihood rather than an observation.
+pub fn stalled_transfer_reason(
+    phase: TorrentPhase,
+    progress_bytes: u64,
+    seen_peers: bool,
+    limit_sec: u64,
+) -> String {
+    match phase {
+        TorrentPhase::Metadata if !seen_peers => format!(
+            "не удалось получить метаданные торрента за {limit_sec} с: раздача, вероятно, \
+             без сидеров или мертва — ретрай вряд ли поможет"
+        ),
+        TorrentPhase::Metadata => format!(
+            "не удалось получить метаданные торрента за {limit_sec} с: пиры были, но \
+             метаданные не пришли — раздача медленная или её блокируют, ретрай может помочь"
+        ),
+        TorrentPhase::Transfer if progress_bytes == 0 && seen_peers => format!(
+            "раздача не отдала ни байта за {limit_sec} с, хотя пиры были: сидеры не отдают \
+             данные — попробуйте другого кандидата"
+        ),
+        TorrentPhase::Transfer if progress_bytes == 0 => format!(
+            "раздача не отдала ни байта за {limit_sec} с: сидеров, вероятно, нет — \
+             попробуйте другого кандидата"
+        ),
+        TorrentPhase::Transfer => format!(
+            "раздача отдала {progress_bytes} байт за {limit_sec} с и не успела: соединение \
+             слишком медленное — попробуйте другого кандидата"
+        ),
+    }
+}
+
 /// The public trackers appended to every self-built magnet.
 ///
 /// A private tracker often disables DHT, and a magnet without a `tr=` has no
@@ -813,6 +863,13 @@ impl RqbitEngine {
         // Metadata resolution can take up to METADATA_TIMEOUT_SEC with no
         // bytes moving; one zero-progress event keeps the UI from looking
         // stalled. `on_finished` belongs to the copy phase only.
+        //
+        // librqbit 9.1.0 hands out a `ManagedTorrentHandle` only after
+        // `add_torrent` returns, so no per-torrent peer stats exist while the
+        // metadata is still being resolved; the session-wide counters are not
+        // exposed either. The engine therefore reports `seen_peers: false`
+        // here, and the message states the absence of visible peers instead of
+        // inventing swarm data.
         sink.on_progress(0, None);
         let listing = tokio::time::timeout(
             Duration::from_secs(METADATA_TIMEOUT_SEC),
@@ -820,7 +877,12 @@ impl RqbitEngine {
         )
         .await
         .map_err(|_| {
-            anyhow!("не удалось получить метаданные торрента за {METADATA_TIMEOUT_SEC} с")
+            anyhow!(stalled_transfer_reason(
+                TorrentPhase::Metadata,
+                0,
+                false,
+                METADATA_TIMEOUT_SEC
+            ))
         })?
         .context("не удалось добавить торрент в сессию")?;
 
@@ -907,16 +969,23 @@ impl RqbitEngine {
             }
         };
 
+        // The last poll decides how a timeout is explained: bytes that did
+        // arrive mean a slow connection, no bytes at all mean an empty swarm.
+        let mut last_progress = 0u64;
+        let mut last_seen_peers = false;
         let wait = async {
             let completion = handle.wait_until_completed();
             tokio::pin!(completion);
             let poll = async {
                 loop {
                     let stats = handle.stats();
-                    sink.on_progress(
-                        stats.file_progress.get(index).copied().unwrap_or(0),
-                        Some(file_len),
-                    );
+                    last_progress = stats.file_progress.get(index).copied().unwrap_or(0);
+                    if let Some(live) = &stats.live
+                        && live.snapshot.peer_stats.seen > 0
+                    {
+                        last_seen_peers = true;
+                    }
+                    sink.on_progress(last_progress, Some(file_len));
                     if stats.finished {
                         return;
                     }
@@ -941,10 +1010,12 @@ impl RqbitEngine {
                 copied
             }
             Ok(Err(error)) => Err(error.context("не удалось скачать торрент")),
-            Err(_) => Err(anyhow!(
-                "не удалось скачать торрент за {} с",
+            Err(_) => Err(anyhow!(stalled_transfer_reason(
+                TorrentPhase::Transfer,
+                last_progress,
+                last_seen_peers,
                 fetch.timeout_sec
-            )),
+            ))),
         };
 
         // The session entry always goes away with its files, except when the

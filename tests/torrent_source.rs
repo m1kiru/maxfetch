@@ -14,8 +14,9 @@ use maxfetch::config::{Config, Credentials, ProwlarrCredentials};
 use maxfetch::fetch::ProgressSink;
 use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
 use maxfetch::sources::torrent::{
-    TorrentEngine, TorrentFetch, TorrentSource, build_magnet, choose_file, fetch_torrent_bytes,
-    info_hash_matches, magnet_link, normalize_title, prowlarr_ping,
+    TorrentEngine, TorrentFetch, TorrentPhase, TorrentSource, build_magnet, choose_file,
+    fetch_torrent_bytes, info_hash_matches, magnet_link, normalize_title, prowlarr_ping,
+    stalled_transfer_reason,
 };
 use maxfetch::sources::{AuthState, Query, Source, enabled_in, registry, skip_reason};
 
@@ -1257,5 +1258,109 @@ fn torrent_skip_reason_without_creds() {
     assert!(
         reason.contains("нет авторизации"),
         "the skip reason must be a Russian sentence: {reason}"
+    );
+}
+
+// --- Timeout diagnosis -----------------------------------------------------
+//
+// A timeout means two different things: the torrent is dead and a retry is
+// wasted work, or it is alive but slow and another candidate may be faster.
+// The messages must tell them apart, and every message must carry the limit
+// that actually expired.
+
+#[test]
+fn stalled_metadata_without_peers_calls_the_torrent_dead() {
+    let message = stalled_transfer_reason(TorrentPhase::Metadata, 0, false, 60);
+    assert!(
+        message.contains("метаданные"),
+        "the phase must be named: {message}"
+    );
+    assert!(
+        message.contains("60"),
+        "the real metadata limit must be in the text: {message}"
+    );
+    assert!(
+        message.contains("сидер"),
+        "the diagnosis must point at the missing seeders: {message}"
+    );
+    assert!(
+        message.contains("вряд ли"),
+        "a dead torrent must warn that a retry is useless: {message}"
+    );
+}
+
+#[test]
+fn stalled_metadata_with_peers_leaves_the_retry_open() {
+    let message = stalled_transfer_reason(TorrentPhase::Metadata, 0, true, 60);
+    assert!(
+        message.contains("пир"),
+        "the seen peers must be reported: {message}"
+    );
+    assert!(
+        message.contains("60"),
+        "the real metadata limit must be in the text: {message}"
+    );
+    assert!(
+        message.contains("медленн"),
+        "the slowness must be named: {message}"
+    );
+    assert!(
+        message.contains("может помочь"),
+        "a live but slow torrent may still succeed on a retry: {message}"
+    );
+}
+
+#[test]
+fn stalled_transfer_without_bytes_points_at_the_seeders() {
+    let message = stalled_transfer_reason(TorrentPhase::Transfer, 0, false, 45);
+    assert!(
+        message.contains("ни байта"),
+        "zero progress must be stated: {message}"
+    );
+    assert!(
+        message.contains("45"),
+        "the real transfer limit must be in the text: {message}"
+    );
+    assert!(
+        message.contains("сидер"),
+        "the diagnosis must point at the seeders: {message}"
+    );
+}
+
+#[test]
+fn stalled_transfer_without_bytes_but_with_peers_blames_the_seeders() {
+    let message = stalled_transfer_reason(TorrentPhase::Transfer, 0, true, 45);
+    assert!(
+        message.contains("ни байта"),
+        "zero progress must be stated: {message}"
+    );
+    assert!(
+        message.contains("пиры были"),
+        "the observed peers must not be hidden: {message}"
+    );
+    assert!(
+        message.contains("45"),
+        "the real transfer limit must be in the text: {message}"
+    );
+}
+
+#[test]
+fn stalled_transfer_with_bytes_reports_the_progress() {
+    let message = stalled_transfer_reason(TorrentPhase::Transfer, 1_048_576, false, 45);
+    assert!(
+        message.contains("1048576"),
+        "the bytes that did arrive must be shown: {message}"
+    );
+    assert!(
+        message.contains("45"),
+        "the real transfer limit must be in the text: {message}"
+    );
+    assert!(
+        message.contains("медленн"),
+        "the slow connection must be named: {message}"
+    );
+    assert!(
+        message.contains("кандидат"),
+        "a slow torrent should suggest another candidate: {message}"
     );
 }
