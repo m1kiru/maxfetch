@@ -580,6 +580,60 @@ async fn search_skips_null_title_and_size() {
     assert_eq!(releases[0].source_item_id, HASH_MP3);
 }
 
+// --- Locator magnet filter -------------------------------------------------
+
+#[tokio::test]
+async fn candidates_drop_a_non_magnet_magnet_url() {
+    // Some indexers put the proxy URL into `magnetUrl` by mistake. Copying an
+    // http(s) link into `magnet_url` would make `magnet_link` think it has a
+    // usable magnet, so the field stays `None` and `build_magnet` takes over.
+    let body = format!(
+        r#"[{{
+    "title": "Daft Punk - Get Lucky (FLAC)",
+    "size": 52428800,
+    "indexer": "RuTracker",
+    "infoHash": "{HASH_FLAC}",
+    "seeders": 4,
+    "protocol": "torrent",
+    "downloadUrl": "http://127.0.0.1:1/api/v1/search/download/1",
+    "magnetUrl": "http://127.0.0.1:1/api/v1/search/download/1"
+  }}]"#
+    );
+    let server = MockProwlarr::new(200, body);
+    let creds = ProwlarrCredentials {
+        url: server.url(),
+        api_key: "secret".into(),
+    };
+    let source = source_for(Some(creds));
+
+    let releases = source
+        .search(&text_query("Daft Punk Get Lucky"))
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 1);
+    let candidates = source.candidates(&releases[0]).await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    match &candidates[0].locator {
+        Locator::Prowlarr {
+            download_url,
+            magnet_url,
+            ..
+        } => {
+            assert_eq!(
+                download_url.as_deref(),
+                Some("http://127.0.0.1:1/api/v1/search/download/1"),
+                "the http download link still reaches the locator"
+            );
+            assert_eq!(
+                magnet_url.as_deref(),
+                None,
+                "a non-magnet magnetUrl must not be copied into magnet_url"
+            );
+        }
+        other => panic!("expected a Prowlarr locator, got {other:?}"),
+    }
+}
+
 // --- Download through TorrentEngine ----------------------------------------
 
 const DOWNLOAD_URL: &str = "http://127.0.0.1:9696/api/v1/search/download/1";
@@ -957,6 +1011,29 @@ fn choose_file_matches_the_title_inside_its_tags() {
 }
 
 #[test]
+fn choose_file_matches_a_title_with_glued_quality_tokens() {
+    // A scene title glues the quality tokens together with slashes; they never
+    // identify the track, so they must not survive normalisation and kill the
+    // name match (which would silently pick the biggest file instead).
+    let files = vec![
+        ("Album/Get Lucky.flac".to_string(), FLAC_SMALL),
+        ("Album/Another Track.flac".to_string(), FLAC_BIG),
+    ];
+    assert_eq!(choose_file(&files, "Get Lucky FLAC/24bit"), Some(0));
+}
+
+#[test]
+fn choose_file_matches_a_plain_file_name() {
+    // A plain `lucky.flac` carries no glued token, so its stem must survive:
+    // only every-piece-is-a-token words are dropped.
+    let files = vec![
+        ("Album/Lucky.flac".to_string(), FLAC_SMALL),
+        ("Album/Other.flac".to_string(), FLAC_BIG),
+    ];
+    assert_eq!(choose_file(&files, "Lucky"), Some(0));
+}
+
+#[test]
 fn choose_file_ignores_quality_tokens_and_brackets_in_names() {
     let files = vec![
         (
@@ -987,6 +1064,19 @@ fn normalize_title_strips_tags_and_quality_tokens() {
         "get lucky"
     );
     assert_eq!(normalize_title("  Get   Lucky  "), "get lucky");
+}
+
+#[test]
+fn normalize_title_drops_words_made_only_of_quality_tokens() {
+    // Slash/pipe/comma-glued quality tags are one whitespace-delimited word;
+    // they are dropped when every piece is a known token.
+    assert_eq!(normalize_title("Get Lucky 24bit/96khz"), "get lucky");
+    assert_eq!(normalize_title("Get Lucky FLAC/24bit"), "get lucky");
+    assert_eq!(normalize_title("Get Lucky flac|320kbps"), "get lucky");
+    assert_eq!(normalize_title("Get Lucky flac,mp3"), "get lucky");
+    // An ordinary name is not a token, even with its extension attached.
+    assert_eq!(normalize_title("lucky.flac"), "lucky.flac");
+    assert_eq!(normalize_title("Get Lucky.flac"), "get lucky.flac");
 }
 
 #[test]

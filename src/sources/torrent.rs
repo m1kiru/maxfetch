@@ -239,10 +239,7 @@ impl ProwlarrSearchItem {
                 seeders: self.seeders,
                 indexer: self.indexer.clone(),
                 download_url: self.download_url.clone(),
-                magnet_url: self
-                    .magnet_url
-                    .clone()
-                    .filter(|magnet| magnet.starts_with("magnet:")),
+                magnet_url: self.magnet_url.clone().filter(|magnet| is_magnet(magnet)),
             },
         }
     }
@@ -506,11 +503,20 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 ///
 /// A private tracker often disables DHT, and a magnet without a `tr=` has no
 /// way to find peers then. These three are the well-known public ones.
-pub const TRACKERS: [&str; 3] = [
+const TRACKERS: [&str; 3] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.demonii.com:1337/announce",
     "udp://exodus.desync.com:6969/announce",
 ];
+
+/// Whether `value` is a `magnet:` link.
+///
+/// Some indexers put their proxy URL into `magnetUrl` by mistake; only a real
+/// magnet carries the passkey, so an `http(s)` value must never be treated as
+/// one and copied into the candidate's `magnet_url`.
+fn is_magnet(value: &str) -> bool {
+    value.starts_with("magnet:")
+}
 
 /// Builds the magnet link for an info hash, with the public trackers.
 pub fn build_magnet(info_hash: &str) -> String {
@@ -530,7 +536,7 @@ pub fn build_magnet(info_hash: &str) -> String {
 /// `magnet:` wins untouched.
 pub fn magnet_link(info_hash: &str, magnet_url: Option<&str>) -> String {
     match magnet_url {
-        Some(magnet) if magnet.starts_with("magnet:") => magnet.to_string(),
+        Some(magnet) if is_magnet(magnet) => magnet.to_string(),
         _ => build_magnet(info_hash),
     }
 }
@@ -575,7 +581,7 @@ pub async fn prowlarr_ping(url: &str, api_key: &str) -> String {
 ///
 /// Short on purpose: `auth status` is interactive and a wrong host must not
 /// stall the whole table.
-pub const PING_TIMEOUT_SEC: u64 = 5;
+const PING_TIMEOUT_SEC: u64 = 5;
 
 /// Downloads the `.torrent` body behind Prowlarr's proxy link.
 ///
@@ -658,10 +664,25 @@ pub fn normalize_title(text: &str) -> String {
 
     let words: Vec<String> = cleaned
         .split_whitespace()
-        .filter(|word| !QUALITY_TOKENS.contains(word))
+        .filter(|word| !is_quality_word(word))
         .map(str::to_string)
         .collect();
     words.join(" ")
+}
+
+/// Whether a whitespace-delimited word is only quality tags.
+///
+/// Scene titles glue tags together (`24bit/96khz`, `FLAC/24bit`), so the whole
+/// word is checked piece by piece: it counts as noise only when every piece
+/// split on `/`, `\`, `|` or `,` is itself a [`QUALITY_TOKENS`] entry. A plain
+/// name such as `lucky.flac` has one piece that is not a token and survives.
+fn is_quality_word(word: &str) -> bool {
+    if QUALITY_TOKENS.contains(&word) {
+        return true;
+    }
+    word.split(['/', '\\', '|', ','])
+        .filter(|piece| !piece.is_empty())
+        .all(|piece| QUALITY_TOKENS.contains(&piece))
 }
 
 /// Whether two info hashes name the same torrent.
@@ -766,6 +787,7 @@ impl RqbitEngine {
         &self,
         session: &Arc<Session>,
         fetch: &TorrentFetch,
+        sink: &dyn ProgressSink,
     ) -> anyhow::Result<librqbit::ListOnlyResponse> {
         let magnet = magnet_link(&fetch.info_hash, fetch.magnet_url.as_deref());
         let add = match &fetch.download_url {
@@ -788,6 +810,10 @@ impl RqbitEngine {
             list_only: true,
             ..Default::default()
         };
+        // Metadata resolution can take up to METADATA_TIMEOUT_SEC with no
+        // bytes moving; one zero-progress event keeps the UI from looking
+        // stalled. `on_finished` belongs to the copy phase only.
+        sink.on_progress(0, None);
         let listing = tokio::time::timeout(
             Duration::from_secs(METADATA_TIMEOUT_SEC),
             session.add_torrent(add, Some(options)),
@@ -927,8 +953,8 @@ impl RqbitEngine {
         if let Err(error) = session.delete(TorrentIdOrHash::Id(id), !copy_failed).await {
             tracing::warn!(error = %error, "torrent: session cleanup failed");
         }
-        if !copy_failed {
-            let _ = tokio::fs::remove_dir_all(&torrent_dir).await;
+        if !copy_failed && let Err(err) = tokio::fs::remove_dir_all(&torrent_dir).await {
+            tracing::debug!(?err, "torrent: не удалось удалить каталог раздачи");
         }
 
         outcome
@@ -936,6 +962,10 @@ impl RqbitEngine {
 }
 
 /// Copies `source` into `dest` through a `.part` sibling, then renames.
+///
+/// `dest.with_extension("part")` replaces any extension, so when the caller
+/// already passes a `.part` path the temporary equals `dest`; the rename is
+/// then a no-op, which is intentional and keeps the atomic-write shape.
 async fn copy_file(source: &Path, dest: &Path) -> anyhow::Result<u64> {
     let part = dest.with_extension("part");
     if let Some(parent) = dest.parent()
@@ -948,7 +978,13 @@ async fn copy_file(source: &Path, dest: &Path) -> anyhow::Result<u64> {
     let written = match tokio::fs::copy(source, &part).await {
         Ok(written) => written,
         Err(error) => {
-            let _ = tokio::fs::remove_file(&part).await;
+            if let Err(err) = tokio::fs::remove_file(&part).await {
+                tracing::debug!(
+                    ?err,
+                    path = %part.display(),
+                    "torrent: не удалось удалить частичный файл"
+                );
+            }
             return Err(error)
                 .with_context(|| format!("не удалось скопировать {}", source.display()));
         }
@@ -971,7 +1007,7 @@ impl TorrentEngine for RqbitEngine {
         sink: &dyn ProgressSink,
     ) -> anyhow::Result<u64> {
         let session = self.session().await?;
-        let listing = self.list_files(&session, fetch).await?;
+        let listing = self.list_files(&session, fetch, sink).await?;
 
         // The listing must be the torrent the candidate pointed at: a stale or
         // proxied `.torrent` can resolve to a different release, and pulling its
@@ -979,7 +1015,7 @@ impl TorrentEngine for RqbitEngine {
         let actual = listing.info_hash.as_string();
         if !info_hash_matches(&fetch.info_hash, &actual) {
             return Err(anyhow!(
-                "Prowlarr вернул другой торрент: ожидался info_hash {}, получен {}",
+                "Индексер вернул другой торрент: ожидался info_hash {}, получен {}",
                 fetch.info_hash.trim(),
                 actual
             ));
