@@ -1263,13 +1263,15 @@ fn torrent_skip_reason_without_creds() {
 
 // --- Timeout diagnosis -----------------------------------------------------
 //
-// A timeout means two different things: the torrent is dead and a retry is
-// wasted work, or it is alive but slow and another candidate may be faster.
-// The messages must tell them apart, and every message must carry the limit
-// that actually expired.
+// A timeout means the torrent is dead, the torrent is slow, or the swarm never
+// answered and nobody knows which. The metadata phase has no per-torrent peer
+// data at all, so its message must state the fact and admit the cause is
+// unknown. The transfer phase does have real progress and peer counters, so it
+// can tell a dead swarm from a merely slow one. Every message must carry the
+// limit that actually expired.
 
 #[test]
-fn stalled_metadata_without_peers_calls_the_torrent_dead() {
+fn stalled_metadata_admits_the_cause_is_unknown() {
     let message = stalled_transfer_reason(TorrentPhase::Metadata, 0, false, 60);
     assert!(
         message.contains("метаданные"),
@@ -1280,34 +1282,20 @@ fn stalled_metadata_without_peers_calls_the_torrent_dead() {
         "the real metadata limit must be in the text: {message}"
     );
     assert!(
-        message.contains("сидер"),
-        "the diagnosis must point at the missing seeders: {message}"
+        message.contains("причина неизвестна"),
+        "no peer data exists in this phase, so the cause must be admitted unknown: {message}"
     );
     assert!(
-        message.contains("вряд ли"),
-        "a dead torrent must warn that a retry is useless: {message}"
+        message.contains("кандидат"),
+        "the user should be pointed at another candidate: {message}"
     );
-}
-
-#[test]
-fn stalled_metadata_with_peers_leaves_the_retry_open() {
-    let message = stalled_transfer_reason(TorrentPhase::Metadata, 0, true, 60);
-    assert!(
-        message.contains("пир"),
-        "the seen peers must be reported: {message}"
-    );
-    assert!(
-        message.contains("60"),
-        "the real metadata limit must be in the text: {message}"
-    );
-    assert!(
-        message.contains("медленн"),
-        "the slowness must be named: {message}"
-    );
-    assert!(
-        message.contains("может помочь"),
-        "a live but slow torrent may still succeed on a retry: {message}"
-    );
+    for claim in ["без сидеров", "мертва", "ретрай вряд ли поможет"]
+    {
+        assert!(
+            !message.contains(claim),
+            "the metadata phase must not claim {claim:?} without swarm evidence: {message}"
+        );
+    }
 }
 
 #[test]

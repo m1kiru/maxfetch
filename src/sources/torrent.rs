@@ -501,8 +501,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Which phase of the attempt ran out of time.
 ///
-/// The two phases fail for different reasons: metadata without peers means the
-/// swarm is empty, a stalled transfer with some bytes means it is just slow.
+/// The two phases differ in what is observable: the metadata phase has no
+/// per-torrent peer data at all, while the transfer phase has real progress and
+/// peer counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentPhase {
     /// Resolving the info dictionary; no file has been touched yet.
@@ -511,14 +512,16 @@ pub enum TorrentPhase {
     Transfer,
 }
 
-/// Explains a timeout so a dead torrent is not mistaken for a slow one.
+/// Explains a timeout with the facts the phase actually observes.
 ///
 /// `progress_bytes` is the last observed progress of the chosen file (always
-/// zero in the metadata phase), `seen_peers` says whether the engine observed
-/// any peer of this torrent, and `limit_sec` is the limit that actually
-/// expired. `seen_peers == false` in the metadata phase also covers the case
-/// where librqbit exposes peer stats only after the metadata arrives, so the
-/// wording names the missing swarm as a likelihood rather than an observation.
+/// zero in the metadata phase), `limit_sec` is the limit that actually expired,
+/// and `seen_peers` says whether the engine observed any peer of this torrent.
+/// `seen_peers` is only meaningful for the transfer phase: librqbit 9.1.0 hands
+/// out the per-torrent handle only after `add_torrent` returns, so the metadata
+/// phase never has peer data and ignores the flag. Its message states the
+/// failure and admits that the cause is unknown instead of blaming an empty
+/// swarm.
 pub fn stalled_transfer_reason(
     phase: TorrentPhase,
     progress_bytes: u64,
@@ -526,13 +529,9 @@ pub fn stalled_transfer_reason(
     limit_sec: u64,
 ) -> String {
     match phase {
-        TorrentPhase::Metadata if !seen_peers => format!(
-            "не удалось получить метаданные торрента за {limit_sec} с: раздача, вероятно, \
-             без сидеров или мертва — ретрай вряд ли поможет"
-        ),
         TorrentPhase::Metadata => format!(
-            "не удалось получить метаданные торрента за {limit_sec} с: пиры были, но \
-             метаданные не пришли — раздача медленная или её блокируют, ретрай может помочь"
+            "не удалось получить метаданные торрента за {limit_sec} с: причина неизвестна — \
+             раздача может быть медленной или мёртвой; попробуйте другого кандидата"
         ),
         TorrentPhase::Transfer if progress_bytes == 0 && seen_peers => format!(
             "раздача не отдала ни байта за {limit_sec} с, хотя пиры были: сидеры не отдают \
@@ -866,10 +865,12 @@ impl RqbitEngine {
         //
         // librqbit 9.1.0 hands out a `ManagedTorrentHandle` only after
         // `add_torrent` returns, so no per-torrent peer stats exist while the
-        // metadata is still being resolved; the session-wide counters are not
-        // exposed either. The engine therefore reports `seen_peers: false`
-        // here, and the message states the absence of visible peers instead of
-        // inventing swarm data.
+        // metadata is still being resolved. `Session::stats_snapshot()` does
+        // exist, but it aggregates every torrent of the session, so it cannot
+        // say anything about this one (and parallel downloads would poison the
+        // signal). The engine therefore reports `seen_peers: false` here and
+        // the message admits that the cause of the metadata timeout is unknown
+        // instead of inventing swarm data.
         sink.on_progress(0, None);
         let listing = tokio::time::timeout(
             Duration::from_secs(METADATA_TIMEOUT_SEC),
