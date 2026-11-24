@@ -111,6 +111,27 @@ fn status_ignores_empty_credential_sections() {
     assert_eq!(tidal.auth, AuthState::Missing);
 }
 
+// --- Capability alignment with the sources --------------------------------
+
+#[test]
+fn beatport_capability_matches_the_source() {
+    // `auth.rs` advertises capabilities for the status table; the real source
+    // is the authority. Beatport's anonymous catalogue token has no lossless
+    // tier before a probe, so the advertised `lossless` must stay false.
+    let statuses = auth_status(&Credentials::default());
+    let beatport = statuses
+        .iter()
+        .find(|s| s.id == SourceId::Beatport)
+        .expect("Beatport is in the status table");
+    let source = maxfetch::sources::beatport::BeatportSource::new(None);
+    assert!(!beatport.capabilities.lossless);
+    assert_eq!(
+        beatport.capabilities,
+        maxfetch::sources::Source::capabilities(&source),
+        "the advertised capabilities must match the source"
+    );
+}
+
 #[test]
 fn save_credentials_writes_a_private_file() {
     let dir = tempfile::tempdir().unwrap();

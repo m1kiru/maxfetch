@@ -226,7 +226,9 @@ const fn capabilities(id: SourceId) -> Capabilities {
         SourceId::Beatport => Capabilities {
             audio: true,
             metadata_only: false,
-            lossless: true,
+            // The anonymous catalogue token has no lossless tier (D8); a
+            // lossless download only appears as a candidate after the probe.
+            lossless: false,
             needs_auth: true,
         },
         SourceId::Torrent => Capabilities {
