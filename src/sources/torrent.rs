@@ -664,6 +664,19 @@ pub fn normalize_title(text: &str) -> String {
     words.join(" ")
 }
 
+/// Whether two info hashes name the same torrent.
+///
+/// The indexer and librqbit may disagree on letter case, and a hand-copied
+/// value may carry surrounding whitespace, so both sides are trimmed and
+/// compared case-insensitively. An empty side means "unknown", which can never
+/// be treated as a match: downloading the wrong release silently is worse than
+/// failing loudly.
+pub fn info_hash_matches(expected: &str, actual: &str) -> bool {
+    let expected = expected.trim();
+    let actual = actual.trim();
+    !expected.is_empty() && !actual.is_empty() && expected.eq_ignore_ascii_case(actual)
+}
+
 /// Picks the audio file to pull out of a torrent.
 ///
 /// Every candidate must carry an extension [`Container::from_ext`] knows; the
@@ -959,6 +972,18 @@ impl TorrentEngine for RqbitEngine {
     ) -> anyhow::Result<u64> {
         let session = self.session().await?;
         let listing = self.list_files(&session, fetch).await?;
+
+        // The listing must be the torrent the candidate pointed at: a stale or
+        // proxied `.torrent` can resolve to a different release, and pulling its
+        // audio would silently substitute another recording.
+        let actual = listing.info_hash.as_string();
+        if !info_hash_matches(&fetch.info_hash, &actual) {
+            return Err(anyhow!(
+                "Prowlarr вернул другой торрент: ожидался info_hash {}, получен {}",
+                fetch.info_hash.trim(),
+                actual
+            ));
+        }
 
         let files: Vec<TorrentFile> = listing
             .info

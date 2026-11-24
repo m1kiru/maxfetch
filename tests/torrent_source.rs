@@ -15,7 +15,7 @@ use maxfetch::fetch::ProgressSink;
 use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
 use maxfetch::sources::torrent::{
     TorrentEngine, TorrentFetch, TorrentSource, build_magnet, choose_file, fetch_torrent_bytes,
-    magnet_link, normalize_title, prowlarr_ping,
+    info_hash_matches, magnet_link, normalize_title, prowlarr_ping,
 };
 use maxfetch::sources::{AuthState, Query, Source, enabled_in, registry, skip_reason};
 
@@ -867,6 +867,30 @@ fn magnet_link_prefers_the_indexer_magnet() {
         build_magnet(HASH_FLAC)
     );
     assert_eq!(magnet_link(HASH_FLAC, None), build_magnet(HASH_FLAC));
+}
+
+#[test]
+fn info_hash_matches_ignores_case_and_space() {
+    // Prowlarr reports the hash in whatever case the indexer used, and a
+    // pasted value may carry surrounding whitespace; both are the same torrent.
+    let upper = HASH_FLAC.to_uppercase();
+    assert!(info_hash_matches(HASH_FLAC, &upper));
+    assert!(info_hash_matches(&format!("  {HASH_FLAC}  "), &upper));
+    assert!(info_hash_matches(
+        &format!("\t{upper}\n"),
+        &format!(" {HASH_FLAC} ")
+    ));
+}
+
+#[test]
+fn info_hash_matches_rejects_different_or_empty() {
+    // A different release is a different hash, so the audio must not be pulled.
+    assert!(!info_hash_matches(HASH_FLAC, HASH_DEAD));
+    // An absent hash cannot be verified, on either side.
+    assert!(!info_hash_matches("", HASH_FLAC));
+    assert!(!info_hash_matches(HASH_FLAC, ""));
+    assert!(!info_hash_matches("", ""));
+    assert!(!info_hash_matches("   ", "   "));
 }
 
 const FLAC_SMALL: u64 = 1_000;
