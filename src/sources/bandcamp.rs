@@ -6,7 +6,6 @@
 //! network consumer. The module owns no global client and performs no request
 //! at import time; every HTTP call happens inside a `BandcampSource` method.
 
-use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, copy};
@@ -24,7 +23,7 @@ use crate::config::{BandcampCredentials, Config, Credentials, DownloadConfig};
 use crate::fetch::{ProgressSink, download_to_file, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::probe::probe;
-use crate::quality::compare_quality;
+use crate::quality::is_worse_than_claim;
 use crate::sources::{AuthState, Capabilities, Query, Source, SourceStatus};
 
 /// Which kind of tralbum page a Bandcamp id pair describes.
@@ -1160,8 +1159,9 @@ pub fn match_album_members(members: &[&str], track_titles: &[&str]) -> Vec<(Stri
 
 /// Measures a downloaded file and forgets a claim it cannot back.
 ///
-/// When the measurement is strictly worse than `claimed` the file is deleted
-/// and `None` comes back, so the pipeline stores neither the file nor the claim.
+/// When the measurement is worse than `claimed`, beyond the 1 kbps tolerance
+/// that [`crate::quality::is_worse_than_claim`] allows, the file is deleted and
+/// `None` comes back, so the pipeline stores neither the file nor the claim.
 /// An unreadable file cannot be proven false: it is logged, kept on disk and
 /// reported as `None`.
 pub fn verify_purchased_quality(path: &Path, claimed: &Quality) -> anyhow::Result<Option<Quality>> {
@@ -1179,39 +1179,13 @@ pub fn verify_purchased_quality(path: &Path, claimed: &Quality) -> anyhow::Resul
         sample_rate: measured.sample_rate,
         bitrate_kbps: measured.bitrate_kbps,
     };
-    let measured_candidate = dummy_candidate(quality.clone());
-    let claimed_candidate = dummy_candidate(claimed.clone());
-    if compare_quality(&measured_candidate, &claimed_candidate) == Ordering::Less {
+    if is_worse_than_claim(&quality, claimed) {
         if let Err(error) = std::fs::remove_file(path) {
             tracing::warn!("Bandcamp: не удалось удалить {}: {error}", path.display());
         }
         return Ok(None);
     }
     Ok(Some(quality))
-}
-
-/// A candidate carrying only a quality, for the quality comparison.
-fn dummy_candidate(quality: Quality) -> Candidate {
-    Candidate {
-        source: SourceId::Bandcamp,
-        release: Release {
-            title: String::new(),
-            artist: String::new(),
-            album: None,
-            track_no: None,
-            duration_sec: None,
-            isrc: None,
-            year: None,
-            source: SourceId::Bandcamp,
-            source_item_id: String::new(),
-        },
-        quality,
-        size_bytes: None,
-        locator: Locator::Bandcamp {
-            url: String::new(),
-            encoding: String::new(),
-        },
-    }
 }
 
 /// Whether a source item id is a purchase rather than a catalog page.
