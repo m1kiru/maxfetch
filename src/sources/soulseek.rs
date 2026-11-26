@@ -404,6 +404,22 @@ pub fn is_relevant_to(request_artist: &str, request_title: &str, candidate: &Rel
     artist_matches && title_matches
 }
 
+/// True when every word of a free-text query appears in the hit's artist or
+/// title.
+///
+/// [`is_relevant_to`] needs a request split into artist and title, but
+/// [`Source::search`] receives a search box: the query is
+/// `"daft punk get lucky"` while the file name carries
+/// `"Daft Punk - Get Lucky.flac"`. A whole-phrase check would drop that hit, so
+/// the words are matched one at a time, with case and punctuation normalised by
+/// [`norm`]. A query with no words at all keeps every hit.
+pub fn matches_query(query: &str, candidate: &Release) -> bool {
+    let haystack = norm(&format!("{} {}", candidate.artist, candidate.title));
+    let words: Vec<String> = query.split_whitespace().map(norm).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+    words.iter().all(|word| contains_phrase(&haystack, word))
+}
+
 /// Last path component of a remote Soulseek path, both separators handled.
 fn remote_basename(remote: &str) -> &str {
     remote.rsplit(['/', '\\']).next().unwrap_or(remote)
@@ -675,7 +691,11 @@ fn search_streaming(
         || client.get_search_results_count(query),
         || peers_from_results(&client.get_search_results(query)),
         |snapshot| {
-            let releases: Vec<Release> = snapshot.iter().map(release_from_peer).collect();
+            let releases: Vec<Release> = snapshot
+                .iter()
+                .map(release_from_peer)
+                .filter(|release| matches_query(query, release))
+                .collect();
             observer.on_partial(&group_releases(releases, 0.0));
         },
         Instant::now,
@@ -694,7 +714,10 @@ fn search_streaming(
         Err(_) => anyhow::bail!("soulseek search thread panicked"),
     }
 
-    Ok(peers_from_results(&client.get_search_results(query)))
+    Ok(peers_from_results(&client.get_search_results(query))
+        .into_iter()
+        .filter(|peer| matches_query(query, &release_from_peer(peer)))
+        .collect())
 }
 
 /// Maps one search hit onto the pipeline's [`Release`].
@@ -812,7 +835,11 @@ impl Source for SoulseekSource {
             anyhow::bail!("пустой поисковый запрос");
         }
         let peers = self.search_blocking(query)?;
-        Ok(peers.iter().map(release_from_peer).collect())
+        Ok(peers
+            .iter()
+            .map(release_from_peer)
+            .filter(|release| matches_query(query, release))
+            .collect())
     }
 
     /// Live search: the partial snapshots are the whole point, so this one

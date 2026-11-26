@@ -5,7 +5,7 @@
 //! pure: no client, no socket.
 
 use maxfetch::model::{Release, SourceId};
-use maxfetch::sources::soulseek::is_relevant;
+use maxfetch::sources::soulseek::{is_relevant, matches_query};
 
 fn release(artist: &str, title: &str) -> Release {
     Release {
@@ -72,4 +72,35 @@ fn file_without_artist_matches_on_title_alone() {
     // A title that credits another performer is not the requested track.
     let credited = release("", "Somebody Else by Another Artist");
     assert!(!is_relevant(&request(), &credited));
+}
+
+#[test]
+fn query_words_match_artist_and_title() {
+    assert!(matches_query(
+        "Daft Punk Get Lucky",
+        &release("Daft Punk", "Get Lucky (feat. Pharrell Williams)")
+    ));
+}
+
+#[test]
+fn a_hit_missing_a_query_word_is_dropped() {
+    assert!(!matches_query(
+        "Daft Punk Random Access Memories",
+        &release("Daft Punk", "Get Lucky")
+    ));
+}
+
+#[test]
+fn query_words_ignore_case_and_punctuation() {
+    assert!(matches_query(
+        "  daft,punk  ",
+        &release("Daft Punk", "Get Lucky")
+    ));
+}
+
+#[test]
+fn an_empty_query_keeps_every_hit() {
+    let candidate = release("Alec Benjamin", "Let Me Down Slowly");
+    assert!(matches_query("", &candidate));
+    assert!(matches_query(" - ", &candidate));
 }
