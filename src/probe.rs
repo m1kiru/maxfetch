@@ -58,13 +58,8 @@ pub fn probe(path: &Path) -> Result<ProbeResult> {
         .map(|c| c.count() as u16);
 
     let duration_sec = duration_sec(format.as_ref(), audio);
-    let bitrate_kbps = match duration_sec {
-        Some(secs) if secs > 0.0 => {
-            let size_bytes = std::fs::metadata(path)?.len() as f64;
-            Some((size_bytes * 8.0 / secs / 1000.0) as u32)
-        }
-        _ => None,
-    };
+    let size_bytes = std::fs::metadata(path)?.len();
+    let bitrate_kbps = duration_sec.and_then(|secs| bitrate_kbps_of(size_bytes, secs));
 
     Ok(ProbeResult {
         container,
@@ -103,6 +98,25 @@ fn container_of(format: FormatId) -> Result<Container> {
     Ok(container)
 }
 
+/// Bitrate in kbps from a file size and a duration, rounded to the nearest
+/// whole kbps.
+///
+/// Sources announce their bitrate rounded to the nearest integer (`abr.round()`
+/// in [`crate::youtube`]), so the measurement must round too. Truncating here
+/// would make a file that really runs at 131.9 kbps look like 131 while the
+/// source claimed 133, and the 1 kbps tolerance in [`crate::quality`] would
+/// read that as a lie.
+///
+/// An empty file or a duration that is zero, negative or NaN cannot describe a
+/// bitrate, so those inputs yield `None` instead of a meaningless number.
+fn bitrate_kbps_of(size_bytes: u64, duration_sec: f64) -> Option<u32> {
+    if size_bytes == 0 || !(duration_sec > 0.0) {
+        return None;
+    }
+    let bits_per_second = size_bytes as f64 * 8.0 / duration_sec;
+    Some((bits_per_second / 1000.0).round() as u32)
+}
+
 /// Converts the track duration in time base ticks to seconds. One tick is `numer/denom` seconds,
 /// which is how `TimeBase::calc_duration` converts as well.
 fn duration_sec(format: &dyn FormatReader, track: &Track) -> Option<f64> {
@@ -110,4 +124,64 @@ fn duration_sec(format: &dyn FormatReader, track: &Track) -> Option<f64> {
     let ticks = track.duration.map(|d| d.get()).or(media_info.duration.map(|d| d.get()))?;
     let time_base = track.time_base.or(media_info.time_base)?;
     Some(ticks as f64 * time_base.numer.get() as f64 / time_base.denom.get() as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bitrate_kbps_of;
+    use crate::model::{Container, Quality};
+    use crate::quality::is_worse_than_claim;
+
+    /// A lossy claim on a file of `bitrate_kbps` at `sample_rate`, the shape
+    /// YouTube hands over (`bestaudio_quality`).
+    fn lossy(bitrate_kbps: Option<u32>) -> Quality {
+        Quality {
+            lossless: false,
+            container: Container::Opus,
+            bit_depth: None,
+            sample_rate: Some(48000),
+            bitrate_kbps,
+        }
+    }
+
+    /// Size in bytes of `bits_per_second` held for `duration_sec`.
+    fn size_for(bits_per_second: f64, duration_sec: f64) -> u64 {
+        (bits_per_second * duration_sec / 8.0).round() as u64
+    }
+
+    #[test]
+    fn a_fractional_bitrate_measures_rounded_to_the_nearest_kbps() {
+        // 131.9 kbps straight from the file size: truncation reported 131 and
+        // the 1 kbps tolerance then rejected an honest download.
+        let size = size_for(131_900.0, 190.0);
+        assert_eq!(bitrate_kbps_of(size, 190.0), Some(132));
+    }
+
+    #[test]
+    fn rounding_matches_a_source_claim_one_kbps_apart() {
+        let size = size_for(131_900.0, 190.0);
+        let measured = lossy(bitrate_kbps_of(size, 190.0));
+        assert_eq!(measured.bitrate_kbps, Some(132));
+        assert!(
+            !is_worse_than_claim(&measured, &lossy(Some(133))),
+            "132 kbps measured against a 133 kbps claim is encoder rounding, not a lie"
+        );
+    }
+
+    #[test]
+    fn a_genuinely_lower_bitrate_still_fails_the_claim() {
+        let measured = lossy(Some(130));
+        assert!(is_worse_than_claim(&measured, &lossy(Some(133))));
+    }
+
+    #[test]
+    fn a_zero_or_missing_duration_has_no_bitrate() {
+        assert_eq!(bitrate_kbps_of(1_000_000, 0.0), None);
+        assert_eq!(bitrate_kbps_of(1_000_000, -1.0), None);
+    }
+
+    #[test]
+    fn a_nan_duration_has_no_bitrate() {
+        assert!(bitrate_kbps_of(3_132_625, f64::NAN).is_none());
+    }
 }
