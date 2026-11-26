@@ -34,6 +34,7 @@ use crate::library::absolute_path;
 use crate::matching::ReleaseGroup;
 use crate::model::{Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
+use crate::sources::soulseek::is_relevant_to;
 use crate::sources::{self, Capabilities, Query, SearchObserver};
 
 /// Parsed command line of the `maxfetch` binary.
@@ -794,7 +795,7 @@ async fn fetch(
                     text: Some(format!("{} {}", row.artist, row.title)),
                     ..Query::default()
                 };
-                download_groups(session, &query, &mut acquired, &mut failed).await?;
+                download_groups(session, &query, Some(row), &mut acquired, &mut failed).await?;
             }
         }
         Request::Query(query) => {
@@ -835,7 +836,7 @@ async fn fetch(
                 }
             } else {
                 planned += 1;
-                download_groups(session, &query, &mut acquired, &mut failed).await?;
+                download_groups(session, &query, None, &mut acquired, &mut failed).await?;
             }
         }
     }
@@ -845,13 +846,42 @@ async fn fetch(
 
 /// Searches `query`, downloads the best candidate of every group and records
 /// the outcome. A rejected download is "not acquired", never an error.
+///
+/// With `request`, the row from `--input` names one exact recording: groups for
+/// another artist or another title are dropped before any download, so a fuzzy
+/// text search cannot put somebody else's track under the requested name.
 async fn download_groups(
     session: &mut Session<'_, '_>,
     query: &Query,
+    request: Option<&TrackInput>,
     acquired: &mut Vec<serde_json::Value>,
     failed: &mut usize,
 ) -> Result<()> {
     let groups = session.pipeline.search(query).await?;
+    let groups: Vec<ReleaseGroup> = match request {
+        Some(row) => groups
+            .into_iter()
+            .filter(|group| is_relevant_to(&row.artist, &row.title, &group.primary))
+            .collect(),
+        None => groups,
+    };
+
+    if let Some(row) = request
+        && groups.is_empty()
+    {
+        *failed += 1;
+        let reason = "ни один результат поиска не совпал с запрошенным артистом и треком";
+        if session.mode.ndjson {
+            session.event("failed", format!("{} — {}: {reason}", row.artist, row.title))?;
+        } else {
+            session.human(&format!(
+                "пропущено: {} — {} ({reason})",
+                row.artist, row.title
+            ))?;
+        }
+        return Ok(());
+    }
+
     for group in &groups {
         let report = session.pipeline.candidates_reporting(group).await;
         let result = session
