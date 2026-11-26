@@ -170,7 +170,9 @@ mod tests {
 
     #[test]
     fn a_genuinely_lower_bitrate_still_fails_the_claim() {
-        let measured = lossy(Some(130));
+        // One kbps past the tolerance: 129 against 133 is a real fall, not the
+        // absolute container-overhead gap the tolerance absorbs.
+        let measured = lossy(Some(129));
         assert!(is_worse_than_claim(&measured, &lossy(Some(133))));
     }
 

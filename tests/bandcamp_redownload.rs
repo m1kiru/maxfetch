@@ -334,7 +334,7 @@ async fn a_file_below_its_claimed_quality_is_rejected_and_deleted() {
 }
 
 #[tokio::test]
-async fn a_lossy_purchase_within_one_kbps_of_its_claim_survives() {
+async fn a_lossy_purchase_within_the_tolerance_of_its_claim_survives() {
     let dir = tempfile::tempdir().unwrap();
     let source = format!(
         "{}/tests/fixtures/probe/sine_128k.mp3",
@@ -358,7 +358,7 @@ async fn a_lossy_purchase_within_one_kbps_of_its_claim_survives() {
     let verdict = verify_purchased_quality(&kept, &within).unwrap();
     assert!(
         verdict.is_some(),
-        "1 kbps below the claim is encoder rounding, not a lie"
+        "1 kbps below the claim is container overhead, not a lie"
     );
     assert!(kept.exists(), "a file within tolerance is kept");
     assert_eq!(verdict.unwrap().bitrate_kbps, Some(bitrate));
@@ -368,7 +368,7 @@ async fn a_lossy_purchase_within_one_kbps_of_its_claim_survives() {
         container: Container::Mp3,
         bit_depth: None,
         sample_rate,
-        bitrate_kbps: Some(bitrate + 2),
+        bitrate_kbps: Some(bitrate + 4),
     };
     let deleted = dir.path().join("beyond.mp3");
     std::fs::copy(&source, &deleted).unwrap();
@@ -376,7 +376,7 @@ async fn a_lossy_purchase_within_one_kbps_of_its_claim_survives() {
         verify_purchased_quality(&deleted, &beyond)
             .unwrap()
             .is_none(),
-        "2 kbps below the claim is a real downgrade"
+        "4 kbps below the claim is a real downgrade"
     );
     assert!(!deleted.exists(), "a rejected file is deleted");
 }

@@ -3,8 +3,11 @@ use std::cmp::Ordering;
 use crate::model::{Candidate, Quality};
 
 /// How far below a lossy claim a measured bitrate may sit before the download
-/// is treated as a lie. One kbps absorbs the rounding encoders do and nothing more.
-pub const BITRATE_TOLERANCE_KBPS: u32 = 1;
+/// is treated as a lie. The claim describes the source container while the
+/// measured value comes from the remuxed file, and the muxing overhead that
+/// separates them is absolute rather than proportional, so a fixed slack covers
+/// the whole class of remuxing sources.
+pub const BITRATE_TOLERANCE_KBPS: u32 = 3;
 
 pub fn compare_quality(a: &Candidate, b: &Candidate) -> Ordering {
     match (a.quality.lossless, b.quality.lossless) {
@@ -35,7 +38,8 @@ fn cmp_opt_desc<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
 /// A lossy download never satisfies a lossless claim, while lossless audio always
 /// beats a lossy claim. Within one family only a real downgrade counts: lossless
 /// compares bit depth and sample rate exactly, lossy compares bitrate with
-/// [`BITRATE_TOLERANCE_KBPS`] of slack. A field missing on either side is unknown
+/// [`BITRATE_TOLERANCE_KBPS`] of slack for container overhead between the claim
+/// and the remuxed measurement. A field missing on either side is unknown
 /// rather than worse, so it never rejects a download on its own.
 pub fn is_worse_than_claim(measured: &Quality, claimed: &Quality) -> bool {
     match (measured.lossless, claimed.lossless) {
@@ -65,6 +69,46 @@ fn bitrate_worse(measured: Option<u32>, claimed: Option<u32>) -> bool {
         (measured, claimed),
         (Some(measured), Some(claimed)) if measured + BITRATE_TOLERANCE_KBPS < claimed
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_worse_than_claim;
+    use crate::model::{Container, Quality};
+
+    /// The lossy Opus shape YouTube hands over: a bitrate claimed from the
+    /// source container and one measured from the remuxed file.
+    fn lossy(bitrate_kbps: Option<u32>) -> Quality {
+        Quality {
+            lossless: false,
+            container: Container::Opus,
+            bit_depth: None,
+            sample_rate: Some(48000),
+            bitrate_kbps,
+        }
+    }
+
+    #[test]
+    fn container_overhead_below_the_claim_is_not_worse() {
+        // The WebM claim sits ~1.8 kbps above the remuxed Ogg measurement;
+        // that gap is container overhead, not a downgrade.
+        assert!(!is_worse_than_claim(&lossy(Some(129)), &lossy(Some(131))));
+    }
+
+    #[test]
+    fn a_genuine_downgrade_is_still_worse() {
+        assert!(is_worse_than_claim(&lossy(Some(128)), &lossy(Some(320))));
+    }
+
+    #[test]
+    fn three_kbps_below_the_claim_is_not_worse() {
+        assert!(!is_worse_than_claim(&lossy(Some(130)), &lossy(Some(133))));
+    }
+
+    #[test]
+    fn four_kbps_below_the_claim_is_worse() {
+        assert!(is_worse_than_claim(&lossy(Some(129)), &lossy(Some(133))));
+    }
 }
 
 pub fn rank_candidates(candidates: &[Candidate]) -> Vec<Candidate> {

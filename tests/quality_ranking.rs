@@ -130,9 +130,9 @@ fn a_lossy_tolerance_wide_drift_is_not_worse() {
 }
 
 #[test]
-fn a_lossy_two_kbps_below_the_claim_is_worse() {
+fn a_lossy_four_kbps_below_the_claim_is_worse() {
     let measured = cand(Container::Mp3, false, None, Some(44100), Some(128)).quality;
-    let claimed = cand(Container::Mp3, false, None, Some(44100), Some(130)).quality;
+    let claimed = cand(Container::Mp3, false, None, Some(44100), Some(132)).quality;
     assert!(is_worse_than_claim(&measured, &claimed));
 }
 
