@@ -30,7 +30,7 @@ fn written(dir: &tempfile::TempDir) -> String {
 async fn tidal_login_stores_the_client_pair() {
     let dir = tempfile::tempdir().unwrap();
     let mut creds = Credentials::default();
-    login_with("tidal", &mut creds, options(&dir, &["cid", "secret"]))
+    login_with("tidal", &mut creds, options(&dir, &["cid", "secret", "n"]))
         .await
         .unwrap();
 
@@ -39,10 +39,36 @@ async fn tidal_login_stores_the_client_pair() {
         Some(TidalCredentials {
             client_id: "cid".into(),
             client_secret: "secret".into(),
+            hifi: false,
         })
     );
     assert!(written(&dir).contains("[tidal]"));
+    assert!(written(&dir).contains("hifi = false"));
     assert_eq!(stage1b_login_hint("tidal"), Some(TIDAL_LOGIN_HINT));
+}
+
+#[tokio::test]
+async fn tidal_login_records_a_declared_hifi_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut creds = Credentials::default();
+    login_with("tidal", &mut creds, options(&dir, &["cid", "secret", "Y"]))
+        .await
+        .unwrap();
+
+    let tidal = creds.tidal.expect("the tidal section must be written");
+    assert!(tidal.hifi);
+    assert!(written(&dir).contains("hifi = true"));
+}
+
+#[tokio::test]
+async fn tidal_login_accepts_the_russian_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut creds = Credentials::default();
+    login_with("tidal", &mut creds, options(&dir, &["cid", "secret", "д"]))
+        .await
+        .unwrap();
+
+    assert!(creds.tidal.expect("the tidal section must be written").hifi);
 }
 
 #[tokio::test]

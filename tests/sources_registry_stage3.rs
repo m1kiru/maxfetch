@@ -9,6 +9,7 @@ fn creds_all() -> Credentials {
         tidal: Some(TidalCredentials {
             client_id: "a".into(),
             client_secret: "b".into(),
+            hifi: false,
         }),
         deezer: Some(DeezerCredentials {
             arl: "FIXTURE_ARL".into(),

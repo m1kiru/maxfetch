@@ -52,10 +52,16 @@ fn no_hifi_subscription_keeps_lossless_at_cd_quality() {
 #[test]
 fn pick_level_takes_the_best_available_tier() {
     assert_eq!(pick_level(&[0, 1, 2, 3], true), Some(3));
-    assert_eq!(pick_level(&[0, 1, 2, 3], false), Some(3));
     assert_eq!(pick_level(&[0, 1], true), Some(1));
     assert_eq!(pick_level(&[0], false), Some(0));
     assert_eq!(pick_level(&[], true), None);
+}
+
+#[test]
+fn pick_level_without_hifi_stops_at_lossless() {
+    assert_eq!(pick_level(&[0, 1, 2, 3], false), Some(2));
+    assert_eq!(pick_level(&[0, 1], false), Some(1));
+    assert_eq!(pick_level(&[], false), None);
 }
 
 #[test]
@@ -71,11 +77,22 @@ fn downgrade_is_reported_in_russian() {
     assert_eq!(detail_for_level(3, true), None);
 }
 
+#[test]
+fn old_tidal_credentials_parse_without_hifi() {
+    let creds: maxfetch::config::Credentials =
+        toml::from_str("[tidal]\nclient_id = \"a\"\nclient_secret = \"b\"\n").unwrap();
+    let tidal = creds.tidal.expect("the [tidal] section must parse");
+    assert_eq!(tidal.client_id, "a");
+    assert_eq!(tidal.client_secret, "b");
+    assert!(!tidal.hifi);
+}
+
 #[tokio::test]
 async fn stale_key_reports_the_rotated_pair() {
     let source = TidalSource::new(maxfetch::config::TidalCredentials {
         client_id: "old".into(),
         client_secret: "old".into(),
+        hifi: false,
     });
     // The token endpoint answers the way a rotated pair does: 401 with an
     // invalid_client body, which `classify_token_failure` maps to `StaleKey`.
@@ -92,6 +109,7 @@ async fn a_transport_failure_keeps_the_key_and_never_names_the_host() {
     let source = TidalSource::new(maxfetch::config::TidalCredentials {
         client_id: "a".into(),
         client_secret: "b".into(),
+        hifi: false,
     });
     let explain = source.note_token_failure(503, "upstream").to_string();
     assert!(explain.contains("сервис Tidal недоступен"), "{explain}");
@@ -105,6 +123,7 @@ async fn source_without_credentials_is_missing() {
     let source = TidalSource::new(maxfetch::config::TidalCredentials {
         client_id: String::new(),
         client_secret: String::new(),
+        hifi: false,
     });
     assert_eq!(source.auth_state(), AuthState::Missing);
 }

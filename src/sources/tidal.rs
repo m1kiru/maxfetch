@@ -56,12 +56,18 @@ pub fn quality_for_level(level: u8, has_hifi: bool) -> Quality {
     }
 }
 
-/// The best level present in `available`, ignoring the account entitlement.
+/// The best level present in `available` the account can actually play.
+///
+/// A HiFi account gets the highest level the track advertises. Without HiFi
+/// the provider serves at most CD, so hi-res levels are skipped instead of
+/// being requested and silently truncated: the candidate must not advertise
+/// a tier the subscription never delivers.
 pub fn pick_level(available: &[u8], has_hifi: bool) -> Option<u8> {
-    // The subscription is not a reason to skip a tier: the downgrade happens
-    // in `quality_for_level`, so the flag is deliberately unused here.
-    let _ = has_hifi;
-    available.iter().copied().max()
+    available
+        .iter()
+        .copied()
+        .filter(|level| has_hifi || *level <= QUALITY_LOSSLESS)
+        .max()
 }
 
 /// The Russian downgrade note, or `None` when nothing needs saying.
@@ -116,8 +122,9 @@ fn cd_flac() -> Quality {
 pub struct TidalSource {
     credentials: TidalCredentials,
     tokens: TokenCache,
-    /// Whether the account carries a HiFi subscription; always `false` in
-    /// this stage because the plain client-credentials token carries none.
+    /// Whether the account carries a HiFi subscription. The plain
+    /// client-credentials token states no tier, so this is the user-declared
+    /// value from `[tidal] hifi` in `credentials.toml`.
     has_hifi: bool,
     state: std::sync::Mutex<AuthState>,
     /// Russian diagnosis shown next to the status (D5).
@@ -152,9 +159,9 @@ impl TidalSource {
             reqwest::Client::new()
         });
         TidalSource {
+            has_hifi: credentials.hifi,
             credentials,
             tokens: TokenCache::new(),
-            has_hifi: false,
             state: std::sync::Mutex::new(if missing {
                 AuthState::Missing
             } else {

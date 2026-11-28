@@ -215,6 +215,10 @@ pub struct TidalCredentials {
     pub client_id: String,
     #[serde(default)]
     pub client_secret: String,
+    /// Whether the account carries a HiFi Plus subscription. Declared by the
+    /// user because the client-credentials token states no tier.
+    #[serde(default)]
+    pub hifi: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

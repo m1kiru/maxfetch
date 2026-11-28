@@ -400,9 +400,12 @@ pub async fn login_with(
             if client_id.is_empty() || client_secret.is_empty() {
                 anyhow::bail!(TIDAL_LOGIN_HINT);
             }
+            let hifi = next_line(&mut options.input, "Подписка HiFi Plus? [y/N]: ")?;
+            let hifi = matches!(hifi.to_lowercase().as_str(), "y" | "д");
             credentials.tidal = Some(TidalCredentials {
                 client_id,
                 client_secret,
+                hifi,
             });
             credentials.save_to(&options.dir)?;
             Ok(())
