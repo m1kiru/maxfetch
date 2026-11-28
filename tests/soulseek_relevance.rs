@@ -117,6 +117,7 @@ fn stripping_format_words_is_idempotent() {
 }
 
 #[test]
-fn a_query_of_only_format_words_is_preserved() {
-    assert_eq!(strip_format_words("flac 320"), "flac 320");
+fn a_query_of_only_format_words_is_emptied() {
+    assert_eq!(strip_format_words("flac 320"), "");
+    assert_eq!(strip_format_words("320 kbps FLAC"), "");
 }

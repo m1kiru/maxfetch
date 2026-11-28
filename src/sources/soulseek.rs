@@ -432,17 +432,14 @@ pub fn matches_query(query: &str, candidate: &Release) -> bool {
 }
 
 /// Drops quality descriptors from a free-text query, since the server ANDs
-/// every word; a query made only of them is kept as-is rather than emptied.
+/// every word; a query made only of them comes back empty for the caller to
+/// reject.
 pub fn strip_format_words(q: &str) -> String {
     let kept: Vec<&str> = q
         .split_whitespace()
         .filter(|word| !FORMAT_WORDS.contains(&norm(word).as_str()))
         .collect();
-    if kept.is_empty() {
-        q.to_string()
-    } else {
-        kept.join(" ")
-    }
+    kept.join(" ")
 }
 
 /// Last path component of a remote Soulseek path, both separators handled.
@@ -861,6 +858,9 @@ impl Source for SoulseekSource {
         }
         // One canonical string, so the wire registration and the filter agree.
         let query = strip_format_words(query);
+        if query.is_empty() {
+            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+        }
         let peers = self.search_blocking(&query)?;
         Ok(peers
             .iter()
@@ -888,6 +888,9 @@ impl Source for SoulseekSource {
         }
         // One canonical string, so the wire registration and the filter agree.
         let query = strip_format_words(query);
+        if query.is_empty() {
+            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+        }
         let peers = self.search_stream_blocking(&query, observer)?;
         Ok(peers.iter().map(release_from_peer).collect())
     }
