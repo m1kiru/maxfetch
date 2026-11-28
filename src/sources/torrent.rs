@@ -730,7 +730,8 @@ pub fn normalize_title(text: &str) -> String {
 ///
 /// Scene titles glue tags together (`24bit/96khz`, `FLAC/24bit`), so the whole
 /// word is checked piece by piece: it counts as noise only when every piece
-/// split on `/`, `\`, `|` or `,` is itself a [`QUALITY_TOKENS`] entry. A plain
+/// split on `/`, `\`, `|` or `,` is itself a [`QUALITY_TOKENS`] entry or a
+/// compact `<number><unit>` tag such as `48khz`, `44100hz` or `16bit`. A plain
 /// name such as `lucky.flac` has one piece that is not a token and survives.
 fn is_quality_word(word: &str) -> bool {
     if QUALITY_TOKENS.contains(&word) {
@@ -738,7 +739,23 @@ fn is_quality_word(word: &str) -> bool {
     }
     word.split(['/', '\\', '|', ','])
         .filter(|piece| !piece.is_empty())
-        .all(|piece| QUALITY_TOKENS.contains(&piece))
+        .all(|piece| QUALITY_TOKENS.contains(&piece) || is_compact_quality(piece))
+}
+
+/// Whether `piece` is a bare number followed by a quality unit.
+///
+/// The enumerated [`QUALITY_TOKENS`] cover the common spellings, but scene
+/// names also carry sample rates and depths that would make the list endless
+/// (`48khz`, `44100hz`, `88.2khz`, `16bit`). Requiring digits before a known
+/// unit keeps titles with numbers (`track 24`) intact.
+fn is_compact_quality(piece: &str) -> bool {
+    let unit_start = piece
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(piece.len());
+    let (number, unit) = piece.split_at(unit_start);
+    !number.is_empty()
+        && number.chars().any(|ch| ch.is_ascii_digit())
+        && matches!(unit, "bit" | "hz" | "khz" | "kbps")
 }
 
 /// Whether two info hashes name the same torrent.

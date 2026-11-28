@@ -1105,6 +1105,23 @@ fn normalize_title_drops_words_made_only_of_quality_tokens() {
 }
 
 #[test]
+fn normalize_title_drops_compact_quality_tags_without_brackets() {
+    // Sample rates and depths are not all enumerated, so any `<number><unit>`
+    // piece is noise wherever it appears.
+    assert_eq!(
+        normalize_title("Track Name 24bit 96khz"),
+        "track name",
+        "bare bit depth and sample rate must not survive"
+    );
+    assert_eq!(
+        normalize_title("Get Lucky 48khz 44100hz 88.2khz 16bit"),
+        "get lucky"
+    );
+    // A number without a unit still belongs to the name.
+    assert_eq!(normalize_title("Track 24 96"), "track 24 96");
+}
+
+#[test]
 fn choose_file_none_without_audio() {
     let files = vec![
         ("Album/cover.jpg".to_string(), MP3_BIG),
