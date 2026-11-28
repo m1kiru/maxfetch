@@ -5,7 +5,7 @@
 //! pure: no client, no socket.
 
 use maxfetch::model::{Release, SourceId};
-use maxfetch::sources::soulseek::{is_relevant, matches_query};
+use maxfetch::sources::soulseek::{is_relevant, matches_query, strip_format_words};
 
 fn release(artist: &str, title: &str) -> Release {
     Release {
@@ -103,4 +103,20 @@ fn an_empty_query_keeps_every_hit() {
     let candidate = release("Alec Benjamin", "Let Me Down Slowly");
     assert!(matches_query("", &candidate));
     assert!(matches_query(" - ", &candidate));
+}
+
+#[test]
+fn format_words_are_removed_from_a_query() {
+    assert_eq!(strip_format_words("get lucky flac 320 kbps"), "get lucky");
+}
+
+#[test]
+fn stripping_format_words_is_idempotent() {
+    let once = strip_format_words("get lucky flac 320 kbps");
+    assert_eq!(strip_format_words(&once), once);
+}
+
+#[test]
+fn a_query_of_only_format_words_is_preserved() {
+    assert_eq!(strip_format_words("flac 320"), "flac 320");
 }

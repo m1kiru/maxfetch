@@ -318,6 +318,13 @@ const ALTERNATE_VERSION_MARKERS: &[&str] = &[
 /// the empty string and the title alone decides.
 const UNKNOWN_ARTIST_PLACEHOLDER: &str = "unknown artist";
 
+/// Quality descriptors, not part of a title: the Soulseek server ANDs every
+/// word of a query, so asking for "flac 320" narrows it to nothing.
+const FORMAT_WORDS: &[&str] = &[
+    "flac", "mp3", "320", "192", "256", "128", "kbps", "24bit", "16bit", "lossless", "hires",
+    "wav", "alac", "m4a", "ogg", "aac",
+];
+
 /// Case-insensitive substring scan for one of `markers`.
 fn has_marker(text: &str, markers: &[&str]) -> bool {
     let lower = text.to_lowercase();
@@ -416,8 +423,26 @@ pub fn is_relevant_to(request_artist: &str, request_title: &str, candidate: &Rel
 pub fn matches_query(query: &str, candidate: &Release) -> bool {
     let haystack = norm(&format!("{} {}", candidate.artist, candidate.title));
     let words: Vec<String> = query.split_whitespace().map(norm).collect();
-    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !w.is_empty() && !FORMAT_WORDS.contains(w))
+        .collect();
     words.iter().all(|word| contains_phrase(&haystack, word))
+}
+
+/// Drops quality descriptors from a free-text query, since the server ANDs
+/// every word; a query made only of them is kept as-is rather than emptied.
+pub fn strip_format_words(q: &str) -> String {
+    let kept: Vec<&str> = q
+        .split_whitespace()
+        .filter(|word| !FORMAT_WORDS.contains(&norm(word).as_str()))
+        .collect();
+    if kept.is_empty() {
+        q.to_string()
+    } else {
+        kept.join(" ")
+    }
 }
 
 /// Last path component of a remote Soulseek path, both separators handled.
@@ -834,11 +859,13 @@ impl Source for SoulseekSource {
         if query.is_empty() {
             anyhow::bail!("пустой поисковый запрос");
         }
-        let peers = self.search_blocking(query)?;
+        // One canonical string, so the wire registration and the filter agree.
+        let query = strip_format_words(query);
+        let peers = self.search_blocking(&query)?;
         Ok(peers
             .iter()
             .map(release_from_peer)
-            .filter(|release| matches_query(query, release))
+            .filter(|release| matches_query(&query, release))
             .collect())
     }
 
@@ -859,7 +886,9 @@ impl Source for SoulseekSource {
         if query.is_empty() {
             anyhow::bail!("пустой поисковый запрос");
         }
-        let peers = self.search_stream_blocking(query, observer)?;
+        // One canonical string, so the wire registration and the filter agree.
+        let query = strip_format_words(query);
+        let peers = self.search_stream_blocking(&query, observer)?;
         Ok(peers.iter().map(release_from_peer).collect())
     }
 
