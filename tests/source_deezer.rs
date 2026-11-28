@@ -1,5 +1,5 @@
 use maxfetch::config::DeezerCredentials;
-use maxfetch::model::{Container, SourceId};
+use maxfetch::model::{Container, Release, SourceId};
 use maxfetch::sources::AuthState;
 use maxfetch::sources::deezer::{DeezerSource, is_arl_rejected, mp3_128_quality};
 
@@ -53,4 +53,36 @@ fn rejected_arl_turns_the_source_expired() {
     });
     source.mark_expired_for_test();
     assert_eq!(source.auth_state(), AuthState::Expired);
+}
+
+fn release() -> Release {
+    Release {
+        title: "Get Lucky".into(),
+        artist: "Daft Punk".into(),
+        album: Some("Random Access Memories".into()),
+        track_no: Some(8),
+        duration_sec: Some(369.0),
+        isrc: None,
+        year: None,
+        source: SourceId::Deezer,
+        source_item_id: "3135556".into(),
+    }
+}
+
+// The tier lookup must never fail a release: an `arl` the crate rejects
+// locally (the `account()` call never happens, no network is touched) still
+// yields the MP3 128 candidate instead of an error.
+#[tokio::test]
+async fn a_failed_account_lookup_still_yields_the_mp3_candidate() {
+    let source = DeezerSource::new(DeezerCredentials {
+        arl: "FIXTURE_ARL".into(),
+        secret: None,
+    });
+    let candidates = source.candidates(&release()).await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].quality, mp3_128_quality());
+    assert_eq!(source.auth_state(), AuthState::Ok);
+    // The tier is resolved once and cached as "no HiFi".
+    let again = source.candidates(&release()).await.unwrap();
+    assert_eq!(again[0].quality, mp3_128_quality());
 }

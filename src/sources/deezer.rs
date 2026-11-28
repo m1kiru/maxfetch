@@ -15,6 +15,7 @@ use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use deezer_client::{AudioQuality, DeezerClient, DeezerError, Track};
 use futures_util::StreamExt;
+use tokio::sync::OnceCell;
 
 use crate::config::DeezerCredentials;
 use crate::fetch::ProgressSink;
@@ -43,6 +44,14 @@ pub fn mp3_128_quality() -> Quality {
         sample_rate: Some(44100),
         bitrate_kbps: Some(128),
     }
+}
+
+/// Whether an account with the given `web_lossless` flag counts as HiFi.
+///
+/// `web_hq` deliberately plays no part: HQ is lossy, so an account without
+/// lossless stays on the MP3 128 path even when it streams HQ.
+pub fn hifi_from_account(web_lossless: bool) -> bool {
+    web_lossless
 }
 
 /// The Deezer tier for the account: fixed MP3 128 without a HiFi
@@ -75,7 +84,9 @@ pub fn detail_for_tier(hifi: bool) -> Option<String> {
 /// decryption-backed download.
 pub struct DeezerSource {
     credentials: DeezerCredentials,
-    has_hifi: bool,
+    /// The tier is read from the account once, on the first catalogue or
+    /// download call; an unfilled cell means "not asked yet".
+    has_hifi: OnceCell<bool>,
     state: std::sync::Mutex<AuthState>,
 }
 
@@ -96,7 +107,9 @@ impl std::fmt::Debug for DeezerSource {
         f.debug_struct("DeezerSource")
             .field("arl", &arl)
             .field("secret", &secret)
-            .field("has_hifi", &self.has_hifi)
+            // The resolved tier (`None` until the first catalogue or download
+            // call); the cell alone would print its own type name.
+            .field("has_hifi", &self.has_hifi.get())
             .field("state", &self.state)
             .finish()
     }
@@ -104,7 +117,8 @@ impl std::fmt::Debug for DeezerSource {
 
 impl DeezerSource {
     /// Builds the source without any I/O: an empty `arl` starts `Missing`,
-    /// a present one starts `Ok`. The client is built per call, not here.
+    /// a present one starts `Ok`. The client is built per call, not here, and
+    /// the tier is resolved on the first call that needs it.
     pub fn new(credentials: DeezerCredentials) -> DeezerSource {
         let state = if credentials.arl.is_empty() {
             AuthState::Missing
@@ -113,9 +127,42 @@ impl DeezerSource {
         };
         DeezerSource {
             credentials,
-            has_hifi: false,
+            has_hifi: OnceCell::new(),
             state: std::sync::Mutex::new(state),
         }
+    }
+
+    /// The tier, resolved once from the signed-in account and cached.
+    ///
+    /// Every failure (no `arl`, a rejected login, a broken account answer)
+    /// reads as "no HiFi" and is logged once, so the source keeps working on
+    /// the MP3 128 tier instead of failing the release.
+    async fn has_hifi(&self) -> bool {
+        *self
+            .has_hifi
+            .get_or_init(|| async {
+                if self.credentials.arl.is_empty() {
+                    return false;
+                }
+                match self.account_web_lossless().await {
+                    Ok(web_lossless) => hifi_from_account(web_lossless),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "deezer: не удалось определить тариф аккаунта, отдано MP3 128"
+                        );
+                        false
+                    }
+                }
+            })
+            .await
+    }
+
+    /// The one account read behind [`Self::has_hifi`]: log in with the `arl`
+    /// and take `web_lossless` from the session.
+    async fn account_web_lossless(&self) -> anyhow::Result<bool> {
+        let client = DeezerClient::connect(&self.credentials.arl).await?;
+        Ok(client.account()?.web_lossless)
     }
 
     /// The Deezer source id; pure, no I/O.
@@ -237,7 +284,7 @@ impl DeezerSource {
         Ok(vec![Candidate {
             source: SourceId::Deezer,
             release: release.clone(),
-            quality: quality_for_tier(self.has_hifi),
+            quality: quality_for_tier(self.has_hifi().await),
             size_bytes: None,
             locator: Locator::Deezer {
                 track_id: release.source_item_id.clone(),
@@ -307,7 +354,7 @@ impl DeezerSource {
         let id: i64 = track_id
             .parse()
             .map_err(|_| anyhow!("Deezer: некорректный идентификатор трека: {track_id}"))?;
-        let quality = if self.has_hifi {
+        let quality = if self.has_hifi().await {
             AudioQuality::Flac
         } else {
             AudioQuality::Mp3_128
@@ -437,7 +484,7 @@ impl Source for DeezerSource {
             AuthState::Expired => {
                 Some("Deezer: нужна авторизация (cookie arl протухла)".to_string())
             }
-            _ => detail_for_tier(self.has_hifi),
+            _ => detail_for_tier(self.has_hifi.get().copied().unwrap_or(false)),
         }
     }
 

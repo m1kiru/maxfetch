@@ -1,5 +1,7 @@
 use maxfetch::model::Container;
-use maxfetch::sources::deezer::{detail_for_tier, mp3_128_quality, quality_for_tier};
+use maxfetch::sources::deezer::{
+    detail_for_tier, hifi_from_account, mp3_128_quality, quality_for_tier,
+};
 
 #[test]
 fn without_hifi_the_tier_is_mp3_128() {
@@ -22,4 +24,14 @@ fn the_downgrade_is_reported_in_russian() {
         Some("подписка HiFi не активна, отдано MP3 128")
     );
     assert_eq!(detail_for_tier(true), None);
+}
+
+#[test]
+fn lossless_account_gets_flac() {
+    assert!(hifi_from_account(true));
+}
+
+#[test]
+fn hq_only_account_stays_mp3() {
+    assert!(!hifi_from_account(false));
 }
