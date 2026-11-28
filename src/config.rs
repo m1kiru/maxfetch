@@ -36,6 +36,10 @@ fn default_stall_timeout_sec() -> u64 {
     30
 }
 
+fn default_metadata_timeout_sec() -> u64 {
+    60
+}
+
 fn default_yt_dlp_path() -> String {
     "yt-dlp".to_string()
 }
@@ -99,6 +103,10 @@ pub struct DownloadConfig {
     pub timeout_sec: u64,
     #[serde(default = "default_stall_timeout_sec")]
     pub stall_timeout_sec: u64,
+    /// How long one torrent may spend resolving its metadata, in seconds.
+    /// Separate from `timeout_sec`, which budgets the transfer phase.
+    #[serde(default = "default_metadata_timeout_sec")]
+    pub metadata_timeout_sec: u64,
 }
 
 impl Default for DownloadConfig {
@@ -108,6 +116,7 @@ impl Default for DownloadConfig {
             retry_attempts: 3,
             timeout_sec: 60,
             stall_timeout_sec: 30,
+            metadata_timeout_sec: 60,
         }
     }
 }

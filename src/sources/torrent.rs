@@ -21,7 +21,7 @@ use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use crate::config::ProwlarrCredentials;
+use crate::config::{DownloadConfig, ProwlarrCredentials};
 use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, Source};
@@ -52,6 +52,8 @@ pub struct TorrentFetch {
     pub dest: PathBuf,
     /// Overall limit for the transfer phase, in seconds.
     pub timeout_sec: u64,
+    /// Limit for resolving this torrent's metadata, in seconds.
+    pub metadata_timeout_sec: u64,
 }
 
 /// Transfers one audio file out of a torrent into [`TorrentFetch::dest`].
@@ -253,6 +255,7 @@ pub struct TorrentSource {
     credentials: Option<ProwlarrCredentials>,
     engine: Arc<dyn TorrentEngine>,
     timeout_sec: u64,
+    metadata_timeout_sec: u64,
     http: reqwest::Client,
     /// Prowlarr base URL without a trailing slash; empty without credentials.
     base_url: String,
@@ -277,24 +280,30 @@ impl TorrentSource {
     pub fn new(
         credentials: Option<&ProwlarrCredentials>,
         engine: Arc<dyn TorrentEngine>,
-        timeout_sec: u64,
+        download: DownloadConfig,
     ) -> TorrentSource {
         let credentials = credentials.cloned().filter(Self::is_configured);
         let base_url = credentials
             .as_ref()
             .map(|creds| creds.url.trim_end_matches('/').to_string())
             .unwrap_or_default();
-        let http = crate::fetch::http_client(timeout_sec).unwrap_or_else(|error| {
+        let http = crate::fetch::http_client(download.timeout_sec).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "torrent: http client fell back to defaults");
             reqwest::Client::new()
         });
         TorrentSource {
             credentials,
             engine,
-            timeout_sec,
+            timeout_sec: download.timeout_sec,
+            metadata_timeout_sec: download.metadata_timeout_sec,
             http,
             base_url,
         }
+    }
+
+    /// The configured metadata budget, in seconds.
+    pub fn metadata_timeout_sec(&self) -> u64 {
+        self.metadata_timeout_sec
     }
 
     /// Whether both Prowlarr fields are filled.
@@ -407,6 +416,7 @@ impl TorrentSource {
             magnet_url: magnet_url.clone(),
             dest: dest.to_path_buf(),
             timeout_sec: self.timeout_sec,
+            metadata_timeout_sec: self.metadata_timeout_sec,
         })
     }
 }
@@ -492,9 +502,6 @@ impl Source for TorrentSource {
 //
 // Ruling 7: the engine reports progress only. `on_finished` belongs to
 // [`TorrentSource::download`], which calls it once after the rename.
-
-/// How long the metadata phase may run before the attempt is abandoned.
-const METADATA_TIMEOUT_SEC: u64 = 60;
 
 /// The interval between `stats()` polls while the transfer runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -859,8 +866,8 @@ impl RqbitEngine {
             list_only: true,
             ..Default::default()
         };
-        // Metadata resolution can take up to METADATA_TIMEOUT_SEC with no
-        // bytes moving; one zero-progress event keeps the UI from looking
+        // Metadata resolution can take up to `fetch.metadata_timeout_sec` with
+        // no bytes moving; one zero-progress event keeps the UI from looking
         // stalled. `on_finished` belongs to the copy phase only.
         //
         // librqbit 9.1.0 hands out a `ManagedTorrentHandle` only after
@@ -873,7 +880,7 @@ impl RqbitEngine {
         // instead of inventing swarm data.
         sink.on_progress(0, None);
         let listing = tokio::time::timeout(
-            Duration::from_secs(METADATA_TIMEOUT_SEC),
+            Duration::from_secs(fetch.metadata_timeout_sec),
             session.add_torrent(add, Some(options)),
         )
         .await
@@ -882,7 +889,7 @@ impl RqbitEngine {
                 TorrentPhase::Metadata,
                 0,
                 false,
-                METADATA_TIMEOUT_SEC
+                fetch.metadata_timeout_sec
             ))
         })?
         .context("не удалось добавить торрент в сессию")?;

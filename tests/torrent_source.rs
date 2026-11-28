@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use maxfetch::auth::auth_status;
-use maxfetch::config::{Config, Credentials, ProwlarrCredentials};
+use maxfetch::config::{Config, Credentials, DownloadConfig, ProwlarrCredentials};
 use maxfetch::fetch::ProgressSink;
 use maxfetch::model::{Candidate, Container, Locator, Release, SourceId};
 use maxfetch::sources::torrent::{
@@ -266,7 +266,24 @@ impl TorrentEngine for StubEngine {
 }
 
 fn source_for(creds: Option<ProwlarrCredentials>) -> TorrentSource {
-    TorrentSource::new(creds.as_ref(), Arc::new(StubEngine), 5)
+    TorrentSource::new(
+        creds.as_ref(),
+        Arc::new(StubEngine),
+        DownloadConfig {
+            timeout_sec: 5,
+            ..DownloadConfig::default()
+        },
+    )
+}
+
+#[test]
+fn metadata_timeout_comes_from_the_download_config() {
+    let download = DownloadConfig {
+        metadata_timeout_sec: 7,
+        ..DownloadConfig::default()
+    };
+    let source = TorrentSource::new(None, Arc::new(StubEngine), download);
+    assert_eq!(source.metadata_timeout_sec(), 7);
 }
 
 fn text_query(text: &str) -> Query {
@@ -743,7 +760,14 @@ fn source_with(engine: Arc<dyn TorrentEngine>) -> TorrentSource {
         url: "http://127.0.0.1:9696".into(),
         api_key: "secret".into(),
     };
-    TorrentSource::new(Some(&creds), engine, 7)
+    TorrentSource::new(
+        Some(&creds),
+        engine,
+        DownloadConfig {
+            timeout_sec: 7,
+            ..DownloadConfig::default()
+        },
+    )
 }
 
 /// A configured source over a panic-on-call engine: enough to build a fetch.

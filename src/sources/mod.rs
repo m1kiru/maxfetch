@@ -243,7 +243,7 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
     sources.push(Box::new(torrent::TorrentSource::new(
         credentials.prowlarr.as_ref(),
         Arc::new(torrent::RqbitEngine::new()),
-        config.download.timeout_sec,
+        config.download.clone(),
     )));
 
     sources
