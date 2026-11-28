@@ -17,7 +17,7 @@ use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult};
 
 use crate::config::{DownloadConfig, SoulseekCredentials};
 use crate::fetch::ProgressSink;
-use crate::matching::group_releases;
+use crate::matching::{group_releases, norm};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
 
@@ -281,6 +281,165 @@ pub fn release_from_filename(filename: &str) -> (Option<String>, String) {
         Some((artist, title)) => (Some(artist.trim().to_string()), title.trim().to_string()),
         None => (None, stem.to_string()),
     }
+}
+
+/// Markers of search hits that are never the requested recording: whole-album
+/// uploads, spoken-word dumps and a long-running rip collection. Compared
+/// against the raw title, lowercased, so casing and surrounding punctuation do
+/// not matter.
+const IRRELEVANT_TITLE_MARKERS: &[&str] = &[
+    "full album",
+    "audiobook",
+    "audiobooks",
+    "megalopaedia",
+    "megalopedia",
+    "discography",
+    "podcast",
+    "spoken word",
+];
+
+/// Markers of a version other than the one asked for: a remix, a bootleg, a
+/// slowed or sped-up edit. Such a hit is accepted only when the request itself
+/// carries the same marker.
+const ALTERNATE_VERSION_MARKERS: &[&str] = &[
+    "remix",
+    "bootleg",
+    "mashup",
+    "mash up",
+    "flip",
+    "vip",
+    "sped up",
+    "slowed",
+    "nightcore",
+];
+
+/// Placeholder a source uses when the hit names no artist (YouTube derives it
+/// from the channel and falls back to this). Normalised, so it compares like
+/// the empty string and the title alone decides.
+const UNKNOWN_ARTIST_PLACEHOLDER: &str = "unknown artist";
+
+/// Quality descriptors, not part of a title: the Soulseek server ANDs every
+/// word of a query, so asking for "flac 320" narrows it to nothing.
+const FORMAT_WORDS: &[&str] = &[
+    "flac", "mp3", "320", "192", "256", "128", "kbps", "24bit", "16bit", "lossless", "hires",
+    "wav", "alac", "m4a", "ogg", "aac",
+];
+
+/// Case-insensitive substring scan for one of `markers`.
+fn has_marker(text: &str, markers: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    markers.iter().any(|marker| lower.contains(marker))
+}
+
+/// Drops alternate-version markers from an already-normalised title, so a
+/// request that asks for a remix still matches the plain title.
+fn strip_alternate_markers(text: &str) -> String {
+    let mut out = text.to_string();
+    for marker in ALTERNATE_VERSION_MARKERS {
+        while let Some(pos) = out.find(marker) {
+            out.replace_range(pos..pos + marker.len(), " ");
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whole-phrase containment on already-normalised text, so `"live"` does not
+/// match inside `"delivery"`.
+fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack == needle || format!(" {haystack} ").contains(&format!(" {needle} "))
+}
+
+/// A title that credits a performer with `" by <name>"` names somebody other
+/// than the requested artist; without a parsed artist there is nothing else to
+/// compare it against.
+fn credits_another_performer(title: &str, requested_title: &str) -> bool {
+    let lower = title.to_lowercase();
+    lower.contains(" by ") && !requested_title.to_lowercase().contains(" by ")
+}
+
+/// True when a search hit can plausibly be the requested recording.
+///
+/// The candidate's artist must match the request's, and the request's title
+/// must be the candidate's title or a whole phrase inside it, so
+/// `Title (Remastered 2011)` and `Title [Official Audio]` pass while
+/// `Title (Lastfragment Remix)` does not unless the request asks for that
+/// remix. A file name without an `"Artist - "` prefix has no artist to compare:
+/// it passes on the title alone, and only when the title does not credit
+/// another performer.
+pub fn is_relevant(request: &Release, candidate: &Release) -> bool {
+    is_relevant_to(&request.artist, &request.title, candidate)
+}
+
+/// [`is_relevant`] with the request split into plain strings, for callers that
+/// hold a CSV row rather than a [`Release`].
+pub fn is_relevant_to(request_artist: &str, request_title: &str, candidate: &Release) -> bool {
+    let requested_title = norm(request_title);
+    let candidate_title = norm(&candidate.title);
+    // An empty side carries no claim to check; keep the hit rather than drop
+    // everything for a request that says nothing.
+    if requested_title.is_empty() || candidate_title.is_empty() {
+        return true;
+    }
+    if has_marker(&candidate.title, IRRELEVANT_TITLE_MARKERS) {
+        return false;
+    }
+    let wants_alternate = has_marker(request_title, ALTERNATE_VERSION_MARKERS);
+    if !wants_alternate && has_marker(&candidate.title, ALTERNATE_VERSION_MARKERS) {
+        return false;
+    }
+    // `norm` already removes bracketed version markers, but an unbracketed
+    // `Title Remix` keeps its marker; drop the marker the request asked for
+    // before comparing, so the plain candidate title still matches.
+    let title_to_match = if wants_alternate {
+        strip_alternate_markers(&requested_title)
+    } else {
+        requested_title.clone()
+    };
+    let title_matches = contains_phrase(&candidate_title, &title_to_match);
+
+    let requested_artist = norm(request_artist);
+    let candidate_artist = norm(&candidate.artist);
+    if candidate_artist.is_empty() || candidate_artist == UNKNOWN_ARTIST_PLACEHOLDER {
+        return title_matches && !credits_another_performer(&candidate.title, request_title);
+    }
+    let artist_matches = requested_artist.is_empty()
+        || candidate_artist == requested_artist
+        || contains_phrase(&candidate_artist, &requested_artist);
+    artist_matches && title_matches
+}
+
+/// True when every word of a free-text query appears in the hit's artist or
+/// title.
+///
+/// [`is_relevant_to`] needs a request split into artist and title, but
+/// [`Source::search`] receives a search box: the query is
+/// `"daft punk get lucky"` while the file name carries
+/// `"Daft Punk - Get Lucky.flac"`. A whole-phrase check would drop that hit, so
+/// the words are matched one at a time, with case and punctuation normalised by
+/// [`norm`]. A query with no words at all keeps every hit.
+pub fn matches_query(query: &str, candidate: &Release) -> bool {
+    let haystack = norm(&format!("{} {}", candidate.artist, candidate.title));
+    let words: Vec<String> = query.split_whitespace().map(norm).collect();
+    let words: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !w.is_empty() && !FORMAT_WORDS.contains(w))
+        .collect();
+    words.iter().all(|word| contains_phrase(&haystack, word))
+}
+
+/// Drops quality descriptors from a free-text query, since the server ANDs
+/// every word; a query made only of them comes back empty for the caller to
+/// reject.
+pub fn strip_format_words(q: &str) -> String {
+    let kept: Vec<&str> = q
+        .split_whitespace()
+        .filter(|word| !FORMAT_WORDS.contains(&norm(word).as_str()))
+        .collect();
+    kept.join(" ")
 }
 
 /// Last path component of a remote Soulseek path, both separators handled.
@@ -554,7 +713,11 @@ fn search_streaming(
         || client.get_search_results_count(query),
         || peers_from_results(&client.get_search_results(query)),
         |snapshot| {
-            let releases: Vec<Release> = snapshot.iter().map(release_from_peer).collect();
+            let releases: Vec<Release> = snapshot
+                .iter()
+                .map(release_from_peer)
+                .filter(|release| matches_query(query, release))
+                .collect();
             observer.on_partial(&group_releases(releases, 0.0));
         },
         Instant::now,
@@ -573,12 +736,22 @@ fn search_streaming(
         Err(_) => anyhow::bail!("soulseek search thread panicked"),
     }
 
-    Ok(peers_from_results(&client.get_search_results(query)))
+    Ok(peers_from_results(&client.get_search_results(query))
+        .into_iter()
+        .filter(|peer| matches_query(query, &release_from_peer(peer)))
+        .collect())
 }
 
 /// Maps one search hit onto the pipeline's [`Release`].
+///
+/// A Soulseek search response carries no artist or title attributes, only the
+/// remote file name, so both fields are parsed from its last component: a
+/// directory such as `Music\\` must not end up inside the artist. The two
+/// fields are always returned together, with an empty artist when the name has
+/// no `"Artist - "` prefix.
 pub fn release_from_peer(peer: &PeerCandidate) -> Release {
-    let (artist, title) = release_from_filename(&peer.filename);
+    let basename = remote_basename(&peer.filename);
+    let (artist, title) = release_from_filename(basename);
     Release {
         title,
         artist: artist.unwrap_or_default(),
@@ -683,8 +856,17 @@ impl Source for SoulseekSource {
         if query.is_empty() {
             anyhow::bail!("пустой поисковый запрос");
         }
-        let peers = self.search_blocking(query)?;
-        Ok(peers.iter().map(release_from_peer).collect())
+        // One canonical string, so the wire registration and the filter agree.
+        let query = strip_format_words(query);
+        if query.is_empty() {
+            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+        }
+        let peers = self.search_blocking(&query)?;
+        Ok(peers
+            .iter()
+            .map(release_from_peer)
+            .filter(|release| matches_query(&query, release))
+            .collect())
     }
 
     /// Live search: the partial snapshots are the whole point, so this one
@@ -704,7 +886,12 @@ impl Source for SoulseekSource {
         if query.is_empty() {
             anyhow::bail!("пустой поисковый запрос");
         }
-        let peers = self.search_stream_blocking(query, observer)?;
+        // One canonical string, so the wire registration and the filter agree.
+        let query = strip_format_words(query);
+        if query.is_empty() {
+            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+        }
+        let peers = self.search_stream_blocking(&query, observer)?;
         Ok(peers.iter().map(release_from_peer).collect())
     }
 
@@ -720,7 +907,14 @@ impl Source for SoulseekSource {
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
         let query = format!("{} {}", release.artist, release.title);
         let peers = self.search_blocking(query.trim())?;
-        Ok(rank_peers(&peers)
+        // A Soulseek search is a fuzzy text match: every peer that shared a
+        // word can answer, so the result set is filtered down to hits that
+        // actually name the requested artist and title before ranking.
+        let ranked: Vec<PeerCandidate> = rank_peers(&peers)
+            .into_iter()
+            .filter(|peer| is_relevant(release, &release_from_peer(peer)))
+            .collect();
+        Ok(ranked
             .iter()
             .map(|peer| into_candidate(peer, release))
             .collect())
