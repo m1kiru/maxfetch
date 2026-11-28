@@ -320,12 +320,18 @@ impl Pipeline {
             // reset before the source starts pushing progress.
             sink.on_attempt(candidate.source);
 
-            if let Err(err) = source.download(candidate, &tmp_path, sink).await {
-                rejected = true;
-                reason = Some(format!("download failed: {err:#}"));
-                discard(&tmp_path).await;
-                continue;
-            }
+            // Sources that remux on the way in (YouTube) hand back a claim
+            // measured from the finished file; everyone else keeps the claim
+            // their candidate carried.
+            let claim = match source.download_measured(candidate, &tmp_path, sink).await {
+                Ok(measured) => measured.unwrap_or_else(|| candidate.quality.clone()),
+                Err(err) => {
+                    rejected = true;
+                    reason = Some(format!("download failed: {err:#}"));
+                    discard(&tmp_path).await;
+                    continue;
+                }
+            };
 
             let probe_input = tmp_path.clone();
             let probed = tokio::task::spawn_blocking(move || probe(&probe_input))
@@ -351,21 +357,22 @@ impl Pipeline {
             last_probe = Some(probed.clone());
 
             // `is_worse_than_claim` compares the honest measurement against the
-            // claim the source made, tolerating the rounding lossy encoders do.
-            if is_worse_than_claim(&measured, &candidate.quality) {
+            // claim that describes the same file, tolerating only the rounding
+            // both sides do when a bitrate is turned into whole kbps.
+            if is_worse_than_claim(&measured, &claim) {
                 rejected = true;
-                reason = Some(if candidate.quality.lossless {
+                reason = Some(if claim.lossless {
                     format!(
                         "claimed {} bit / {} Hz, measured {} bit / {} Hz",
-                        show(candidate.quality.bit_depth),
-                        show(candidate.quality.sample_rate),
+                        show(claim.bit_depth),
+                        show(claim.sample_rate),
                         show(measured.bit_depth),
                         show(measured.sample_rate),
                     )
                 } else {
                     format!(
                         "claimed {} kbps, measured {} kbps",
-                        show(candidate.quality.bitrate_kbps),
+                        show(claim.bitrate_kbps),
                         show(measured.bitrate_kbps),
                     )
                 });

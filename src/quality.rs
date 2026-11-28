@@ -3,11 +3,13 @@ use std::cmp::Ordering;
 use crate::model::{Candidate, Quality};
 
 /// How far below a lossy claim a measured bitrate may sit before the download
-/// is treated as a lie. The claim describes the source container while the
-/// measured value comes from the remuxed file, and the muxing overhead that
-/// separates them is absolute rather than proportional, so a fixed slack covers
-/// the whole class of remuxing sources.
-pub const BITRATE_TOLERANCE_KBPS: u32 = 3;
+/// is treated as a lie.
+///
+/// A source that measures its own output reports the bitrate of the file on
+/// disk, so the claim and the measurement are two probes of the same bytes and
+/// only whole-kbps rounding separates them. A source that still claims from
+/// metadata is rounded the same way. One kbps covers both.
+pub const BITRATE_TOLERANCE_KBPS: u32 = 1;
 
 pub fn compare_quality(a: &Candidate, b: &Candidate) -> Ordering {
     match (a.quality.lossless, b.quality.lossless) {
@@ -38,9 +40,9 @@ fn cmp_opt_desc<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
 /// A lossy download never satisfies a lossless claim, while lossless audio always
 /// beats a lossy claim. Within one family only a real downgrade counts: lossless
 /// compares bit depth and sample rate exactly, lossy compares bitrate with
-/// [`BITRATE_TOLERANCE_KBPS`] of slack for container overhead between the claim
-/// and the remuxed measurement. A field missing on either side is unknown
-/// rather than worse, so it never rejects a download on its own.
+/// [`BITRATE_TOLERANCE_KBPS`] of slack for the rounding both sides do. A field
+/// missing on either side is unknown rather than worse, so it never rejects a
+/// download on its own.
 pub fn is_worse_than_claim(measured: &Quality, claimed: &Quality) -> bool {
     match (measured.lossless, claimed.lossless) {
         (false, true) => true,
@@ -89,25 +91,24 @@ mod tests {
     }
 
     #[test]
-    fn container_overhead_below_the_claim_is_not_worse() {
-        // The WebM claim sits ~1.8 kbps above the remuxed Ogg measurement;
-        // that gap is container overhead, not a downgrade.
-        assert!(!is_worse_than_claim(&lossy(Some(129)), &lossy(Some(131))));
-    }
-
-    #[test]
     fn a_genuine_downgrade_is_still_worse() {
         assert!(is_worse_than_claim(&lossy(Some(128)), &lossy(Some(320))));
     }
 
     #[test]
-    fn three_kbps_below_the_claim_is_not_worse() {
-        assert!(!is_worse_than_claim(&lossy(Some(130)), &lossy(Some(133))));
+    fn one_kbps_below_the_claim_is_not_worse() {
+        assert!(!is_worse_than_claim(&lossy(Some(132)), &lossy(Some(133))));
     }
 
     #[test]
-    fn four_kbps_below_the_claim_is_worse() {
-        assert!(is_worse_than_claim(&lossy(Some(129)), &lossy(Some(133))));
+    fn two_kbps_below_the_claim_is_worse() {
+        assert!(is_worse_than_claim(&lossy(Some(131)), &lossy(Some(133))));
+    }
+
+    #[test]
+    fn a_measured_claim_never_contradicts_its_own_probe() {
+        let measured = lossy(Some(129));
+        assert!(!is_worse_than_claim(&measured, &measured));
     }
 }
 

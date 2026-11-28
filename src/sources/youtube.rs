@@ -3,11 +3,13 @@
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 
 use crate::config::{DownloadConfig, MediaConfig, YoutubeConfig};
 use crate::fetch::ProgressSink;
-use crate::model::{Candidate, Locator, Release, SourceId};
+use crate::model::{Candidate, Locator, Quality, Release, SourceId};
+use crate::probe::probe;
 use crate::sources::{AuthState, Capabilities, Query, Source};
 use crate::youtube::{
     YoutubeTrackMeta, YoutubeVideo, bestaudio_quality, download_audio, finalize, is_playlist_url,
@@ -209,6 +211,33 @@ impl Source for YoutubeSource {
         // timeout behind "скачивание с YouTube не удалось".
         result.map_err(|err| anyhow::anyhow!("скачивание с YouTube не удалось: {url}: {err:#}"))?;
         Ok(())
+    }
+
+    /// Re-probes the remuxed file so the claim describes what is on disk.
+    ///
+    /// `finalize` only deletes the downloaded WebM, so `dest` still holds the
+    /// finished audio. The bitrate `yt-dlp` reported describes the source
+    /// container and sits above the remuxed file by its muxing overhead; reading
+    /// it back from `dest` removes that systematic gap. A probe failure leaves
+    /// the candidate's claim in place rather than inventing one.
+    async fn download_measured(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<Option<Quality>> {
+        self.download(candidate, dest, sink).await?;
+        let probe_input = dest.to_path_buf();
+        let probed = tokio::task::spawn_blocking(move || probe(&probe_input))
+            .await
+            .context("probing the finished youtube file")?;
+        Ok(probed.ok().map(|probed| Quality {
+            lossless: probed.container.is_lossless(),
+            container: probed.container,
+            bit_depth: probed.bit_depth,
+            sample_rate: probed.sample_rate,
+            bitrate_kbps: probed.bitrate_kbps,
+        }))
     }
 }
 

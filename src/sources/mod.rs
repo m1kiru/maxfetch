@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use crate::config::{Config, Credentials};
 use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
-use crate::model::{Candidate, Release, SourceId};
+use crate::model::{Candidate, Quality, Release, SourceId};
 
 use bandcamp::BandcampSource;
 use qobuz::HttpQobuzClient;
@@ -177,6 +177,22 @@ pub trait Source: Send + Sync {
         dest: &Path,
         sink: &dyn ProgressSink,
     ) -> anyhow::Result<()>;
+
+    /// Downloads `candidate` into `dest` and reports the quality measured from
+    /// the bytes on disk, when the source can measure them.
+    ///
+    /// `Some(quality)` describes the file that was just written, so the
+    /// pipeline compares a probe against a probe. `None` means the claim in
+    /// `candidate.quality` stands.
+    async fn download_measured(
+        &self,
+        candidate: &Candidate,
+        dest: &Path,
+        sink: &dyn ProgressSink,
+    ) -> anyhow::Result<Option<Quality>> {
+        self.download(candidate, dest, sink).await?;
+        Ok(None)
+    }
 }
 
 /// Returns every source compiled into this build.
