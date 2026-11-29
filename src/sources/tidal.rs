@@ -56,17 +56,17 @@ pub fn quality_for_level(level: u8, has_hifi: bool) -> Quality {
     }
 }
 
-/// The best level present in `available` the account can actually play.
+/// The best level in `available` that the subscription actually delivers.
 ///
 /// A HiFi account gets the highest level the track advertises. Without HiFi
-/// the provider serves at most CD, so hi-res levels are skipped instead of
-/// being requested and silently truncated: the candidate must not advertise
-/// a tier the subscription never delivers.
+/// the provider serves at most CD, so every level is capped at
+/// [`QUALITY_LOSSLESS`]: a hi-res-only track is still requested at CD instead
+/// of being reported as a tier the subscription never delivers.
 pub fn pick_level(available: &[u8], has_hifi: bool) -> Option<u8> {
     available
         .iter()
         .copied()
-        .filter(|level| has_hifi || *level <= QUALITY_LOSSLESS)
+        .map(|level| if has_hifi { level } else { level.min(QUALITY_LOSSLESS) })
         .max()
 }
 
@@ -77,6 +77,19 @@ pub fn detail_for_level(level: u8, has_hifi: bool) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The downgrade note for a track, keyed by the widest level it advertises.
+///
+/// The note is about the subscription, not about the request: a non-HiFi
+/// account asks for CD ([`pick_level`] caps there), yet the track does offer
+/// hi-res, so the user still gets told why it is not served.
+pub fn detail_for_track(advertised: &[u8], has_hifi: bool) -> Option<String> {
+    advertised
+        .iter()
+        .copied()
+        .max()
+        .and_then(|level| detail_for_level(level, has_hifi))
 }
 
 /// Percent-encodes a value for a query string or an urlencoded form body.
@@ -438,7 +451,7 @@ impl Source for TidalSource {
         let Some(level) = pick_level(&levels, self.has_hifi) else {
             return Ok(Vec::new());
         };
-        if let Some(note) = detail_for_level(level, self.has_hifi) {
+        if let Some(note) = detail_for_track(&levels, self.has_hifi) {
             tracing::info!(track = %track.id, note = %note, "tidal: serving a downgraded tier");
         }
         Ok(vec![Candidate {

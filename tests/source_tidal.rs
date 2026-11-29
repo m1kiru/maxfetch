@@ -1,5 +1,7 @@
 use maxfetch::model::Container;
-use maxfetch::sources::tidal::{TidalSource, detail_for_level, pick_level, quality_for_level};
+use maxfetch::sources::tidal::{
+    TidalSource, detail_for_level, detail_for_track, pick_level, quality_for_level,
+};
 use maxfetch::sources::{AuthState, Source};
 
 #[test]
@@ -62,6 +64,28 @@ fn pick_level_without_hifi_stops_at_lossless() {
     assert_eq!(pick_level(&[0, 1, 2, 3], false), Some(2));
     assert_eq!(pick_level(&[0, 1], false), Some(1));
     assert_eq!(pick_level(&[], false), None);
+    // A hi-res-only track is still playable: the cap happens per level, so the
+    // request goes to CD instead of the list being filtered to nothing.
+    assert_eq!(pick_level(&[3], false), Some(2));
+}
+
+#[test]
+fn the_downgrade_note_survives_the_tier_cap() {
+    let advertised = [0u8, 1, 2, 3];
+    assert_eq!(pick_level(&advertised, false), Some(2));
+    assert_eq!(
+        detail_for_track(&advertised, false).as_deref(),
+        Some("подписка HiFi не активна, отдано CD-качество")
+    );
+    assert_eq!(
+        detail_for_track(&[3], false).as_deref(),
+        Some("подписка HiFi не активна, отдано CD-качество")
+    );
+    // A track that tops out at CD needs no note, and a HiFi account is never
+    // told about a downgrade.
+    assert_eq!(detail_for_track(&[0, 1, 2], false), None);
+    assert_eq!(detail_for_track(&advertised, true), None);
+    assert_eq!(detail_for_track(&[], false), None);
 }
 
 #[test]

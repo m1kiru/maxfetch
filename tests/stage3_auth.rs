@@ -72,6 +72,18 @@ async fn tidal_login_accepts_the_russian_yes() {
 }
 
 #[tokio::test]
+async fn tidal_login_accepts_the_capital_russian_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut creds = Credentials::default();
+    login_with("tidal", &mut creds, options(&dir, &["cid", "secret", "Д"]))
+        .await
+        .unwrap();
+
+    assert!(creds.tidal.expect("the tidal section must be written").hifi);
+    assert!(written(&dir).contains("hifi = true"));
+}
+
+#[tokio::test]
 async fn an_empty_tidal_pair_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut creds = Credentials::default();
