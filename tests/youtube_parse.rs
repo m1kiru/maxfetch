@@ -113,7 +113,14 @@ async fn a_missing_binary_is_an_error_not_a_panic() {
             .unwrap()
             .contains("yt-dlp")
     );
-    assert!(binary_status("/bin/sh").is_none());
+    // A file that exists but cannot be executed can never answer `--version`,
+    // unlike `/bin/sh`: bash accepts the flag, dash rejects it, so probing a
+    // shell would make this assertion depend on the distro.
+    let dir = tempfile::tempdir().unwrap();
+    let not_executable = dir.path().join("not-a-binary");
+    std::fs::write(&not_executable, b"").unwrap();
+    let status = binary_status(not_executable.to_str().unwrap()).unwrap();
+    assert!(status.contains("not-a-binary"), "status was: {status}");
 }
 
 #[test]
