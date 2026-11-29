@@ -9,6 +9,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Debuginfo is most of the build directory; dozens of test binaries do not fit
+  # in a runner's ~14 GB of disk with it on.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   test:
@@ -37,8 +40,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      # Lib and bin only; the test step compiles the test binaries itself.
       - name: Build
-        run: cargo build --locked --all-targets
+        run: cargo build --locked
 
       - name: Test
         run: RUST_TEST_THREADS=1 cargo test --locked
