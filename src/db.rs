@@ -94,8 +94,9 @@ impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating parent directories for {}", path.display()))?;
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("creating parent directories for {}", path.display())
+                })?;
             }
         }
         let conn = Connection::open(path)
@@ -143,7 +144,8 @@ impl Db {
             .context("starting IMMEDIATE transaction")
     }
 
-    fn prepare(&self) -> Result<()> {        self.conn
+    fn prepare(&self) -> Result<()> {
+        self.conn
             .pragma_update(None, "foreign_keys", true)
             .context("enabling foreign_keys")?;
         // `PRAGMA journal_mode` returns a row, so it cannot go through `pragma_update`.
@@ -156,8 +158,9 @@ impl Db {
 
     /// Create the schema (or upgrade it in place) and record the schema version.
     pub fn migrate(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS tracks (
                id            INTEGER PRIMARY KEY,
                isrc          TEXT,
@@ -199,8 +202,8 @@ impl Db {
                ended_at   TEXT
              );
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        )
-        .context("creating schema")?;
+            )
+            .context("creating schema")?;
 
         // In-place upgrade: an older `releases` table has no `expires_at` column.
         if !self.releases_has_expires_at()? {
@@ -214,12 +217,17 @@ impl Db {
 
         let recorded: Option<i64> = self
             .conn
-            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| row.get(0))
+            .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
+                row.get(0)
+            })
             .optional()
             .context("reading schema version")?;
         if recorded.is_none() {
             self.conn
-                .execute("INSERT INTO schema_version (version) VALUES (?1)", params![SCHEMA_VERSION])
+                .execute(
+                    "INSERT INTO schema_version (version) VALUES (?1)",
+                    params![SCHEMA_VERSION],
+                )
                 .context("recording schema version")?;
         }
         Ok(())
@@ -273,7 +281,10 @@ impl Db {
     }
 
     pub fn find_by_isrc(&self, isrc: &str) -> Result<Vec<TrackRecord>> {
-        self.query_tracks(&format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE isrc = ?1"), params![isrc])
+        self.query_tracks(
+            &format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE isrc = ?1"),
+            params![isrc],
+        )
     }
 
     pub fn find_by_match_key(&self, key: &str) -> Result<Vec<TrackRecord>> {
@@ -371,7 +382,10 @@ impl Db {
         // Проигравшие, ссылавшиеся на удаляемый трек, становятся каноническими
         // вместо падения на нарушении внешнего ключа.
         self.conn
-            .execute("UPDATE tracks SET duplicate_of = NULL WHERE duplicate_of = ?1", params![id])
+            .execute(
+                "UPDATE tracks SET duplicate_of = NULL WHERE duplicate_of = ?1",
+                params![id],
+            )
             .context("clearing duplicate_of references")?;
         self.conn
             .execute("DELETE FROM tracks WHERE id = ?1", params![id])
@@ -412,7 +426,14 @@ impl Db {
                    payload = excluded.payload, \
                    fetched_at = excluded.fetched_at, \
                    expires_at = excluded.expires_at",
-                params![key, key, release.source.as_str(), payload, fetched_at, expires_at],
+                params![
+                    key,
+                    key,
+                    release.source.as_str(),
+                    payload,
+                    fetched_at,
+                    expires_at
+                ],
             )
             .context("upserting release")?;
         Ok(())
@@ -422,11 +443,17 @@ impl Db {
     pub fn get_release(&self, key: &str) -> Result<Option<Release>> {
         let payload: Option<String> = self
             .conn
-            .query_row("SELECT payload FROM releases WHERE key = ?1", params![key], |row| row.get(0))
+            .query_row(
+                "SELECT payload FROM releases WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
             .optional()
             .context("reading cached release")?;
         match payload {
-            Some(json) => Ok(Some(serde_json::from_str(&json).context("deserializing release")?)),
+            Some(json) => Ok(Some(
+                serde_json::from_str(&json).context("deserializing release")?,
+            )),
             None => Ok(None),
         }
     }
@@ -435,7 +462,11 @@ impl Db {
     pub fn release_is_fresh(&self, key: &str) -> Result<bool> {
         let expires_at: Option<String> = self
             .conn
-            .query_row("SELECT expires_at FROM releases WHERE key = ?1", params![key], |row| row.get(0))
+            .query_row(
+                "SELECT expires_at FROM releases WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
             .optional()
             .context("reading release expiry")?;
         Ok(match expires_at {

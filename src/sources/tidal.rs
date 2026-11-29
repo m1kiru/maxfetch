@@ -66,7 +66,13 @@ pub fn pick_level(available: &[u8], has_hifi: bool) -> Option<u8> {
     available
         .iter()
         .copied()
-        .map(|level| if has_hifi { level } else { level.min(QUALITY_LOSSLESS) })
+        .map(|level| {
+            if has_hifi {
+                level
+            } else {
+                level.min(QUALITY_LOSSLESS)
+            }
+        })
         .max()
 }
 

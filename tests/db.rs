@@ -27,7 +27,9 @@ fn record(path: &str, isrc: Option<&str>, key: &str) -> TrackRecord {
 #[test]
 fn insert_and_read_back() {
     let db = Db::open_in_memory().unwrap();
-    let id = db.insert_track(&record("/m/a.flac", Some("FR1"), "a|t|ram")).unwrap();
+    let id = db
+        .insert_track(&record("/m/a.flac", Some("FR1"), "a|t|ram"))
+        .unwrap();
     assert!(id > 0);
     let found = db.find_by_isrc("FR1").unwrap();
     assert_eq!(found.len(), 1);
@@ -38,15 +40,21 @@ fn insert_and_read_back() {
 fn duplicate_path_is_rejected() {
     let db = Db::open_in_memory().unwrap();
     db.insert_track(&record("/m/a.flac", None, "k")).unwrap();
-    let err = db.insert_track(&record("/m/a.flac", None, "k")).unwrap_err();
+    let err = db
+        .insert_track(&record("/m/a.flac", None, "k"))
+        .unwrap_err();
     assert!(format!("{err}").to_lowercase().contains("unique"));
 }
 
 #[test]
 fn duplicate_group_reports_winner_and_loser() {
     let db = Db::open_in_memory().unwrap();
-    let a = db.insert_track(&record("/m/a.flac", Some("FR1"), "k")).unwrap();
-    let b = db.insert_track(&record("/m/b.flac", Some("FR1"), "k")).unwrap();
+    let a = db
+        .insert_track(&record("/m/a.flac", Some("FR1"), "k"))
+        .unwrap();
+    let b = db
+        .insert_track(&record("/m/b.flac", Some("FR1"), "k"))
+        .unwrap();
     db.set_duplicate_of(b, a).unwrap();
     let groups = db.duplicate_groups().unwrap();
     assert_eq!(groups.len(), 1);
@@ -58,7 +66,9 @@ fn duplicate_group_reports_winner_and_loser() {
 #[test]
 fn delete_track_removes_only_the_row() {
     let db = Db::open_in_memory().unwrap();
-    let a = db.insert_track(&record("/m/a.flac", Some("FR1"), "k")).unwrap();
+    let a = db
+        .insert_track(&record("/m/a.flac", Some("FR1"), "k"))
+        .unwrap();
     db.delete_track(a).unwrap();
     assert!(db.all_tracks().unwrap().is_empty());
 }
@@ -75,7 +85,9 @@ fn conflict_is_true_when_any_loser_matches_winner_quality() {
     let db = Db::open_in_memory().unwrap();
     let winner = db.insert_track(&lossy24("/m/win.flac")).unwrap();
     // Проигравший 1: хуже по качеству (16-bit).
-    let worse = db.insert_track(&record("/m/16.flac", Some("FR1"), "k")).unwrap();
+    let worse = db
+        .insert_track(&record("/m/16.flac", Some("FR1"), "k"))
+        .unwrap();
     // Проигравший 2: неотличим от победителя (24-bit).
     let equal = db.insert_track(&lossy24("/m/24.flac")).unwrap();
     db.set_duplicate_of(worse, winner).unwrap();
@@ -94,7 +106,9 @@ fn conflict_is_true_when_any_loser_matches_winner_quality() {
 fn conflict_is_false_when_all_losers_are_worse() {
     let db = Db::open_in_memory().unwrap();
     let winner = db.insert_track(&lossy24("/m/win.flac")).unwrap();
-    let worse = db.insert_track(&record("/m/16.flac", Some("FR1"), "k")).unwrap();
+    let worse = db
+        .insert_track(&record("/m/16.flac", Some("FR1"), "k"))
+        .unwrap();
     db.set_duplicate_of(worse, winner).unwrap();
 
     let groups = db.duplicate_groups().unwrap();
@@ -106,21 +120,30 @@ fn conflict_is_false_when_all_losers_are_worse() {
 fn indistinguishable_losers_lists_only_matching_quality() {
     let db = Db::open_in_memory().unwrap();
     let winner = db.insert_track(&lossy24("/m/win.flac")).unwrap();
-    let worse = db.insert_track(&record("/m/16.flac", Some("FR1"), "k")).unwrap();
+    let worse = db
+        .insert_track(&record("/m/16.flac", Some("FR1"), "k"))
+        .unwrap();
     let equal = db.insert_track(&lossy24("/m/24.flac")).unwrap();
     db.set_duplicate_of(worse, winner).unwrap();
     db.set_duplicate_of(equal, winner).unwrap();
 
     let groups = db.duplicate_groups().unwrap();
-    let matched: Vec<i64> = groups[0].indistinguishable_losers().iter().map(|t| t.id).collect();
+    let matched: Vec<i64> = groups[0]
+        .indistinguishable_losers()
+        .iter()
+        .map(|t| t.id)
+        .collect();
     assert_eq!(matched, vec![equal], "только совпавший по качеству файл");
 }
 
 #[test]
 fn delete_track_with_download_row_nulls_the_reference() {
     let db = Db::open_in_memory().unwrap();
-    let a = db.insert_track(&record("/m/a.flac", Some("FR1"), "k")).unwrap();
-    db.log_download(SourceId::Soulseek, Some(a), "completed", None).unwrap();
+    let a = db
+        .insert_track(&record("/m/a.flac", Some("FR1"), "k"))
+        .unwrap();
+    db.log_download(SourceId::Soulseek, Some(a), "completed", None)
+        .unwrap();
 
     db.delete_track(a).unwrap();
 
@@ -136,7 +159,9 @@ fn delete_track_with_download_row_nulls_the_reference() {
 fn delete_track_clears_duplicate_of_on_losers() {
     let db = Db::open_in_memory().unwrap();
     let winner = db.insert_track(&lossy24("/m/win.flac")).unwrap();
-    let loser = db.insert_track(&record("/m/16.flac", Some("FR1"), "k")).unwrap();
+    let loser = db
+        .insert_track(&record("/m/16.flac", Some("FR1"), "k"))
+        .unwrap();
     db.set_duplicate_of(loser, winner).unwrap();
 
     db.delete_track(winner).unwrap();
@@ -144,7 +169,10 @@ fn delete_track_clears_duplicate_of_on_losers() {
     let remaining = db.all_tracks().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, loser);
-    assert_eq!(remaining[0].duplicate_of, None, "проигравший становится каноническим");
+    assert_eq!(
+        remaining[0].duplicate_of, None,
+        "проигравший становится каноническим"
+    );
 }
 
 #[test]
@@ -164,7 +192,10 @@ fn transaction_is_atomic_when_rolled_back() {
         }
         // Drop без commit = откат.
     }
-    assert!(db.all_tracks().unwrap().is_empty(), "откат должен убрать оба трека");
+    assert!(
+        db.all_tracks().unwrap().is_empty(),
+        "откат должен убрать оба трека"
+    );
 }
 
 #[test]

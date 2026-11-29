@@ -42,7 +42,9 @@ fn leading_and_trailing_dots_and_spaces_are_trimmed() {
 
 #[test]
 fn windows_reserved_names_get_a_suffix() {
-    for name in ["CON", "con", "Prn", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9"] {
+    for name in [
+        "CON", "con", "Prn", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9",
+    ] {
         assert_eq!(sanitize_component(name), format!("{name}_"));
     }
     assert_eq!(sanitize_component("COM0"), "COM0");
@@ -52,7 +54,10 @@ fn windows_reserved_names_get_a_suffix() {
 #[test]
 fn whitespace_is_collapsed() {
     assert_eq!(sanitize_component("a   b\t\tc\n d"), "a b c d");
-    assert_eq!(sanitize_component("   lead   and   trail   "), "lead and trail");
+    assert_eq!(
+        sanitize_component("   lead   and   trail   "),
+        "lead and trail"
+    );
 }
 
 #[test]
@@ -68,11 +73,17 @@ fn relative_path_uses_artist_album_track_title() {
 fn missing_album_falls_back_to_singles() {
     let mut r = release();
     r.album = None;
-    assert_eq!(relative_path(&r, "opus"), "Daft Punk/Singles/08 Get Lucky.opus");
+    assert_eq!(
+        relative_path(&r, "opus"),
+        "Daft Punk/Singles/08 Get Lucky.opus"
+    );
 
     let mut r2 = release();
     r2.album = None;
     r2.track_no = None;
     let joined: PathBuf = absolute_path(Path::new("/music"), &r2, "mp3");
-    assert_eq!(joined, Path::new("/music/Daft Punk/Singles/01 Get Lucky.mp3"));
+    assert_eq!(
+        joined,
+        Path::new("/music/Daft Punk/Singles/01 Get Lucky.mp3")
+    );
 }

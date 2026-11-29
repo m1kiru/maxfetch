@@ -14,8 +14,8 @@ use maxfetch::fetch::NoopSink;
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::probe::probe;
 use maxfetch::quality::is_worse_than_claim;
-use maxfetch::sources::youtube::YoutubeSource;
 use maxfetch::sources::Source;
+use maxfetch::sources::youtube::YoutubeSource;
 
 /// A 30 second Opus-in-WebM file, the shape `yt-dlp` hands over. Long enough
 /// that container overhead is a small part of the file size.

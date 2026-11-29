@@ -872,7 +872,10 @@ async fn download_groups(
         *failed += 1;
         let reason = "ни один результат поиска не совпал с запрошенным артистом и треком";
         if session.mode.ndjson {
-            session.event("failed", format!("{} — {}: {reason}", row.artist, row.title))?;
+            session.event(
+                "failed",
+                format!("{} — {}: {reason}", row.artist, row.title),
+            )?;
         } else {
             session.human(&format!(
                 "пропущено: {} — {} ({reason})",

@@ -8,7 +8,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Mutex, MutexGuard};
 
-use maxfetch::auth::{auth_status, login, login_with, save_credentials, LoginOptions};
+use maxfetch::auth::{LoginOptions, auth_status, login, login_with, save_credentials};
 use maxfetch::config::{self, Credentials, SoulseekCredentials};
 use maxfetch::model::SourceId;
 use maxfetch::sources::AuthState;

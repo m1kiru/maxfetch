@@ -4,7 +4,8 @@ use maxfetch::tags::{TagMeta, lossy_comment, read_tags, write_tags};
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe/sine_44100_s16.flac");
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe/sine_44100_s16.flac");
     let dst = std::env::temp_dir().join(format!(
         "maxfetch_tags_{}_{}.flac",
         std::process::id(),
@@ -77,7 +78,10 @@ fn lossy_files_get_the_honest_marker() {
     let comment = read_tags(&path).unwrap().quality_comment;
     assert!(comment.contains("source=lossy"), "comment was: {comment}");
     assert!(comment.contains("container=opus"), "comment was: {comment}");
-    assert!(comment.contains("source_id=youtube"), "comment was: {comment}");
+    assert!(
+        comment.contains("source_id=youtube"),
+        "comment was: {comment}"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

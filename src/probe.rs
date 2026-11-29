@@ -74,10 +74,12 @@ pub fn probe(path: &Path) -> Result<ProbeResult> {
 /// Picks the default audio track, falling back to the first audio track available.
 fn audio_track(format: &dyn FormatReader) -> Option<&Track> {
     format.default_track(TrackType::Audio).or_else(|| {
-        format
-            .tracks()
-            .iter()
-            .find(|t| t.codec_params.as_ref().and_then(CodecParameters::audio).is_some())
+        format.tracks().iter().find(|t| {
+            t.codec_params
+                .as_ref()
+                .and_then(CodecParameters::audio)
+                .is_some()
+        })
     })
 }
 
@@ -121,7 +123,10 @@ fn bitrate_kbps_of(size_bytes: u64, duration_sec: f64) -> Option<u32> {
 /// which is how `TimeBase::calc_duration` converts as well.
 fn duration_sec(format: &dyn FormatReader, track: &Track) -> Option<f64> {
     let media_info = format.media_info();
-    let ticks = track.duration.map(|d| d.get()).or(media_info.duration.map(|d| d.get()))?;
+    let ticks = track
+        .duration
+        .map(|d| d.get())
+        .or(media_info.duration.map(|d| d.get()))?;
     let time_base = track.time_base.or(media_info.time_base)?;
     Some(ticks as f64 * time_base.numer.get() as f64 / time_base.denom.get() as f64)
 }

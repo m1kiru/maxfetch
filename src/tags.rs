@@ -157,7 +157,9 @@ pub fn read_tags(path: &Path) -> Result<TagMeta> {
     let tag = tag_type_opt(&file, tag_type);
 
     let string_of = |key: ItemKey| -> String {
-        tag.and_then(|t| t.get_string(key)).unwrap_or("").to_string()
+        tag.and_then(|t| t.get_string(key))
+            .unwrap_or("")
+            .to_string()
     };
     let option_of = |key: ItemKey| -> Option<String> {
         tag.and_then(|t| t.get_string(key)).map(str::to_string)

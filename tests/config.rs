@@ -1,8 +1,8 @@
+use maxfetch::config::{Config, Credentials};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use maxfetch::config::{Config, Credentials};
 
 /// Serialises all environment mutation: the process environment is global,
 /// so tests that set/remove XDG variables must never run concurrently.
@@ -110,10 +110,7 @@ fn path_helpers_follow_xdg_config_home() {
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &fake);
     }
-    assert_eq!(
-        maxfetch::config::config_dir(),
-        fake.join("maxfetch")
-    );
+    assert_eq!(maxfetch::config::config_dir(), fake.join("maxfetch"));
     assert_eq!(
         maxfetch::config::credentials_path(),
         fake.join("maxfetch").join("credentials.toml")

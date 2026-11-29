@@ -859,7 +859,9 @@ impl Source for SoulseekSource {
         // One canonical string, so the wire registration and the filter agree.
         let query = strip_format_words(query);
         if query.is_empty() {
-            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+            anyhow::bail!(
+                "запрос состоит только из форматных слов, укажите исполнителя или название"
+            );
         }
         let peers = self.search_blocking(&query)?;
         Ok(peers
@@ -889,7 +891,9 @@ impl Source for SoulseekSource {
         // One canonical string, so the wire registration and the filter agree.
         let query = strip_format_words(query);
         if query.is_empty() {
-            anyhow::bail!("запрос состоит только из форматных слов, укажите исполнителя или название");
+            anyhow::bail!(
+                "запрос состоит только из форматных слов, укажите исполнителя или название"
+            );
         }
         let peers = self.search_stream_blocking(&query, observer)?;
         Ok(peers.iter().map(release_from_peer).collect())
