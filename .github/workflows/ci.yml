@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - "feature/**"
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, build, test, clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # aws-lc-sys (pulled in through librqbit's rustls) needs a C toolchain and
+      # CMake. Both are preinstalled on ubuntu-latest; the media tests also shell
+      # out to ffmpeg, which is not.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Build
+        run: cargo build --locked --all-targets
+
+      - name: Test
+        run: RUST_TEST_THREADS=1 cargo test --locked
+
+      # No `-D warnings`: the baseline is not clean yet.
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
