@@ -96,11 +96,11 @@ async fn sources_check_lists_the_three_sources_in_russian() {
 #[tokio::test]
 async fn auth_login_stays_a_stub_for_the_stage_one_sources() {
     let mut creds = Credentials::default();
-    // Spotify left this list in Stage 2: it has a real PKCE flow now.
-    for source in ["soulseek", "youtube"] {
-        let err = login(source, &mut creds).await.unwrap_err();
-        assert!(format!("{err}").contains("not implemented"), "{source}");
-    }
+    // Spotify left this list in Stage 2: it has a real PKCE flow now, and
+    // Soulseek left it in Task 3 of the source-yield plan: it stores a plain
+    // login/password pair. YouTube is the last stub.
+    let err = login("youtube", &mut creds).await.unwrap_err();
+    assert!(format!("{err}").contains("not implemented"), "youtube");
 }
 
 #[test]
