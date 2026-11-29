@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Build/test: `PATH=/nix/store/ii6p6kc1brz3vycqg88q4zb4xd2dmqwp-gcc-wrapper-16.2.0/bin:$PATH`, `RUST_TEST_THREADS=1 cargo test --offline`, `cargo build --offline --all-targets`.
+- Build/test: `PATH=/nix/store/ya3rp8ff3rx79sfasf52p8b1irpg08ai-gcc-wrapper-16.2.0/bin:$PATH`, `RUST_TEST_THREADS=1 cargo test --offline`, `cargo build --offline --all-targets`.
 - No new dependencies (offline build, crates cache only).
 - Do not modify `src/sources/torrent.rs` or torrent tests.
 - User-facing messages stay in Russian like the existing ones.
@@ -79,14 +79,14 @@
 - Consumes: `fn next_line(input: &mut Vec<String>, prompt: &str) -> Result<String>` (`auth.rs:476-488`), `SoulseekCredentials { username, password }`.
 - Produces: `async fn login_soulseek_with(credentials: &mut Credentials, input: &mut Vec<String>) -> Result<()>` called from the `"soulseek"` arm of `login_with`.
 
-- [ ] **Step 1: failing tests** in `tests/auth.rs`:
+- [x] **Step 1: failing tests** in `tests/auth.rs`:
   - `soulseek_login_saves_credentials`: input `["user", "pass"]` → `credentials.soulseek == Some(SoulseekCredentials { username: "user", password: "pass" })`.
   - `soulseek_login_rejects_empty_fields`: input `["", "pass"]` → `Err` whose message contains `"пуст"`, `credentials.soulseek` stays `None`; same for `["user", ""]`.
   - change `login_is_not_implemented_in_the_core_build` (`:58`) to use `youtube`.
-- [ ] **Step 2:** run `cargo test --offline --test auth`, expect FAIL.
-- [ ] **Step 3: implement** following `login_qobuz_with` (`auth.rs:447-472`): prompts `"Soulseek логин: "`, `"Soulseek пароль: "`, trim, reject empty with `anyhow::bail!("логин и пароль Soulseek не могут быть пустыми")`. No live connection check (one login at a time; a check would kick a running session). `stage1b_login_hint("soulseek")` returns a hint that the password is typed visibly. `cli.rs:1129`: drop soulseek from the "next stage" line, keep youtube ("вход не требуется").
-- [ ] **Step 4:** run `cargo test --offline --test auth`, expect PASS.
-- [ ] **Step 5: commit** `feat(auth): soulseek login`.
+- [x] **Step 2:** run `cargo test --offline --test auth`, expect FAIL.
+- [x] **Step 3: implement** following `login_qobuz_with` (`auth.rs:447-472`): prompts `"Soulseek логин: "`, `"Soulseek пароль: "`, trim, reject empty with `anyhow::bail!("логин и пароль Soulseek не могут быть пустыми")`. No live connection check (one login at a time; a check would kick a running session). `stage1b_login_hint("soulseek")` returns a hint that the password is typed visibly. `cli.rs:1129`: drop soulseek from the "next stage" line, keep youtube ("вход не требуется").
+- [x] **Step 4:** run `cargo test --offline --test auth`, expect PASS.
+- [x] **Step 5: commit** `feat(auth): soulseek login`.
 
 ### Task 4: YouTube search variants
 
@@ -98,15 +98,15 @@
 - Consumes: `crate::sources::soulseek::strip_format_words(q: &str) -> String` (`soulseek.rs:437`).
 - Produces: `pub fn query_variants(text: &str) -> Vec<String>` in `src/sources/youtube.rs`. Order: original text; `strip_format_words(text)` if non-empty and different; `"{artist} {title}"` from `split_artist_title` if the text has a ` - ` separator and that differs. Deduplicated, at most 3, no empty strings.
 
-- [ ] **Step 1: failing tests** in `tests/youtube_query.rs`:
+- [x] **Step 1: failing tests** in `tests/youtube_query.rs`:
   - `plain_query_has_one_variant`: `query_variants("daft punk get lucky") == vec!["daft punk get lucky"]`.
   - `format_words_add_a_stripped_variant`: `query_variants("daft punk get lucky flac 320")` contains `"daft punk get lucky"` as the 2nd entry.
   - `dash_query_adds_artist_title_variant`: `query_variants("Daft Punk - Get Lucky")` has 2 entries, the 2nd without ` - `.
   - `format_only_query_keeps_original`: `query_variants("flac 320") == vec!["flac 320"]`.
-- [ ] **Step 2:** run `cargo test --offline --test youtube_query`, expect FAIL.
-- [ ] **Step 3: implement** `query_variants`, then in `search` run `ytsearch10:{variant}` per variant sequentially, stop at the first variant with at least one entry, dedup releases by video id. The timeout applies per call, as now.
-- [ ] **Step 4:** run `cargo test --offline --test youtube_query` and the existing youtube tests (`cargo test --offline youtube`), expect PASS.
-- [ ] **Step 5: commit** `feat(youtube): retry search with cleaned query variants`.
+- [x] **Step 2:** run `cargo test --offline --test youtube_query`, expect FAIL.
+- [x] **Step 3: implement** `query_variants`, then in `search` run `ytsearch10:{variant}` per variant sequentially, stop at the first variant with at least one entry, dedup releases by video id. The timeout applies per call, as now.
+- [x] **Step 4:** run `cargo test --offline --test youtube_query` and the existing youtube tests (`cargo test --offline youtube`), expect PASS.
+- [x] **Step 5: commit** `feat(youtube): retry search with cleaned query variants`.
 
 ## Final check (after Block B)
 
