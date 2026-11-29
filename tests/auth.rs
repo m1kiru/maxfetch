@@ -8,7 +8,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Mutex, MutexGuard};
 
-use maxfetch::auth::{auth_status, login, save_credentials};
+use maxfetch::auth::{auth_status, login, login_with, save_credentials, LoginOptions};
 use maxfetch::config::{self, Credentials, SoulseekCredentials};
 use maxfetch::model::SourceId;
 use maxfetch::sources::AuthState;
@@ -57,8 +57,56 @@ fn status_reports_present_credentials() {
 #[tokio::test]
 async fn login_is_not_implemented_in_the_core_build() {
     let mut creds = Credentials::default();
-    let err = login("soulseek", &mut creds).await.unwrap_err();
+    let err = login("youtube", &mut creds).await.unwrap_err();
     assert!(format!("{err}").contains("not implemented"));
+}
+
+#[tokio::test]
+async fn soulseek_login_saves_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut creds = Credentials::default();
+    login_with(
+        "soulseek",
+        &mut creds,
+        LoginOptions {
+            dir: dir.path().to_path_buf(),
+            input: vec!["user".into(), "pass".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let stored = creds.soulseek.expect("the login writes the section");
+    assert_eq!(stored.username, "user");
+    assert_eq!(stored.password, "pass");
+}
+
+#[tokio::test]
+async fn soulseek_login_rejects_empty_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    for input in [
+        vec!["".to_string(), "pass".to_string()],
+        vec!["user".to_string(), "".to_string()],
+    ] {
+        let mut creds = Credentials::default();
+        let err = login_with(
+            "soulseek",
+            &mut creds,
+            LoginOptions {
+                dir: dir.path().to_path_buf(),
+                input,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("пуст"), "{err}");
+        assert!(
+            creds.soulseek.is_none(),
+            "a blank field must not save anything"
+        );
+    }
 }
 
 #[test]

@@ -1126,7 +1126,7 @@ async fn auth(
             if let Some(line) = crate::auth::prowlarr_status_line(credentials).await {
                 session.human(&line)?;
             }
-            session.human("вход для soulseek и youtube появится в следующем этапе")?;
+            session.human("для youtube вход не требуется")?;
             Ok(())
         }
     }

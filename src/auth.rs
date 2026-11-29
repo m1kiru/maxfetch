@@ -3,8 +3,9 @@
 //! Spotify runs the PKCE flow over a loopback redirect; Bandcamp takes the
 //! purchases cookie, SoundCloud an OAuth token, Qobuz an e-mail/password
 //! pair that it trades for an app key, and the stage-3 sources read their
-//! own client pairs and cookies from the terminal. Soulseek and YouTube stay
-//! without a flow and answer with the "not implemented" error.
+//! own client pairs and cookies from the terminal. Soulseek stores a plain
+//! username/password pair; YouTube stays without a flow and answers with the
+//! "not implemented" error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use anyhow::Result;
 
 use crate::config::{
     self, BandcampCredentials, BeatportCredentials, Credentials, DeezerCredentials,
-    TidalCredentials,
+    SoulseekCredentials, TidalCredentials,
 };
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
@@ -167,6 +168,10 @@ pub const BEATPORT_LOGIN_HINT: &str =
 pub const TORRENT_LOGIN_HINT: &str =
     "для torrent укажите [prowlarr] url и api_key в credentials.toml";
 
+/// What a Soulseek login asks for; the password line is echoed by the terminal.
+pub const SOULSEEK_LOGIN_HINT: &str =
+    "нужны логин и пароль Soulseek: пароль набирается видимо, экран не скрывает ввод";
+
 /// Every source this build knows, in the order of [`SourceId::as_str`].
 const ALL: [SourceId; 10] = SourceId::ALL;
 
@@ -317,7 +322,7 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
 /// take their own client pairs, cookies and account lines. Torrent has no
 /// interactive flow either: its hint names the `[prowlarr]` section instead.
 /// The text is Russian, like every CLI line. `None` means the source has no
-/// flow and no setup hint at all (soulseek, youtube).
+/// flow and no setup hint at all (youtube).
 pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
     match source {
         "bandcamp" => Some(BANDCAMP_LOGIN_HINT),
@@ -327,6 +332,7 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
         "deezer" => Some(DEEZER_LOGIN_HINT),
         "beatport" => Some(BEATPORT_LOGIN_HINT),
         "torrent" => Some(TORRENT_LOGIN_HINT),
+        "soulseek" => Some(SOULSEEK_LOGIN_HINT),
         _ => None,
     }
 }
@@ -347,10 +353,10 @@ pub async fn prowlarr_status_line(credentials: &Credentials) -> Option<String> {
 /// Performs the interactive login of `source` and stores the result.
 ///
 /// Bandcamp, SoundCloud and Qobuz read one or two lines and write
-/// `credentials.toml`; Spotify runs the PKCE loopback flow; Tidal, Deezer
-/// and Beatport read their own pairs and cookies from the terminal; Soulseek
-/// and YouTube still fail with the "not implemented" error until their stage
-/// plan fills in the real flow.
+/// `credentials.toml`; Spotify runs the PKCE loopback flow; Tidal, Deezer,
+/// Beatport and Soulseek read their own pairs and cookies from the terminal;
+/// YouTube still fails with the "not implemented" error until its stage plan
+/// fills in the real flow.
 pub async fn login(source: &str, credentials: &mut Credentials) -> Result<()> {
     login_with(source, credentials, LoginOptions::default()).await
 }
@@ -439,6 +445,7 @@ pub async fn login_with(
             Ok(())
         }
         "torrent" => anyhow::bail!(TORRENT_LOGIN_HINT),
+        "soulseek" => login_soulseek_with(credentials, &mut options.input, &options.dir),
         _ => anyhow::bail!("login for {source} is not implemented in the core build"),
     }
 }
@@ -471,6 +478,25 @@ pub async fn login_qobuz_with(
     stored.app_id = session.app_id;
     stored.app_secret = session.app_secret;
     credentials.save_to(&options.dir)?;
+    Ok(())
+}
+
+/// The Soulseek login: one username/password pair, saved as is.
+///
+/// There is no live connection check: Soulseek allows a single session, so a
+/// probe here would kick the client that is already downloading.
+fn login_soulseek_with(
+    credentials: &mut Credentials,
+    input: &mut Vec<String>,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let username = next_line(input, "Soulseek логин: ")?;
+    let password = next_line(input, "Soulseek пароль: ")?;
+    if username.is_empty() || password.is_empty() {
+        anyhow::bail!("логин и пароль Soulseek не могут быть пустыми");
+    }
+    credentials.soulseek = Some(SoulseekCredentials { username, password });
+    credentials.save_to(dir)?;
     Ok(())
 }
 
