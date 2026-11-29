@@ -591,6 +591,23 @@ fn a_long_library_path_is_folded_not_clipped() {
     );
 }
 
+/// An empty activity must not leave a dangling `·` at the end of the status
+/// row: parts are joined only when they exist.
+#[test]
+fn the_status_row_has_no_dangling_separator_when_idle() {
+    let app = App::new(Config::default());
+    let rows = draw_rows(&app, 80, 24);
+    let status = rows.last().unwrap().trim_end();
+    assert!(
+        !status.ends_with('·'),
+        "the status row must not end with a separator, row was: {status:?}"
+    );
+    assert!(
+        status.contains("библиотека"),
+        "the status row still names the library, row was: {status:?}"
+    );
+}
+
 fn draw_text(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal

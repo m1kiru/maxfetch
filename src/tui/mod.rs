@@ -791,14 +791,22 @@ pub fn render(frame: &mut Frame, app: &App) {
     let sources = format!(
         "{} {}",
         app.config.sources.enabled.len(),
-        plural_ru(app.config.sources.enabled.len(), "источник", "источника", "источников"),
+        plural_ru(
+            app.config.sources.enabled.len(),
+            "источник",
+            "источника",
+            "источников"
+        ),
     );
-    let status = format!(
-        "библиотека {} · {} · {}",
-        app.config.library.path.display(),
+    let status = [
+        format!("библиотека {}", app.config.library.path.display()),
         sources,
-        app.activity
-    );
+        app.activity.clone(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     let footer = vec![
         Line::styled(hint, views::hint_style()),
         Line::styled(views::truncate_middle(&status, width), views::hint_style()),
