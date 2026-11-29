@@ -16,7 +16,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if app.log.is_empty() {
-        let empty = Paragraph::new(Line::styled("записей нет", hint_style()));
+        let empty = Paragraph::new(Line::styled(
+            "записей нет: журнал появится после поиска или скачивания",
+            hint_style(),
+        ));
         frame.render_widget(empty, inner);
         return;
     }

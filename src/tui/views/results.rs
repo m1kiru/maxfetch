@@ -17,7 +17,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if app.groups.is_empty() {
-        let empty = Paragraph::new(Line::styled("ничего не найдено", hint_style()));
+        // The hint names what to do next rather than only stating emptiness.
+        let empty = Paragraph::new(Line::styled(
+            "пусто: введите запрос на экране Поиск (Tab) и нажмите Enter",
+            hint_style(),
+        ));
         frame.render_widget(empty, inner);
         return;
     }

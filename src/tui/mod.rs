@@ -74,6 +74,31 @@ impl Screen {
         }
     }
 
+    /// The keys that do something on this screen, written for one terminal row.
+    ///
+    /// A single global hint line would not fit 80 columns, so each screen names
+    /// only its own actions; `?` lists the whole set. Every line is kept under
+    /// 80 columns so nothing is clipped at the terminal edge.
+    pub fn footer_hint(self) -> &'static str {
+        match self {
+            Screen::Search => "/ запрос · Enter искать · Tab экраны · ? справка · q выход",
+            Screen::Results => {
+                "↑↓ выбор · Enter кандидаты · Space отметить · d скачать · a лучшее · Tab экраны"
+            }
+            Screen::Candidates => {
+                "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
+            }
+            Screen::Downloads => {
+                "↑↓ выбор · PgUp/PgDn страница · Home/End край · Tab экраны · q выход"
+            }
+            Screen::Sources => "c проверить · Tab экраны · ? справка · q выход",
+            Screen::Settings => {
+                "↑↓ выбор · Space источник · e путь · Tab выйти и сохранить · q выход"
+            }
+            Screen::Log => "↑↓ просмотр · PgUp/PgDn страница · Tab экраны · q выход",
+        }
+    }
+
     /// Position of the screen in [`Screen::ALL`].
     fn ordinal(self) -> usize {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
@@ -690,6 +715,22 @@ pub(crate) fn source_names(config: &Config) -> Vec<String> {
     names
 }
 
+/// Correct Russian plural form for countable nouns: `1 источник`, `3 источника`.
+///
+/// Picks one of three genitive forms by the last digits of `count`, the usual
+/// rule that keeps the footer's source count grammatical for any number.
+fn plural_ru<'a>(count: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let last = count % 10;
+    let last_two = count % 100;
+    if last == 1 && last_two != 11 {
+        one
+    } else if (2..=4).contains(&last) && !(12..=14).contains(&last_two) {
+        few
+    } else {
+        many
+    }
+}
+
 /// Draws the tabs, the current screen, the footer and the help overlay.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -702,10 +743,21 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let titles: Vec<Line> = Screen::ALL
         .iter()
-        .map(|screen| Line::from(screen.title()))
+        .map(|screen| {
+            // The current tab is marked with brackets, not colour alone, so it
+            // survives a monochrome or theme-reversed terminal. Bare titles keep
+            // the whole row inside 80 columns; the old padded variant overflowed.
+            let title = screen.title();
+            if *screen == app.screen {
+                Line::from(format!("[{title}]"))
+            } else {
+                Line::from(title)
+            }
+        })
         .collect();
     let tabs = Tabs::new(titles)
         .select(app.screen.ordinal())
+        .divider(" ")
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_widget(tabs, tabs_area);
 
@@ -730,16 +782,26 @@ pub fn render(frame: &mut Frame, app: &App) {
         Screen::Log => views::log::render(frame, body, app),
     }
 
+    let width = usize::from(footer_area.width);
+    // The context hint names only the keys for this screen, so it fits 80
+    // columns; the global line it replaces was 140 and clipped its tail.
+    let hint = views::truncate(app.screen.footer_hint(), width);
+    // Middle-elide keeps the live activity (always last) visible when the
+    // library path is long: cutting the centre preserves both edges.
+    let sources = format!(
+        "{} {}",
+        app.config.sources.enabled.len(),
+        plural_ru(app.config.sources.enabled.len(), "источник", "источника", "источников"),
+    );
+    let status = format!(
+        "библиотека {} · {} · {}",
+        app.config.library.path.display(),
+        sources,
+        app.activity
+    );
     let footer = vec![
-        Line::from(
-            "Tab/Shift+Tab — экраны · / — поиск · Enter — раскрыть · Space — отметить · d — скачать · a — лучшее · s — настройки · ? — помощь · q — выход",
-        ),
-        Line::from(format!(
-            "Библиотека: {} · источников включено: {} · {}",
-            app.config.library.path.display(),
-            app.config.sources.enabled.len(),
-            app.activity
-        )),
+        Line::styled(hint, views::hint_style()),
+        Line::styled(views::truncate_middle(&status, width), views::hint_style()),
     ];
     frame.render_widget(Paragraph::new(footer), footer_area);
 

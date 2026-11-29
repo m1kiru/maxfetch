@@ -7,7 +7,9 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 
 use crate::tui::App;
-use crate::tui::views::{has_conflict, hint_style, human_size, quality_label, render_scrollbar};
+use crate::tui::views::{
+    has_conflict, hint_style, human_size, quality_label, render_scrollbar, truncate,
+};
 
 /// Column widths: источник, качество, размер, бейджи.
 const WIDTHS: [Constraint; 4] = [
@@ -29,12 +31,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ),
         None => format!("Кандидаты ({})", app.candidates.len()),
     };
+    // The artist-title pair can be long; cut it to the panel width so the
+    // borders of a narrow terminal stay closed instead of being pushed aside.
+    let title = truncate(&title, usize::from(area.width).saturating_sub(4));
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if app.candidates.is_empty() {
-        let empty = Paragraph::new(Line::styled("кандидатов нет", hint_style()));
+        let empty = Paragraph::new(Line::styled(
+            "кандидатов нет: выберите релиз на экране Результаты и нажмите Enter",
+            hint_style(),
+        ));
         frame.render_widget(empty, inner);
         return;
     }

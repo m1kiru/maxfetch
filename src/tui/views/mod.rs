@@ -135,3 +135,39 @@ fn same_quality(left: &Quality, right: &Quality) -> bool {
 pub(crate) fn hint_style() -> Style {
     Style::new().add_modifier(ratatui::style::Modifier::DIM)
 }
+
+/// Cuts `text` to `width` display columns, appending `…` when it was cut.
+///
+/// The shell renders Cyrillic, ASCII paths, and single-column glyphs (`↑↓ · …`)
+/// only, so one character is one column and counting characters is exact here.
+pub(crate) fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut kept: String = text.chars().take(width.saturating_sub(1)).collect();
+    kept.push('…');
+    kept
+}
+
+/// Keeps the head and tail of `text`, folding the middle into `…`.
+///
+/// Used for the status row so a long library path cannot push the live activity
+/// text off the right edge of a narrow terminal.
+pub(crate) fn truncate_middle(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    if width <= 1 {
+        return "…".repeat(width);
+    }
+    let head = width / 2;
+    let tail = width - head - 1;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - tail..].iter());
+    out
+}

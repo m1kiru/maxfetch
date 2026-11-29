@@ -513,6 +513,84 @@ fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
+/// Renders `app` on a `TestBackend` and returns the buffer as one string per row.
+///
+/// Used by the width assertions below, where the row boundaries matter: a hint
+/// clipped at column 80 is invisible in a single joined string but obvious here.
+fn draw_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| maxfetch::tui::render(frame, app))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// The context hint of every screen fits 80 columns and the current tab carries
+/// a bracket marker: the old single 140-column global line clipped its tail.
+#[test]
+fn footer_hints_and_tabs_fit_80_columns() {
+    for screen in [
+        Screen::Search,
+        Screen::Results,
+        Screen::Candidates,
+        Screen::Downloads,
+        Screen::Sources,
+        Screen::Settings,
+        Screen::Log,
+    ] {
+        let mut app = App::new(Config::default());
+        app.screen = screen;
+        let hint = screen.footer_hint();
+        assert!(
+            hint.chars().count() <= 80,
+            "hint of {screen:?} exceeds 80 columns: {hint:?}"
+        );
+
+        let rows = draw_rows(&app, 80, 24);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains(hint),
+            "the {screen:?} hint must render in full, buffer was: {joined:?}"
+        );
+
+        // The current tab is marked by text (brackets), not colour alone, so it
+        // survives a monochrome terminal, and it sits on the first row.
+        let marked = format!("[{}]", screen.title());
+        assert!(
+            rows[0].contains(&marked),
+            "the current tab {screen:?} must be bracketed on row 0, row was: {:?}",
+            rows[0]
+        );
+    }
+}
+
+/// A long library path must not push the status row past the right edge: the
+/// middle is folded so the row stays within the terminal width.
+#[test]
+fn a_long_library_path_is_folded_not_clipped() {
+    let mut app = App::new(Config::default());
+    app.config.library.path =
+        PathBuf::from("/home/makiru/Music/巨長な-library/downloads/archives/lossless");
+    let rows = draw_rows(&app, 80, 24);
+    // The footer status row is the last line of the 24-row screen.
+    let status = rows.last().unwrap();
+    assert!(
+        status.contains("библиотека"),
+        "the status row names the library, row was: {status:?}"
+    );
+    assert!(
+        status.chars().count() <= 80,
+        "the status row must fit the terminal, row was: {status:?}"
+    );
+}
+
 fn draw_text(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal

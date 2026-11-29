@@ -18,7 +18,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if app.downloads.is_empty() {
-        let empty = Paragraph::new(Line::styled("загрузок нет", hint_style()));
+        let empty = Paragraph::new(Line::styled(
+            "загрузок нет: отметьте релиз на экране Результаты (Space) и нажмите d",
+            hint_style(),
+        ));
         frame.render_widget(empty, inner);
         return;
     }

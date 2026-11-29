@@ -18,7 +18,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if app.status.is_empty() {
-        let empty = Paragraph::new(Line::styled("источников нет", hint_style()));
+        let empty = Paragraph::new(Line::styled(
+            "источников нет: нажмите c, чтобы проверить подключение",
+            hint_style(),
+        ));
         frame.render_widget(empty, inner);
         return;
     }
