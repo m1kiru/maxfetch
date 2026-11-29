@@ -64,6 +64,7 @@ fn remux_fails_with_stderr_tail() {
     let missing = dir.path().join("missing.webm");
     let out = dir.path().join("out.opus");
 
-    let err = remux_to_opus("ffmpeg", &missing, &out).expect_err("remux of missing input must fail");
+    let err =
+        remux_to_opus("ffmpeg", &missing, &out).expect_err("remux of missing input must fail");
     assert!(err.to_string().contains("ffmpeg"), "error was: {err}");
 }
