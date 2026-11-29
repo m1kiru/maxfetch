@@ -36,6 +36,31 @@ pub fn split_artist_title(filename: &str) -> Option<(String, String)> {
     }
 }
 
+/// Search spellings tried in order until one of them returns hits.
+///
+/// `yt-dlp` matches the search box literally, so a query carrying format words
+/// or a ` - ` separator finds nothing while the plain words do. The original
+/// text always comes first, so a clean query costs exactly one call; a query
+/// made only of format words keeps the original and never becomes empty.
+pub fn query_variants(text: &str) -> Vec<String> {
+    let text = text.trim();
+    let mut variants: Vec<String> = vec![text.to_string()];
+    let stripped = crate::sources::soulseek::strip_format_words(text);
+    if !stripped.is_empty() {
+        variants.push(stripped);
+    }
+    if text.contains(" - ") {
+        if let Some((artist, title)) = split_artist_title(text) {
+            variants.push(format!("{artist} {title}"));
+        }
+    }
+    variants.retain(|variant| !variant.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    variants.retain(|variant| seen.insert(variant.clone()));
+    variants.truncate(3);
+    variants
+}
+
 /// YouTube as a [`Source`].
 #[derive(Clone, Debug)]
 pub struct YoutubeSource {
@@ -121,15 +146,30 @@ impl Source for YoutubeSource {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .ok_or_else(|| anyhow::anyhow!("пустой поисковый запрос YouTube"))?;
-        let query = format!("ytsearch10:{text}");
-        let json = run_json(
-            &self.yt_dlp_path,
-            &["-J", "--flat-playlist", &query],
-            self.timeout(),
-        )
-        .await?;
-        let videos = parse_flat_playlist(&json)?;
-        Ok(videos.iter().map(release_from_video).collect())
+        let mut releases = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for variant in query_variants(text) {
+            let query = format!("ytsearch10:{variant}");
+            let json = run_json(
+                &self.yt_dlp_path,
+                &["-J", "--flat-playlist", &query],
+                self.timeout(),
+            )
+            .await?;
+            let videos = parse_flat_playlist(&json)?;
+            // An empty hit list means the spelling missed, not that YouTube has
+            // nothing; the next variant gets its own call and deadline.
+            if videos.is_empty() {
+                continue;
+            }
+            for video in &videos {
+                if seen.insert(video.video_id.clone()) {
+                    releases.push(release_from_video(video));
+                }
+            }
+            break;
+        }
+        Ok(releases)
     }
 
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
