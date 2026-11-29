@@ -66,7 +66,7 @@ The spec names these sources as lossy-by-default and blocked on the reference ma
   - `maxfetch::sources::oauth::OAuthError` — `enum { StaleKey, Network(anyhow::Error) }` with `impl std::error::Error`.
   - `maxfetch::sources::oauth::classify_token_failure(status: u16, body: &str) -> OAuthError` — `StaleKey` for HTTP 400/401 whose body contains `invalid_client` or `invalid_grant`, `Network` otherwise.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/sources_oauth.rs`:
 ```rust
@@ -153,25 +153,25 @@ fn server_error_is_a_network_error() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test sources_oauth`
 Expected: FAIL with "unresolved import `maxfetch::sources::oauth`".
 
-- [ ] **Step 3: Implement `src/sources/oauth.rs`**
+- [x] **Step 3: Implement `src/sources/oauth.rs`**
 
 `TokenCache` stores `Option<(String, chrono::DateTime<chrono::Utc>)>` inside a `tokio::sync::Mutex`. `get_or_fetch` takes the lock, releases it before awaiting `fetch` (so a slow request does not hold the mutex across a network round-trip), then re-locks and stores. `valid_until` is `Utc::now() + chrono::Duration::seconds(expires_in as i64)`. `refresh_margin_sec` guards against a token that dies mid-request.
 
 `classify_token_failure` lowercases the body before searching for `invalid_client` and `invalid_grant`. `OAuthError` implements `Display` with `"ключ протух"` for `StaleKey` and the inner error's text for `Network`.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod oauth;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test sources_oauth`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -198,7 +198,7 @@ git commit -m "feat(sources): shared oauth token cache and stale-key classificat
   - `maxfetch::sources::tidal::TidalSource::new(credentials: TidalCredentials) -> TidalSource`.
   - `impl Source for TidalSource` with `id() == SourceId::Tidal`, `capabilities() == Capabilities { audio: true, metadata_only: false, lossless: false, needs_auth: true }`, and `auth_state()` derived from whether a token was ever obtained plus whether the last attempt was classified `StaleKey`.
 
-- [ ] **Step 1: Create the fixtures**
+- [x] **Step 1: Create the fixtures**
 
 Create `tests/fixtures/tidal/token.json` — a recorded OAuth token response shape, values fake:
 ```json
@@ -222,7 +222,7 @@ Create `tests/fixtures/tidal/track.json` — a recorded track object with the IS
 Create `tests/fixtures/tidal/search.json` — a recorded catalog search answer containing one track, same shape as above wrapped in `{ "items": [ … ], "limit": 25 }`.
 Expected: three files exist under `tests/fixtures/tidal/`.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/source_tidal.rs`:
 ```rust
@@ -324,12 +324,12 @@ async fn source_without_credentials_is_missing() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test source_tidal`
 Expected: FAIL with "unresolved import `maxfetch::sources::tidal`".
 
-- [ ] **Step 4: Implement `src/sources/tidal.rs`**
+- [x] **Step 4: Implement `src/sources/tidal.rs`**
 
 `pick_level` returns the maximum of `available`, ignoring `has_hifi` entirely: the account entitlement is not a reason to skip a tier, because the source still receives that stream and simply gets a lower-resolution variant of it from the API. `has_hifi` is consumed only by the display mapping below.
 
@@ -347,7 +347,7 @@ Expected: FAIL with "unresolved import `maxfetch::sources::tidal`".
 
 On a token-endpoint failure `search`/`resolve`/`candidates` return the error from `note_token_failure`. `classify_token_failure` from Task 1 is the only branch that decides.
 
-- [ ] **Step 5: Declare the module and run the test**
+- [x] **Step 5: Declare the module and run the test**
 
 No dependency is added: Tidal is spoken to with `reqwest`, already in the core build, exactly like the other HTTP sources; `tidalrs` is not used.
 
@@ -356,7 +356,7 @@ Add `pub mod tidal;` to `src/sources/mod.rs`.
 Run: `cargo test --test source_tidal`
 Expected: PASS, 10 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -383,7 +383,7 @@ git commit -m "feat(sources): tidal metadata, quality tiers and stale-key status
   - `maxfetch::sources::deezer::DeezerSource::mark_expired_for_test(&self)` — sets the state to `Expired` through the same private setter production code uses when `is_arl_rejected` fires.
   - `maxfetch::config::DeezerCredentials` gains an optional `secret: Option<String>` with `#[serde(default)]`, so that `[deezer] secret` from `credentials.toml` carries the key-derivation secret used in Task 5. Existing `credentials.toml` files without the key still parse; an absent key leaves the encrypted download unable to decrypt, which Task 5 reports as «нет секрета расшифровки».
 
-- [ ] **Step 1: Create the fixtures**
+- [x] **Step 1: Create the fixtures**
 
 `tests/fixtures/deezer/track.json` — recorded metadata with the ISRC and the duration:
 ```json
@@ -402,7 +402,7 @@ git commit -m "feat(sources): tidal metadata, quality tiers and stale-key status
 `tests/fixtures/deezer/arl_expired.json` — `{ "error": { "type": "OAuthException", "message": "Invalid CSRF token", "code": 4 } }`.
 Expected: three files exist under `tests/fixtures/deezer/`.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/source_deezer.rs`:
 ```rust
@@ -449,12 +449,12 @@ fn rejected_arl_turns_the_source_expired() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test source_deezer`
 Expected: FAIL with "unresolved import `maxfetch::sources::deezer`".
 
-- [ ] **Step 4: Implement the catalog half of `src/sources/deezer.rs`**
+- [x] **Step 4: Implement the catalog half of `src/sources/deezer.rs`**
 
 `is_arl_rejected` strips all whitespace from `body`, then returns true for `status == 403`, for a body containing `"code":4`, or for the literal `Invalid CSRF token`. `DeezerSource` holds `credentials: DeezerCredentials` and `state: std::sync::Mutex<AuthState>`; `mark_expired_for_test` is the test hook for the same private setter production code uses when `is_arl_rejected` fires.
 
@@ -462,7 +462,7 @@ Expected: FAIL with "unresolved import `maxfetch::sources::deezer`".
 
 The `Source` trait is not implemented in this task: the trait requires `download`, and Deezer's `download` only becomes meaningful together with the decryption path of Task 5. Task 3 therefore ships the struct, the auth state machine and the catalog logic; Task 5 adds `impl Source for DeezerSource` and forwards `search`/`resolve`/`candidates` to the inherent methods plus the real `download`.
 
-- [ ] **Step 5: Add the dependency, declare the module and run the test**
+- [x] **Step 5: Add the dependency, declare the module and run the test**
 
 ```bash
 cargo add deezer-client@0.1.4
@@ -474,7 +474,7 @@ Add `pub mod deezer;` to `src/sources/mod.rs`.
 Run: `cargo test --test source_deezer`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -495,7 +495,7 @@ git commit -m "feat(sources): deezer catalog and arl auth state"
   - `maxfetch::sources::deezer::quality_for_tier(hifi: bool) -> Quality` — `mp3_128_quality()` when `!hifi`, otherwise `Quality { lossless: true, container: Container::Flac, bit_depth: Some(16), sample_rate: Some(44100), bitrate_kbps: None }`.
   - `maxfetch::sources::deezer::detail_for_tier(hifi: bool) -> Option<String>` — `Some("подписка HiFi не активна, отдано MP3 128")` when `!hifi`, `None` otherwise.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/source_deezer_quality.rs`:
 ```rust
@@ -523,21 +523,21 @@ fn the_downgrade_is_reported_in_russian() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test source_deezer_quality`
 Expected: FAIL with "cannot find function `quality_for_tier`".
 
-- [ ] **Step 3: Implement the tier mapping**
+- [x] **Step 3: Implement the tier mapping**
 
 `quality_for_tier(false)` returns `mp3_128_quality()`; `Quality` implements `PartialEq`, so the test compares by value. `DeezerSource::candidates` calls `quality_for_tier(self.has_hifi)`; `has_hifi` is a constructor field defaulting to `false`, because an `arl` cookie without a HiFi subscription serves MP3 128 and the API states no bitrate of its own. `detail_for_tier` feeds the `SourceStatus::detail` the registry reports.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test source_deezer_quality`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -566,7 +566,7 @@ git commit -m "feat(sources): deezer quality tiers with hifi gating"
   - `DeezerSource::download_rejected_for_test(&self, status: u16, body: &str, dest: &Path) -> anyhow::Result<()>` — drives the same arl-rejected branch the real `download` takes when the track fetch answers with a rejected `arl`, without a network.
   - `DeezerCredentials` gains an optional `secret: Option<String>` (`#[serde(default)]`) so that `[deezer] secret` from `credentials.toml` carries the key-derivation secret; an absent key means the encrypted download cannot be decrypted and the source reports it as such. Existing `credentials.toml` files without the key still parse.
 
-- [ ] **Step 1: Create the fixtures**
+- [x] **Step 1: Create the fixtures**
 
 Generate and commit a deterministic ciphertext built from a synthetic MP3 head, not tied to any real track. The fixtures are produced by an ordinary (not ignored) test, which both writes the three files and verifies that decrypting what it wrote yields the plaintext back. Chosen mechanism: the committed files live in `tests/fixtures/deezer/`, and the generating test rewrites them byte-for-byte every run, so the fixtures in git and the fixtures at test time are provably the same.
 
@@ -607,7 +607,7 @@ fn fixtures_are_reproducible_and_decrypt_back() {
 The fixtures are generated by `cargo test --test deezer_crypto` itself, on any run; the three files are then committed once with the rest of the task. `encrypted_track.bin` must remain a multiple of 8 bytes, which the test asserts before writing.
 Expected: three files exist under `tests/fixtures/deezer/`, and `encrypted_track_plain.bin` begins with the bytes `ID3`.
 
-- [ ] **Step 2: Write the failing tests**
+- [x] **Step 2: Write the failing tests**
 
 Create `tests/deezer_crypto.rs` (the generator of Step 1 plus the unit tests of the crypto module, in one file):
 ```rust
@@ -740,12 +740,12 @@ async fn rejected_arl_during_download_says_authorization_not_decryption() {
 }
 ```
 
-- [ ] **Step 3: Run the tests to verify they fail**
+- [x] **Step 3: Run the tests to verify they fail**
 
 Run: `cargo test --test deezer_crypto --test source_deezer_download`
 Expected: FAIL with "unresolved import `maxfetch::sources::deezer_crypto`" and "no method named `download_fixture`".
 
-- [ ] **Step 4: Implement `src/sources/deezer_crypto.rs` and the download path**
+- [x] **Step 4: Implement `src/sources/deezer_crypto.rs` and the download path**
 
 `derive_key` is fixed, not a matter of reading a real track: the key is the first 16 hexadecimal characters of `md5("<track_id><secret>")`, taken as 16 ASCII bytes, where `<track_id>` is the numeric Deezer track id from `Locator::Deezer { track_id }` and `<secret>` is `credentials.deezer.secret` read from `[deezer] secret` in `credentials.toml`. `derive_key("3135556", "FIXTURE_SECRET")` therefore equals `*b"819ac3ed4ad8b8af"` (md5 of `3135556FIXTURE_SECRET` is `819ac3ed4ad8b8af17a8860a756d9b0b`) — the test above asserts exactly that vector, so the rule cannot drift. When `secret` is absent or empty, `download` bails before fetching with «Deezer: нет секрета расшифровки (секция [deezer] в credentials.toml)» and leaves no file.
 
@@ -761,14 +761,14 @@ The IV is derived from the key: Blowfish has an 8-byte block, so the 16-byte key
 
 `impl Source for DeezerSource` lands here, forwarding `search`/`resolve`/`candidates` to the inherent methods written in Task 3 and wiring `download` as above.
 
-- [ ] **Step 5: Declare the module and run the tests**
+- [x] **Step 5: Declare the module and run the tests**
 
 Add `pub mod deezer_crypto;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test deezer_crypto --test source_deezer_download`
 Expected: PASS, 5 tests and 3 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -797,7 +797,7 @@ git commit -m "feat(sources): deezer blowfish-cbc decryption with safe download"
   - `maxfetch::sources::beatport::BeatportSource::resolve_release(&self, release_id: &str) -> anyhow::Result<(ReleaseMeta, Vec<Release>)>` — calls `/v4/catalog/releases/{id}/` for the metadata and `/v4/catalog/releases/{id}/tracks/` for the tracklist, so album-level output exists instead of only track search.
   - `impl Source for BeatportSource` with `id() == SourceId::Beatport`, `capabilities() == Capabilities { audio: true, metadata_only: false, lossless: false, needs_auth: true }`.
 
-- [ ] **Step 1: Create the fixtures**
+- [x] **Step 1: Create the fixtures**
 
 `tests/fixtures/beatport/token.json` — recorded token shape, fake values:
 ```json
@@ -850,7 +850,7 @@ git commit -m "feat(sources): deezer blowfish-cbc decryption with safe download"
 ```
 Expected: five files exist under `tests/fixtures/beatport/`.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/source_beatport.rs`:
 ```rust
@@ -941,12 +941,12 @@ fn plain_credentials_are_ok_and_absent_ones_are_missing() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test source_beatport`
 Expected: FAIL with "unresolved import `maxfetch::sources::beatport`".
 
-- [ ] **Step 4: Implement the catalog half of `src/sources/beatport.rs`**
+- [x] **Step 4: Implement the catalog half of `src/sources/beatport.rs`**
 
 `BeatportSource` holds `credentials: Option<BeatportCredentials>`, `tokens: TokenCache` and `state: std::sync::Mutex<AuthState>`. The token fetch posts `grant_type=client_credentials`, `client_id`, `client_secret` to the OAuth token endpoint and deserializes `TokenResponse`. The pair comes only from `[beatport] client_id`/`client_secret` in `credentials.toml`; there is no built-in or published pair in the code, and the user pastes the pair there themselves. When the section is absent or either field is empty, `new` sets `AuthState::Missing` with the detail «нет учётных данных Beatport» and `search`/`resolve`/`resolve_release` bail with the same sentence without any network call. `classify_token_failure` on a 400/401 sets `Expired` and makes the methods bail with a message containing «ключ протух» and the hint to put a fresh pair into `credentials.toml`.
 
@@ -956,14 +956,14 @@ Expected: FAIL with "unresolved import `maxfetch::sources::beatport`".
 
 `search` calls `GET /v4/catalog/search/?q=&type=tracks`, `resolve` calls `GET /v4/catalog/tracks/{id}/`, and both map results through `release_from_track_json`. `resolve_release(release_id)` calls `GET /v4/catalog/releases/{id}/` for the metadata and `GET /v4/catalog/releases/{id}/tracks/` for the tracklist, returning the pair, which is how album-level output is produced from an album id. `candidates` reads the `audio_format` field of the fetched track JSON; when it is absent or `null` the candidate gets the unknown quality of Task 7 (`unknown_quality()`), never a guess.
 
-- [ ] **Step 5: Declare the module and run the test**
+- [x] **Step 5: Declare the module and run the test**
 
 Add `pub mod beatport;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test source_beatport`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -985,7 +985,7 @@ git commit -m "feat(sources): beatport catalog client and field mapping"
   - `maxfetch::sources::beatport::known_quality(bit_depth: u8, sample_rate: u32) -> Quality` — used when a `probe` has already measured the file.
   - `BeatportSource::candidate_for(&self, release: &Release) -> Candidate` — builds a candidate whose quality is `unknown_quality()` whenever the API exposed no `audio_format`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/source_beatport_quality.rs`:
 ```rust
@@ -1040,21 +1040,21 @@ fn unknown_quality_never_claims_lossless() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test source_beatport_quality`
 Expected: FAIL with "cannot find function `unknown_quality`".
 
-- [ ] **Step 3: Implement `unknown_quality`, `known_quality` and `candidate_for`**
+- [x] **Step 3: Implement `unknown_quality`, `known_quality` and `candidate_for`**
 
 `known_quality(bit_depth, sample_rate)` returns `Quality { lossless: true, container: Container::Flac, bit_depth: Some(bit_depth), sample_rate: Some(sample_rate), bitrate_kbps: None }`; it is used only after `probe` and never by the catalog fetch. `candidate_for` re-reads the track JSON for `audio_format`; when it is `null` the quality is `unknown_quality()`. The `rank_candidates` test above relies on the core `cmp_opt_desc` rule that `None` sorts below `Some` for the same class, which is exactly why an unknown Beatport candidate loses to a known one without any special-case code in this module.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test source_beatport_quality`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1077,7 +1077,7 @@ git commit -m "feat(sources): beatport unknown quality ranked below known candid
   - `BeatportSource::user_download(&self, track_id: &str, dest: &Path, sink: &dyn ProgressSink) -> anyhow::Result<()>` — logs in with username/password, exchanges the code for a user token, fetches `GET /v4/catalog/tracks/{id}/download/` and streams it to `dest`.
   - `BeatportSource::download` delegates: when `username` and `password` are set it calls `user_download`; otherwise it returns an error whose message is «Beatport: скачивание требует логина и владения треком».
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/source_beatport_download.rs`:
 ```rust
@@ -1132,23 +1132,23 @@ async fn download_without_credentials_says_it_requires_login() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test source_beatport_download`
 Expected: FAIL with "cannot find function `authorization_code_from_location`".
 
-- [ ] **Step 3: Implement the user-auth flow**
+- [x] **Step 3: Implement the user-auth flow**
 
 `user_download` follows the sequence the spec records: `POST /v4/auth/login/` with the username and password, then `GET /v4/auth/o/authorize/?response_type=code&client_id=<id>&redirect_uri=https://api.beatport.com/v4/auth/o/post-message/` with redirects disabled (`reqwest::redirect::Policy::none()`), read `code` from the `Location` header via `authorization_code_from_location`, then `POST /v4/auth/o/token/` with `grant_type=authorization_code`. The user token is cached separately in the same `TokenCache` shape because its lifetime differs from the anonymous token.
 
 The download streams into `dest.with_extension("part")` through `maxfetch::fetch::ProgressSink` and renames on completion, exactly like the core downloader. A non-2xx response is mapped with `classify_download_failure`; a 403 leaves no file and returns an error whose message is exactly «Beatport: трек не куплен» with the track id appended in parentheses.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test source_beatport_download`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1173,7 +1173,7 @@ git commit -m "feat(sources): beatport user-auth download for purchased tracks"
   - Derive list the stage-3 credential structs must satisfy, because the registry clones them out of `Credentials` instead of mutating it: `TidalCredentials { client_id: String, client_secret: String }`, `DeezerCredentials { arl: String, secret: Option<String> }` and `BeatportCredentials { client_id: String, client_secret: String, username: String, password: String }` each derive `Clone + Debug + Default + PartialEq + Serialize + Deserialize`. `Clone` is what the registry needs (`credentials.tidal.clone().unwrap_or_default()`), `Default` is what `unwrap_or_default` needs, and `PartialEq` is what the round-trip tests in `tests/config.rs` and the stage-3 tests compare by value. Core Task 3 declares `Clone` on `Config` only; Task 9 adds these derives to the three structs if they are missing, and says so in the commit message. Tidal and Deezer already need the empty-string default for `AuthState::Missing`.
   - `maxfetch::auth::login(source: &str, credentials: &mut Credentials) -> anyhow::Result<()>` gains real branches: `"tidal"` asks for a `client_id`/`client_secret` pair on stdin and stores it; `"deezer"` asks for the `arl` cookie and the `[deezer] secret` used for key derivation; `"beatport"` asks for `client_id`/`client_secret`/`username`/`password`. Every branch prints its prompt in Russian and explains that the pair is the user's own.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/sources_registry_stage3.rs`:
 ```rust
@@ -1242,12 +1242,12 @@ fn missing_credentials_do_not_remove_the_source() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test sources_registry_stage3`
 Expected: FAIL with "unresolved import `maxfetch::sources::enabled_in`" (the registry entries for Tidal, Deezer and Beatport do not exist yet).
 
-- [ ] **Step 3: Implement the registry and the login branches**
+- [x] **Step 3: Implement the registry and the login branches**
 
 `registry` builds the `Vec<Box<dyn Source>>` in the fixed order Soulseek, YouTube, Spotify, Bandcamp, SoundCloud, Qobuz, Tidal, Deezer, Beatport and returns it as is; it never looks at `config.sources.enabled`. `TidalSource` is built from `credentials.tidal.clone().unwrap_or_default()`, `DeezerSource` from `credentials.deezer.clone().unwrap_or_default()`, `BeatportSource` from `credentials.beatport.clone()`. Cloning is why the three structs need the derives listed in Interfaces; the registry never mutates `Credentials`.
 
@@ -1255,19 +1255,22 @@ Expected: FAIL with "unresolved import `maxfetch::sources::enabled_in`" (the reg
 
 `auth::login` keeps the core "not implemented" fallback for sources outside this stage and switches on the `source` string for the three stage-3 ones. Each branch writes into `credentials` and calls the existing `save_credentials`, which writes mode 0600. The Tidal and Beatport branches tell the user, in Russian, that the pair is theirs to supply: nothing is prefilled with a published key.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test sources_registry_stage3`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 5: Run the whole suite**
+- [x] **Step 5: Run the whole suite**
 
 Run: `cargo test`
 Expected: all tests pass, including the core suite, with no core test altered.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
 git commit -m "feat(sources): register stage-3 sources and wire their logins"
 ```
+## Status
+
+Closed 2026-11-29 by audit against feature/core (HEAD 0d383de): all tasks implemented, suite green.

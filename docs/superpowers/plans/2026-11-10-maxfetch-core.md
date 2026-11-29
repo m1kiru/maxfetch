@@ -61,7 +61,7 @@ The spec is a vision document; these inputs are implied by it but not covered by
   - `maxfetch::quality::compare_quality(&Quality, &Quality) -> std::cmp::Ordering` — `Less` when the first is worse.
   - `maxfetch::quality::rank_candidates(&[Candidate]) -> Vec<Candidate>` — returns a new sorted vector, best first, with lossy candidates removed whenever at least one lossless candidate is present.
 
-- [ ] **Step 1: Create the crate and add dependencies**
+- [x] **Step 1: Create the crate and add dependencies**
 
 Run:
 ```bash
@@ -76,7 +76,7 @@ cargo add --dev tempfile
 ```
 Expected: `Cargo.toml` lists all of them and `cargo build` succeeds. If `cargo add` rejects a feature name (feature sets change between releases), run `cargo add <crate>` without features and then `cargo add <crate> --features <list>` with the names printed by `cargo add <crate> --help`.
 
-- [ ] **Step 2: Write the failing ranking test**
+- [x] **Step 2: Write the failing ranking test**
 
 Create `tests/quality_ranking.rs`:
 ```rust
@@ -164,16 +164,16 @@ fn rank_keeps_lossy_when_it_is_all_we_have() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test quality_ranking`
 Expected: FAIL with "unresolved import `maxfetch::model`".
 
-- [ ] **Step 4: Implement `src/model.rs`**
+- [x] **Step 4: Implement `src/model.rs`**
 
 Create `src/model.rs` with the types listed in the Interfaces block. Every listed type derives the traits named in the Interfaces block; `SourceId`, `Container`, `Release`, `Locator` and `Candidate` derive `Clone` and `Debug`, and `Release`, `Locator`, `Candidate` and `Quality` derive `PartialEq` because the tests compare them with `assert_eq!` and the pipeline clones them. `SourceId::as_str` returns `"soulseek"`, `"bandcamp"`, `"youtube"`, `"spotify"`, `"soundcloud"`, `"qobuz"`, `"tidal"`, `"deezer"`, `"beatport"`; `from_str` parses exactly those strings. `Container::as_str` returns `"flac"`, `"wav"`, `"aiff"`, `"alac"`, `"m4a"`, `"mp3"`, `"opus"`, `"webm"`. `Quality::default` is `lossless: false, container: Container::Opus` with all three numeric fields `None`.
 
-- [ ] **Step 5: Implement `src/quality.rs`**
+- [x] **Step 5: Implement `src/quality.rs`**
 
 ```rust
 use std::cmp::Ordering;
@@ -215,16 +215,16 @@ pub fn rank_candidates(candidates: &[Candidate]) -> Vec<Candidate> {
 }
 ```
 
-- [ ] **Step 6: Wire up `src/lib.rs` and `src/main.rs`**
+- [x] **Step 6: Wire up `src/lib.rs` and `src/main.rs`**
 
 `src/lib.rs` declares `pub mod model; pub mod quality;`. `src/main.rs` is `fn main() {}` for now.
 
-- [ ] **Step 7: Run the test to verify it passes**
+- [x] **Step 7: Run the test to verify it passes**
 
 Run: `cargo test --test quality_ranking`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add -A
@@ -249,7 +249,7 @@ git commit -m "feat(core): domain model and quality ranking"
   - `maxfetch::match::group_releases(Vec<Release>, duration_tolerance_sec: f64) -> Vec<ReleaseGroup>`.
   - `maxfetch::match::ReleaseGroup` — `struct { primary: Release, members: Vec<Release>, sources: Vec<SourceId> }`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/matching.rs`:
 ```rust
@@ -332,12 +332,12 @@ fn primary_prefers_spotify_metadata() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test matching`
 Expected: FAIL with "unresolved import `maxfetch::match`".
 
-- [ ] **Step 3: Implement `src/match.rs`**
+- [x] **Step 3: Implement `src/match.rs`**
 
 `norm` implementation: convert to NFC, lowercase, then repeatedly remove bracketed groups `(\[[^\]]*\]|\([^)]*\))` whose inner text satisfies `is_known_version_marker`, then remove the standalone suffix pattern ` - <digits> remaster` (case-insensitive), then replace every character that is not a letter, digit or whitespace with a space, then collapse whitespace and trim.
 
@@ -363,14 +363,14 @@ fn same_release(a: &Release, b: &Release, tol: f64) -> bool {
 
 The primary of a group is the member whose `source` is `SourceId::Spotify` when such a member exists, otherwise the member with the highest metadata completeness (count of `Some` fields among `album`, `track_no`, `duration_sec`, `isrc`, `year`); ties break on the lower `source_item_id` for determinism. `sources` is the sorted unique list of member sources.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod match;` to `src/lib.rs`.
 
 Run: `cargo test --test matching`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -401,7 +401,7 @@ git commit -m "feat(core): name normalization and release grouping"
   - `maxfetch::config::Credentials::load_from(dir: &Path) -> anyhow::Result<Credentials>` and `Credentials::save_to(&self, dir: &Path) -> anyhow::Result<()>` (writes mode 0600).
   - `maxfetch::config::ensure_private(path: &Path) -> anyhow::Result<bool>` — chmods the file to 0600 and returns `true` if the mode had to be tightened.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/config.rs`:
 ```rust
@@ -486,23 +486,23 @@ fn matching_duration_tolerance_can_be_overridden() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test config`
 Expected: FAIL with "unresolved import `maxfetch::config`".
 
-- [ ] **Step 3: Implement `src/config.rs`**
+- [x] **Step 3: Implement `src/config.rs`**
 
 Use `toml` for both files. `config_dir()` returns `$XDG_CONFIG_HOME/maxfetch` when `XDG_CONFIG_HOME` is set and non-empty, otherwise `dirs::home_dir()/".config"/"maxfetch"`. `state_path()` returns `$XDG_DATA_HOME/maxfetch/state.db` when `XDG_DATA_HOME` is set and non-empty, otherwise `dirs::data_dir()/maxfetch/state.db`. `Config::load_from(dir)` reads `dir/config.toml`, returning `Config::default()` when the file does not exist; a parse error is propagated with the file path in the message. `Config::save_to(dir)` creates the directory and writes `dir/config.toml` with `toml::to_string_pretty`. `Credentials::save_to(dir)` writes `dir/credentials.toml` and immediately sets mode 0600 on unix. `ensure_private` returns `false` when the file is already 0600 or absent.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod config;` to `src/lib.rs`.
 
 Run: `cargo test --test config`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -537,7 +537,7 @@ git commit -m "feat(core): config, credentials and XDG paths"
   - `Db::upsert_release(&self, release: &Release) -> anyhow::Result<()>` — writes the release into the `releases` cache under `key = match_key(release)` (`maxfetch::match::match_key`), storing `source_id` and the JSON `payload`, refreshing `fetched_at` to now and `expires_at` to now + 7 days; a repeated write for the same key replaces the row (`INSERT ... ON CONFLICT(key) DO UPDATE`).
   - `Db::get_release(&self, key: &str) -> anyhow::Result<Option<Release>>` — reads the row by `key` (the `match_key`) and returns `None` when the row is absent; the caller decides whether the entry is still fresh by comparing `expires_at` with the current time. Also expose `Db::release_is_fresh(&self, key: &str) -> anyhow::Result<bool>` (`true` only when a row exists and `expires_at` is later than now) so the pipeline does not have to re-implement the 7-day check.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/db.rs`:
 ```rust
@@ -635,23 +635,23 @@ fn release_cache_round_trips_and_expires() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test db`
 Expected: FAIL with "unresolved import `maxfetch::db`".
 
-- [ ] **Step 3: Implement `src/db.rs`**
+- [x] **Step 3: Implement `src/db.rs`**
 
 Use `rusqlite` 0.41 with the `params![]` macro from `rusqlite::params`. Open with `Connection::open(path)`, create the parent directories first, then set `PRAGMA foreign_keys=ON` with `conn.pragma_update(None, "foreign_keys", true)` and WAL with `conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))`. The WAL pragma is the one exception to `pragma_update`: `PRAGMA journal_mode=WAL` returns a row, and `pragma_update` runs the statement through `execute`, which fails with "Execute returned results" — so `query_row` is required here, and the returned mode string is ignored. Store `source` as the `SourceId::as_str()` string and `container` as `Container::as_str()`; convert back on read. Store `acquired_at` as an RFC 3339 UTC timestamp produced by `chrono::Utc::now().to_rfc3339()`. `duplicate_groups` selects every track with a non-null `duplicate_of`, loads the winners, and groups them by winner id; the `conflict` flag is computed as described in the Interfaces block. `upsert_release` stores `serde_json::to_string(release)` in `payload` with `source_id` from `release.source.as_str()` and `key = match_key(release)`; `fetched_at` and `expires_at` are RFC 3339 UTC strings from `chrono::Utc::now()` and `chrono::Utc::now() + chrono::Duration::days(7)`. `get_release` parses `payload` back into `Release` and returns `None` for an unknown key. `release_is_fresh` compares the stored `expires_at` string against `Utc::now().to_rfc3339()` lexicographically, which is valid for RFC 3339 UTC timestamps.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod db;` to `src/lib.rs`.
 
 Run: `cargo test --test db`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -673,7 +673,7 @@ git commit -m "feat(core): sqlite state and track repository"
   - `maxfetch::library::relative_path(release: &Release, ext: &str) -> String` — `"<Artist>/<Album>/<NN> <Title>.<ext>"`, album defaulting to `Singles`, `NN` being a zero-padded two-digit track number or `01` when `track_no` is `None`.
   - `maxfetch::library::absolute_path(root: &Path, release: &Release, ext: &str) -> PathBuf`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/library.rs`:
 ```rust
@@ -727,23 +727,23 @@ fn missing_album_falls_back_to_singles() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test library`
 Expected: FAIL with "unresolved import `maxfetch::library`".
 
-- [ ] **Step 3: Implement `src/library.rs`**
+- [x] **Step 3: Implement `src/library.rs`**
 
 Truncation to 240 bytes must not cut a multi-byte character in half: cut at a byte offset that is a character boundary and, if possible, at the last space before it.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod library;` to `src/lib.rs`.
 
 Run: `cargo test --test library`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -772,7 +772,7 @@ git commit -m "feat(core): library paths and filename sanitization"
   - `duration_sec` ← the track's own time base is read as `track.time_base`, falling back to `MediaInfo::time_base` when the track carries none; the duration is `track.duration` (or `MediaInfo::from_track(&track).duration`, the first non-`None`). One tick is `numer/denom` seconds, so `duration_sec = duration.get() as f64 * time_base.denom as f64 / time_base.numer as f64`. `TimeBase::calc_duration(duration)` returns the same span as a `Time`, not as bare seconds, so it still needs that conversion to a value in seconds; there is no ready-made "seconds" accessor. `duration_sec` is `None` when either the duration or the time base is absent, and it is never guessed.
   - `bitrate_kbps` ← derived from the file size and `duration_sec` (`size * 8 / duration_sec / 1000`), `None` when `duration_sec` is `None`.
 
-- [ ] **Step 1: Create the fixtures**
+- [x] **Step 1: Create the fixtures**
 
 Generate two FLAC files with `ffmpeg` (available on this machine) and commit them:
 
@@ -783,7 +783,7 @@ ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -c:a flac -ar 48000 -sample_f
 ```
 Expected: two files exist, each roughly 20-40 KB.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/probe.rs`:
 ```rust
@@ -818,12 +818,12 @@ fn probe_fails_on_a_missing_file() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test probe`
 Expected: FAIL with "unresolved import `maxfetch::probe`".
 
-- [ ] **Step 4: Implement `src/probe.rs`**
+- [x] **Step 4: Implement `src/probe.rs`**
 
 symphonia 0.6 split its docs into per-crate modules; the umbrella crate only re-exports them. The probe API is `symphonia::default::get_probe() -> &'static Probe`, and the only entry point is:
 
@@ -847,14 +847,14 @@ Duration comes from `Duration::get(self) -> u64`, in ticks of the track's own ti
 
 Map the probed format to a `Container`: FLAC → `Flac`, WAV → `Wav`, AIFF → `Aiff`, MP3 → `Mp3` (`MpaReader`; `Mp3Reader` is only a deprecated alias), Ogg/Opus → `Opus`, MP4/M4A → `M4aAac`, WebM/Matroska → `Webm`. FLAC bit depth comes from the codec parameters' `bits_per_sample` (the STREAMINFO value); when it is absent, fall back to `bits_per_coded_sample`. `symphonia::default::get_codecs() -> &'static CodecRegistry` is only needed if a codec is instantiated, which header-only probing never does.
 
-- [ ] **Step 5: Declare the module and run the test**
+- [x] **Step 5: Declare the module and run the test**
 
 Add `pub mod probe;` to `src/lib.rs`.
 
 Run: `cargo test --test probe`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -879,7 +879,7 @@ git commit -m "feat(core): probe real file quality with symphonia"
 
   Tag type per container (lofty has no Matroska/WebM support at all): `TagType::VorbisComments` for `Flac`, `Opus` and Ogg/Vorbis; `TagType::Id3v2` for `Mp3`; `TagType::Mp4Ilst` for `M4aAac`; `TagType::RiffInfo` for `Wav`; `TagType::AiffText` for `Aiff`. For `Webm` there is no tag type: `write_tags` writes nothing and the file keeps only the JSON sidecar from Task 9. `Alac` inside MP4 uses `Mp4Ilst` as well.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/tags.rs`:
 ```rust
@@ -969,12 +969,12 @@ fn lossy_comment_format_is_exact() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test tags`
 Expected: FAIL with "unresolved import `maxfetch::tags`".
 
-- [ ] **Step 3: Implement `src/tags.rs`**
+- [x] **Step 3: Implement `src/tags.rs`**
 
 Use `lofty` 0.25. Read with `lofty::read_from_path(path) -> Result<TaggedFile, FileParseError>`; that `TaggedFile` implements `TaggedFileExt`, so use `file_type() -> FileType` to choose the tag type and `tag(TagType)` / `tag_mut(TagType)` to reach the container's existing tag.
 
@@ -988,14 +988,14 @@ Writing:
 
 For `Container::Webm`, lofty has no Matroska/WebM reader: `write_tags` returns `Ok(())` without touching the file and `read_tags` reports an empty `quality_comment`, so the `.webm` fallback relies on the sidecar written in Task 9. Do not look for a Matroska tag type; `FileType::Custom` is the closest lofty gets and it is not written.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod tags;` to `src/lib.rs`.
 
 Run: `cargo test --test tags`
 Expected: PASS, 4 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1018,7 +1018,7 @@ git commit -m "feat(core): tag writing and lossy marker"
   - `maxfetch::fetch::download_to_file(client: &reqwest::Client, url: &str, dest: &Path, sink: &dyn ProgressSink) -> anyhow::Result<()>` — streams the body into `dest.with_extension("part")` and renames it to `dest` only after a complete transfer; on error the `.part` file is left in place and the error is returned.
   - `maxfetch::fetch::http_client(timeout_sec: u64) -> anyhow::Result<reqwest::Client>` — a client with a browser-like User-Agent, cookies enabled and the given timeout.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fetch.rs`. The test serves a fixed byte payload from a tiny local HTTP server built on `std::net::TcpListener` in a background thread — no new dependencies, and no `file://` URL anywhere:
 ```rust
@@ -1067,23 +1067,23 @@ async fn downloads_a_file_and_renames_it() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test fetch`
 Expected: FAIL with "unresolved import `maxfetch::fetch`".
 
-- [ ] **Step 3: Implement `src/fetch.rs`**
+- [x] **Step 3: Implement `src/fetch.rs`**
 
 Use `reqwest::Response::bytes_stream()` with the `stream` feature and `futures_util::StreamExt::next`. Compute `total` from the `Content-Length` header when present. Write into `dest` with the extension replaced by `part` (`dest.with_extension("part")`), `std::fs::File::create` it, and `tokio::fs::rename` it to `dest` at the end. Report progress through the sink after every chunk.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod fetch;` to `src/lib.rs`.
 
 Run: `cargo test --test fetch`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1105,7 +1105,7 @@ git commit -m "feat(core): streaming http downloader with atomic rename"
   - `maxfetch::media::ffmpeg_available(ffmpeg_path: &str) -> bool`.
   - `maxfetch::media::write_sidecar(path: &Path, payload: &serde_json::Value) -> anyhow::Result<()>` — writes `<path>.json` next to the media file.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/media.rs`:
 ```rust
@@ -1143,23 +1143,23 @@ fn sidecar_json_is_written_next_to_the_file() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test media`
 Expected: FAIL with "unresolved import `maxfetch::media`".
 
-- [ ] **Step 3: Implement `src/media.rs`**
+- [x] **Step 3: Implement `src/media.rs`**
 
 `remux_to_opus` spawns `ffmpeg` and fails when the exit code is non-zero, including the tail of stderr in the error message. `ffmpeg_available` runs `ffmpeg -version` and checks the exit status.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod media;` to `src/lib.rs`.
 
 Run: `cargo test --test media`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1186,7 +1186,7 @@ git commit -m "feat(core): ffmpeg remux helper and sidecar metadata"
   - `maxfetch::sources::enabled_in(ids: &[SourceId], config: &Config) -> Vec<SourceId>` — the single selection function: returns the entries of `ids` that are listed in `config.sources.enabled`, preserving the input order. An unknown name in the config is logged with `tracing::warn!` and ignored. Every consumer (pipeline, TUI, CLI) calls this and nobody re-implements the string matching.
   - `maxfetch::sources::is_enabled(id: &SourceId, config: &Config) -> bool` — the per-id helper `enabled_in` is built on; it compares `id.as_str()` against `config.sources.enabled`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/source_trait.rs`:
 ```rust
@@ -1211,23 +1211,23 @@ fn enabled_in_follows_the_configured_list() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test source_trait`
 Expected: FAIL with "unresolved import `maxfetch::sources`".
 
-- [ ] **Step 3: Implement `src/sources/mod.rs`**
+- [x] **Step 3: Implement `src/sources/mod.rs`**
 
 Define the trait exactly as in the Interfaces block, with `#[async_trait]`. `registry` returns an empty `Vec` for now; a comment marks the place where the stage plans register their sources. `enabled_in` walks `ids` in order and keeps those for which `is_enabled(id, config)` is true; `is_enabled` compares `id.as_str()` against `config.sources.enabled`. A name in `config.sources.enabled` that matches no `SourceId::as_str()` is logged with `tracing::warn!` and ignored.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod sources;` to `src/lib.rs`.
 
 Run: `cargo test --test source_trait`
 Expected: PASS, 2 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1254,7 +1254,7 @@ git commit -m "feat(core): source trait, capabilities and registry"
   - `maxfetch::pipeline::Pipeline::source_statuses(&self) -> Vec<SourceStatus>` — the canonical name of this method is `source_statuses` (plural), not `source_status`; the stage plans call exactly `source_statuses()`.
   - `maxfetch::pipeline::Pipeline::db(&self) -> &Db`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/pipeline.rs` with a fake source implementing the trait:
 
@@ -1426,12 +1426,12 @@ async fn a_three_of_twelve_release_is_a_partial_success_and_is_reported() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test pipeline`
 Expected: FAIL with "unresolved import `maxfetch::pipeline`".
 
-- [ ] **Step 3: Implement `src/pipeline.rs`**
+- [x] **Step 3: Implement `src/pipeline.rs`**
 
 `search` first checks the release cache and only then the network. It derives `key = match_key(&Release { artist: "", title: q.text, album: None, .. })` when the query is a plain text query and calls `Db::release_is_fresh(&key)`; a fresh hit (written less than 7 days ago) returns the cached release as a single group without contacting any source, so a repeated request in the same week does not re-query the sources. On a miss it runs `tokio::join!`-style concurrency over every source the pipeline holds whose id passes `sources::enabled_in(&ids, &config)` — `Pipeline::new` receives the full registry, so the filter is applied here, not in `registry`: spawn each enabled source's `search`/`resolve` into a `tokio::task`, join them all, and collect the results. A source that returns an error is logged with `tracing::warn!` and contributes nothing; it never aborts the run. The surviving releases are grouped with `group_releases(..., config.matching.duration_tolerance_sec as f64)`; every grouped release is written back with `Db::upsert_release` under its own `match_key`, and the query key additionally gets the primary release of the first group (with `artist` empty and `album` `None`, so it hashes to the query key). `Db::upsert_release` refreshes `expires_at` to now + 7 days. With an empty source registry (the core build) `search` returns the cache hit or an empty vector; that is not an error.
 
@@ -1439,14 +1439,14 @@ Expected: FAIL with "unresolved import `maxfetch::pipeline`".
 
 `download` takes the whole ranked list and applies the rejection rule from spec §7.5 literally: a candidate is dropped when the measured quality is worse than the claimed quality, or when its download fails, and the loop then tries the next candidate in descending quality order. Concretely, for each candidate in order: download into `<library>/.tmp/<uuid>.part`; probe the file; compare the measured quality with `candidate.quality` using `compare_quality(&measured, &claimed)` — `Less` means the file delivers less than the source promised, so the candidate is rejected with a reason naming the claim and the measurement, the temporary file is removed, `attempts` is incremented and the loop continues with the next candidate. A download error is handled the same way (rejected with the error text, next candidate). For the first candidate that passes: write the tags with the **measured** quality, compute `absolute_path(&config.library.path, &candidate.release, ext)` with the extension taken from the measured container, create the parent directories, move the file out of `.tmp` into the library, call `dedup::register(&self.config, &self.db, &candidate, &final_path, measured_quality.clone(), candidate.release.duration_sec)` (which marks a loser `duplicate_of` when the track is already known — the file stays on disk), write the `TrackRecord`/download log row using the id that `register` returned (`DedupOutcome::Inserted { id }` for a new track, `DedupOutcome::Duplicate { winner_id, loser_id }` for a known one), and return `DownloadResult { rejected: false, attempts, .. }`. When the list is exhausted every attempt failed: return the last rejection with `rejected: true`, an empty `path` and `attempts` equal to the number of candidates tried. Nothing is ever transcoded.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod pipeline;` to `src/lib.rs`.
 
 Run: `cargo test --test pipeline`
 Expected: PASS, 5 tests — `tests/pipeline.rs` holds five tests in total: the four of Step 1 plus the release-cache test of Step 5.
 
-- [ ] **Step 5: Add the release-cache test**
+- [x] **Step 5: Add the release-cache test**
 
 Append to `tests/pipeline.rs` a source that counts how many times it was asked:
 
@@ -1495,7 +1495,7 @@ async fn a_repeated_search_within_seven_days_uses_the_cache() {
 Run: `cargo test --test pipeline`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -1520,7 +1520,7 @@ git commit -m "feat(core): fetch pipeline with probe, tagging, dedup and release
   - `maxfetch::dedup::DeletionPlan` — `struct { id: i64, path: String, winner_path: String, reason: String }`.
   - `maxfetch::dedup::apply_deletion(db: &Db, plans: &[DeletionPlan]) -> anyhow::Result<usize>` — deletes the files listed in `plans` and their rows, and returns the number of removed files.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/dedup.rs`:
 ```rust
@@ -1646,12 +1646,12 @@ fn the_duration_tolerance_comes_from_the_config() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test dedup`
 Expected: FAIL with "unresolved import `maxfetch::dedup`".
 
-- [ ] **Step 3: Implement `src/dedup.rs`**
+- [x] **Step 3: Implement `src/dedup.rs`**
 
 `register` must run inside a single `BEGIN IMMEDIATE` transaction: look up by ISRC, then by `match_key`, then by artist+title within `config.matching.duration_tolerance_sec` (read from the `Config` argument, cast to `f64`; the constant 2 must not appear in `src/dedup.rs`); compare the found track's quality with the new one using `compare_quality`; the better one stays canonical and the other is marked `duplicate_of`. When the two qualities compare equal the group is a conflict and the loser is still marked, but `plan_deletion` must not list conflicts.
 
@@ -1661,14 +1661,14 @@ Expected: FAIL with "unresolved import `maxfetch::dedup`".
 
 Callers outside the pipeline (the CLI and the library commands) pass `&Config::default()` or the loaded config; the tolerance only affects the artist+title fallback, so the default of 2 seconds keeps the existing tests green.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod dedup;` to `src/lib.rs`.
 
 Run: `cargo test --test dedup`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1696,7 +1696,7 @@ git commit -m "feat(core): deduplication by isrc with explicit deletion"
   - `maxfetch::cli::TrackInput` — `struct { artist: String, title: String, album: Option<String>, isrc: Option<String> }`.
   - `maxfetch::cli::ExportEvent` — `struct { kind: String, detail: String }` — the minimal progress event shape that `ndjson_progress_line` serializes.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/cli.rs`:
 ```rust
@@ -1794,12 +1794,12 @@ fn wide_credentials_mode_prints_a_warning() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test cli`
 Expected: FAIL with "unresolved import `maxfetch::cli`".
 
-- [ ] **Step 3: Implement `src/cli.rs`**
+- [x] **Step 3: Implement `src/cli.rs`**
 
 Use `clap` derive. Structure:
 
@@ -1835,7 +1835,7 @@ pub enum Command {
 
 `fetch --input <csv>` reads the file with `read_input_csv` and loads every row into the library queue: each `TrackInput` becomes a search/fetch target (artist + title, with `album` and `isrc` passed as matching hints), and the rows are processed in file order, one track at a time, so a bad row does not stop the others. With `--dry-run` the command only prints the planned rows; otherwise the normal fetch flow runs per row and the per-track results are summarized as добыто/пропущено.
 
-- [ ] **Step 4: Wire up `src/main.rs` and run the test**
+- [x] **Step 4: Wire up `src/main.rs` and run the test**
 
 `src/main.rs` becomes:
 ```rust
@@ -1854,7 +1854,7 @@ async fn main() -> anyhow::Result<()> {
 Run: `cargo test --test cli`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1882,7 +1882,7 @@ git commit -m "feat(core): headless cli"
   - `maxfetch::tui::DownloadItem` — `struct { title: String, source: SourceId, state: String, transferred: u64, total: Option<u64>, speed: Option<u64>, detail: Option<String> }`.
   - `maxfetch::tui::LogEntry` — `struct { level: String, message: String }`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/tui.rs`:
 ```rust
@@ -1943,12 +1943,12 @@ fn changing_screens_resets_the_scroll() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test tui`
 Expected: FAIL with "unresolved import `maxfetch::tui`".
 
-- [ ] **Step 3: Implement the TUI**
+- [x] **Step 3: Implement the TUI**
 
 Use `ratatui` 0.30 and `crossterm` 0.29 with the `event-stream` feature. `run` creates the terminal with `ratatui::init() -> DefaultTerminal` (which is `Terminal<CrosstermBackend<Stdout>>` and enters the alternate screen), spawns a task reading `crossterm::event::EventStream::new()` (the `Stream<Item = io::Result<Event>>` from `crossterm::event`, requiring `event-stream`), renders on a tick, and restores the terminal with `ratatui::restore()` on exit.
 
@@ -1962,14 +1962,14 @@ The Candidates screen shows, per candidate: the source badge, the measured-or-cl
 
 Scrolling (spec section 11 «Что остаётся за строителем» names the scrollbars, so the state must exist): the results panel and the downloads panel each own a `ScrollState` and render a scrollbar on their right edge. In `render`, after drawing `List`/`Table` inside the panel's `Rect`, draw `ratatui::widgets::Scrollbar::new(ScrollbarOrientation::VerticalRight)` with `frame.render_stateful_widget(scrollbar, column_rect, &mut ScrollbarState::new(len).position(app.results_scroll.position() as usize))`; ratatui 0.30.2 exposes `Scrollbar`, `ScrollbarOrientation` and `ScrollbarState` from `ratatui::widgets`, and `ScrollbarState::new(content_len)` is the only constructor. The scrollbar is drawn only when `len > viewport_height` so short lists do not show a dead thumb. `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` adjust `results_scroll` on the Results and Candidates screens and `downloads_scroll` on the Downloads screen through `App::scroll_results`/`App::scroll_downloads`, which clamp to the list length. Both scroll states reset to offset 0 on every screen change (`Tab`/`Shift+Tab`), when a new search replaces `groups`, and when the selection moves to another list.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod tui;` to `src/lib.rs`.
 
 Run: `cargo test --test tui`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1994,7 +1994,7 @@ git commit -m "feat(core): tui shell and screens"
   - `maxfetch::auth::login(source: &str, credentials: &mut Credentials) -> anyhow::Result<()>` (async) — performs the interactive login of the given source and stores the result in the credentials file; in this task it returns a clear "not implemented in the core build" error for every source, and the stage plans replace that branch with the real flow.
   - `maxfetch::auth::save_credentials(credentials: &Credentials) -> anyhow::Result<()>` — writes the credentials file with mode 0600.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/auth.rs`:
 ```rust
@@ -2026,29 +2026,29 @@ async fn login_is_not_implemented_in_the_core_build() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test auth`
 Expected: FAIL with "unresolved import `maxfetch::auth`".
 
-- [ ] **Step 3: Implement `src/auth.rs`**
+- [x] **Step 3: Implement `src/auth.rs`**
 
 `auth_status` builds the list of all nine `SourceId`s and inspects the corresponding optional credential section: `Some(_)` → `AuthState::Ok`, `None` → `AuthState::Missing`. `login` currently returns `anyhow::bail!("login for {source} is not implemented in the core build")`.
 
-- [ ] **Step 4: Write `README.md`**
+- [x] **Step 4: Write `README.md`**
 
 Cover: what the tool does, the installation (`cargo install --path .`), the configuration (`config.toml` and `credentials.toml` with the 0600 requirement), the library layout, the CLI commands, the TUI keys, the source list with the current stage of each one, and the legal note:
 
 > Скачивание с Qobuz, Tidal и Deezer нарушает их условия использования. Bandcamp и Beatport легальны для уже купленного контента. Soulseek находится в серой зоне. Ответственность за использование несёт пользователь.
 
-- [ ] **Step 5: Declare the module and run the test**
+- [x] **Step 5: Declare the module and run the test**
 
 Add `pub mod auth;` to `src/lib.rs`.
 
 Run: `cargo test --test auth`
 Expected: PASS, 3 tests.
 
-- [ ] **Step 6: Add the `e2e` feature and the end-to-end test**
+- [x] **Step 6: Add the `e2e` feature and the end-to-end test**
 
 `Cargo.toml` gets a feature section; it is off by default, so the ordinary `cargo test` stays hermetic and fast:
 
@@ -2172,14 +2172,20 @@ fn search_fetch_scan_and_dedupe_dry_run() {
 Run: `cargo test --features e2e --test e2e`
 Expected: PASS, 1 test.
 
-- [ ] **Step 7: Run the whole suite**
+- [x] **Step 7: Run the whole suite**
 
 Run: `cargo test`
 Expected: all tests pass (the `e2e` test does not compile in this run).
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add -A
 git commit -m "feat(core): source status, auth stubs and readme"
 ```
+
+## Status
+
+Closed 2026-11-29 by audit against feature/core (HEAD 0d383de): all tasks implemented, suite green.
+
+- Task 2 lives in `src/matching.rs`, not `src/match.rs`.

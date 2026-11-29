@@ -66,7 +66,7 @@ The spec is a vision document; these inputs are implied by it but not covered by
   - `maxfetch::sources::qobuz::ceiling_from_limits(track_max: QobuzFormat, studio: bool) -> QualityCeiling` — `max_lossless = min(format_ceiling(track_max), account_ceiling(studio))` under the §7.4 ordering (depth, then rate); `reason` is `Some("нет подписки Studio, максимум FLAC-CD 16/44.1")` exactly when the account ceiling capped the result (`account_ceiling(studio) < format_ceiling(track_max)`), otherwise `None`. The tracked `format_id` of the account is the real limit; the `studio` flag only decides the account ceiling, so a 24/192 track on a non-Studio account yields a 16/44.1 ceiling with the reason, and a 16/44.1 track on a non-Studio account yields `None` (nothing was capped).
   - `maxfetch::sources::qobuz::best_format_within(ceiling: &QualityCeiling, wanted: QobuzFormat) -> QobuzFormat` — returns `wanted` when it fits the ceiling, otherwise the best ladder rung the ceiling allows.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fixtures/qobuz/bundle.js` with the minified fragment the scraper sees:
 
@@ -162,12 +162,12 @@ fn the_ladder_is_an_involution() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test qobuz_quality`
 Expected: FAIL with "unresolved import `maxfetch::sources::qobuz`".
 
-- [ ] **Step 3: Implement the scraping and the ladder in `src/sources/qobuz.rs`**
+- [x] **Step 3: Implement the scraping and the ladder in `src/sources/qobuz.rs`**
 
 Add `cargo add regex`. Hold the regex in a `static` built with `std::sync::LazyLock`, so no extra crate is needed. `from_format_id` is an exhaustive match on 5, 6, 7, 27 with `_ => None`; `quality_of` sets `bitrate_kbps: Some(320)` and `sample_rate: None` for `Mp3_320` and `None` for the three FLAC rungs; `format_ceiling` is the per-rung `Quality`; `account_ceiling` returns the 24/192000 `Quality` with Studio and the 16/44100 one without it; `ceiling_from_limits(track_max, studio)` takes their minimum under the §7.4 ordering and sets the Russian sentence verbatim in `reason` only when `account_ceiling(studio) < format_ceiling(track_max)`; `best_format_within` orders the rungs by `format_id` and returns `wanted` when `wanted.format_id() <= ceiling best rung`, else the greatest rung at or below the ceiling.
 
@@ -175,14 +175,14 @@ No network, no `qobuz-api` dependency in this task.
 
 **Dependency decision (resolves the `qobuz-api` 4.0.0 uncertainty).** In Task 2 run `cargo add qobuz-api@4.0.0` first. If the crate resolves and its API covers login, `track/get`, `album/get` and `track/getFileUrl`, `HttpQobuzClient` wraps it (priority 1, the preferred path: signature and deciphering stay in the crate). If the crate does not resolve, fails to build, or does not expose those endpoints, do **not** block: implement `HttpQobuzClient` directly over `reqwest` against `https://api.qobuz.com/track/getFileUrl` (and the matching metadata endpoints), walking the `format_id` ladder of §8.5 manually and computing the request signature with `sha2` (priority 2). Both variants satisfy the same `QobuzClient` trait, so no other task changes. Record in the commit message which variant was taken.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod qobuz;` to `src/sources/mod.rs` (create the file only if the stage 1b plans have not).
 
 Run: `cargo test --test qobuz_quality`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -210,7 +210,7 @@ git commit -m "feat(qobuz): app credential scraping and format ladder"
   - **Scraped-pair persistence.** The scraped `app_id`/`app_secret` are never thrown away: `login_with_key_refresh` writes the pair it used into the `[qobuz]` section of `credentials.toml` (`app_id`, `app_secret`) through `Credentials::save_to(dir)` (Task 4's `PersistedCredentials` write mutex). On the next start `from_credentials` uses the stored pair when both fields are non-empty and scrapes only when the pair is absent or the server answered with an authentication error. The status `ключи протухли, обновлены` is therefore a one-off, and a stored pair that keeps failing is diagnosed as `AuthState::Expired` rather than re-scraped on every run.
   - `maxfetch::sources::qobuz::KEY_REFRESH_COOLDOWN` — `const : std::time::Duration` = 60 s.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/qobuz_source.rs`:
 ```rust
@@ -425,12 +425,12 @@ async fn download_writes_the_streamed_bytes_to_dest() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test qobuz_source`
 Expected: FAIL with "unresolved import `maxfetch::sources::qobuz::QobuzSource`".
 
-- [ ] **Step 3: Implement the source**
+- [x] **Step 3: Implement the source**
 
 Add `cargo add qobuz-api@4.0.0`, `cargo add async-trait`, `cargo add --dev tiny_http`. Apply the dependency decision recorded in Task 1: wrap `qobuz-api` when it resolves and covers login / `track/get` / `album/get` / `track/getFileUrl`; otherwise implement `HttpQobuzClient` over `reqwest` against `https://api.qobuz.com` with the `sha2` signature and the §8.5 ladder. `HttpQobuzClient::new(timeout_sec)` holds `fetch::http_client(timeout_sec)`; `fetch_bundle` GETs `https://play.qobuz.com/bundle.js`; `login` fills `studio` from `user.credential.parameters.hires` (falling back to `lossless` when `hires` is absent); `track` maps the response into `QobuzTrack` and reads `album.max_format_id` as `max_format` (defaulting to `FlacCd` when the field is missing); `stream_url` asks for the signed URL of that `format_id`. No client-crate type appears in any signature above.
 
@@ -461,14 +461,14 @@ A stored pair is always tried first and never re-scraped while it works; the scr
 
 `resolve` accepts only `QueryItem::Track { source: Qobuz, id }` and maps each `QobuzTrack` into a `Release`; other item types are ignored. `candidates` recomputes the track, takes `wanted = track.max_format`, applies `best_format_within(&ceiling_from_limits(track.max_format, studio), wanted)` and emits exactly one `Candidate` at that format with `Locator::Qobuz { track_id, format_id }` and `quality_of(chosen)`. `download` calls `stream_url` and then `fetch::download_to_file(client, &url, dest, sink)`; it does not probe (the pipeline owns probing).
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test qobuz_source`
 Expected: PASS, 9 tests.
 
 Do not register the source in `registry` yet; Task 9 does that once every stage 2 source exists.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -491,7 +491,7 @@ git commit -m "feat(qobuz): source with key refresh and honest quality ceiling"
   - `maxfetch::oauth::authorization_url(auth_endpoint: &str, client_id: &str, redirect_uri: &str, scope: &str, state: &str, pkce: &Pkce) -> String` — adds `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge`, `code_challenge_method=S256`.
   - `maxfetch::oauth::percent_encode(value: &str) -> String`, `percent_decode(value: &str) -> String`, `form_body(pairs: &[(&str, &str)]) -> String`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/oauth_loopback.rs`:
 ```rust
@@ -574,12 +574,12 @@ async fn waiting_gives_up_after_the_timeout() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test oauth_loopback`
 Expected: FAIL with "unresolved import `maxfetch::oauth`".
 
-- [ ] **Step 3: Implement `src/oauth.rs`**
+- [x] **Step 3: Implement `src/oauth.rs`**
 
 Add `cargo add sha2 base64`. `Pkce::generate` takes 48 bytes from `/dev/urandom` through `std::fs::File` (falling back to `SystemTime` nanos mixed with the process id when the read fails) and maps six bits per character onto the 64-symbol alphabet, giving 64 characters from 48 bytes; the challenge is `URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))`.
 
@@ -587,14 +587,14 @@ Add `cargo add sha2 base64`. `Pkce::generate` takes 48 bytes from `/dev/urandom`
 
 `authorization_url` appends with `?` or `&` depending on the endpoint, then joins `form_body`'s pairs. `percent_encode` escapes everything outside `A-Z a-z 0-9 - . _ ~` as uppercase `%XX`; `percent_decode` is its inverse and leaves malformed sequences untouched.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod oauth;` to `src/lib.rs`.
 
 Run: `cargo test --test oauth_loopback`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -629,7 +629,7 @@ git commit -m "feat(oauth): pkce and loopback redirect server"
   - `maxfetch::auth::{SPOTIFY_AUTH_ENDPOINT, SPOTIFY_TOKEN_ENDPOINT, SPOTIFY_SCOPE, WAIT_MESSAGE}` — `"https://accounts.spotify.com/authorize"`, `"https://accounts.spotify.com/api/token"`, `"playlist-read-private playlist-read-collaborative"`, `"откройте ссылку в браузере и подтвердите доступ"`.
   - `auth::login("spotify", &mut Credentials)` replaces the core's bail branch: binds a `LoopbackServer` on the first free port of 42424..42427, announces the URL, waits 300 s, exchanges the code, stores `refresh_token` and saves at 0600.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `tests/fixtures/spotify/token_refresh.json`:
 
@@ -820,7 +820,7 @@ fn query_param(url: &str, name: &str) -> String {
 }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test --test spotify_refresh`
 Expected: FAIL with "no function or associated item named `with_refresh_hook` found for struct `SpotifySource`".
@@ -828,7 +828,7 @@ Expected: FAIL with "no function or associated item named `with_refresh_hook` fo
 Run: `cargo test --test auth_spotify`
 Expected: FAIL with "no function or item named `exchange_spotify_code` in `maxfetch::auth`".
 
-- [ ] **Step 3: Implement the refresh, the cell and the login flow**
+- [x] **Step 3: Implement the refresh, the cell and the login flow**
 
 `apply_refresh` is pure. It builds `form_body(&[("grant_type", "refresh_token"), ("refresh_token", t), ("client_id", id), ("client_secret", secret)])`, calls `exchange(base_url, &body)`, and returns `SpotifyCredentials { refresh_token: resp.refresh_token.or(existing.refresh_token), ..existing.clone() }`. `base_url` exists so a test can point at a mock.
 
@@ -855,7 +855,7 @@ Add `cargo add --dev tiny_http` if Task 2 has not. `PersistedCredentials::update
 
 `login("spotify", creds)` is `login_with("spotify", creds, LoginOptions::default())`. `login_with` binds the first free port of the range in `options.port_range`, generates `Pkce::generate()` and a `state` the same way, calls `expect_state`, builds the URL against `options.auth_endpoint` (or `SPOTIFY_AUTH_ENDPOINT`), stores it in the `last_login_url` cell and emits `tracing::info!("{WAIT_MESSAGE}: {url}")`. It awaits `wait_for_code(Duration::from_secs(300))`, exchanges the code at `options.token_endpoint` (or `SPOTIFY_TOKEN_ENDPOINT`), writes `creds.spotify.refresh_token` and saves to `options.dir` at 0600. Clear the URL cell when the flow ends, whether it succeeded or not. Leave the `bandcamp`, `soundcloud` and `qobuz` branches at the core's bail message; Task 9 replaces them, and it is Task 9 that deletes the `stage1b_login_hint` hand-off (see Task 9, the stage 1b test must be updated there).
 
-- [ ] **Step 4: Run the tests and the whole suite**
+- [x] **Step 4: Run the tests and the whole suite**
 
 Run: `cargo test --test spotify_refresh`
 Expected: PASS, 6 tests.
@@ -866,7 +866,7 @@ Expected: PASS, 2 tests.
 Run: `cargo test --test auth`
 Expected: PASS, but only after retargeting the core's `login_is_not_implemented_in_the_core_build` to a source that is still unimplemented (`login("tidal", ...)`), because `spotify` now works. Make exactly that edit in `tests/auth.rs`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -894,7 +894,7 @@ git commit -m "feat(spotify): refresh rotation, auth login and persisted credent
   - **`auth_state()` in user mode (semantics fixed here).** `SpotifySource::auth_state()` returns, for Spotify: `Missing` when `client_id` or `client_secret` is empty (the source cannot even use `client_credentials`, so there is nothing to authorize); `Expired` when the client pair is present and a `refresh_token` exists but a refresh has failed with `invalid_grant` (the `reauth_hint` is set); `Authenticated`/`Ok` when there is a valid token. An empty `refresh_token` with a present client pair is `Missing` — user mode is not configured, but client mode still works, and the TUI reports exactly this state (`{"нет авторизации"}` because playlists need a user token). Test `a_playlist_without_a_user_token_reports_the_hint` pins `AuthState::Missing` for that case.
   - `Pipeline::search` gains one rule inside the existing `QueryItem::Playlist` expansion branch: a `QueryItem::Playlist { source: Spotify, .. }` is expanded through `SpotifySource::playlist_releases` only when `mode() == User`; in `ClientCredentials` mode the source contributes zero releases and its `reauth_hint()` reaches the user through `SourceStatus.detail` (Task 9), the same channel the core plan uses for a skipped source. No signature changes.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fixtures/spotify/playlist_items.json` (one null, unavailable entry included):
 
@@ -969,12 +969,12 @@ async fn an_unreachable_api_fails_fast_instead_of_hanging() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test spotify_playlist`
 Expected: FAIL with "no function or associated item named `parse_playlist_items`".
 
-- [ ] **Step 3: Implement the playlist path**
+- [x] **Step 3: Implement the playlist path**
 
 `parse_playlist_items` takes `items`, prefers `element["item"]` and falls back to `element["track"]`, skips `null` entries and entries without an `id`, reads `external_ids.isrc`, `duration_ms`, `artists[0].name` (with `"Unknown"` for an empty array) and `album.name`.
 
@@ -986,7 +986,7 @@ Expected: FAIL with "no function or associated item named `parse_playlist_items`
 
 The `Pipeline::search` rule lives only in the `QueryItem::Playlist` expansion branch: for `Spotify`, call `playlist_releases` when `mode() == User`, otherwise contribute zero releases for that item and leave the hint to `SourceStatus.detail`. Do not add a log entry and do not change `Pipeline`'s signature; the core plan's search returns only `Vec<ReleaseGroup>`.
 
-- [ ] **Step 4: Run the test and the whole suite**
+- [x] **Step 4: Run the test and the whole suite**
 
 Run: `cargo test --test spotify_playlist`
 Expected: PASS, 4 tests.
@@ -994,7 +994,7 @@ Expected: PASS, 4 tests.
 Run: `cargo test --test pipeline`
 Expected: PASS, unchanged count. The playlist rule is additive and the core pipeline tests never ask for a Spotify playlist; nothing in `tests/pipeline.rs` changes.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1023,7 +1023,7 @@ git commit -m "feat(spotify): playlist reads with a user token"
   - `BandcampSource::lookup_purchases(&self, fan_id: u64, album_title: &str) -> anyhow::Result<Vec<RedownloadEntry>>` — `POST https://bandcamp.com/api/fancollection/1/search_items` with `{"fan_id":N,"search_key":"<album title>","search_type":"collection"}` and `Cookie: identity=<cookie>`; a 401/403 or an empty `redownload_urls` returns `Ok(vec![])` and marks the purchase state `Expired`.
   - `BandcampSource::with_lookups(creds: BandcampCredentials, hook: Box<dyn Fn(u64, &str) -> anyhow::Result<String> + Send + Sync>) -> BandcampSource`, `BandcampSource::without_credentials() -> BandcampSource`, `BandcampSource::purchase_state(&self) -> AuthState`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fixtures/bandcamp/album_collect.html`:
 
@@ -1112,12 +1112,12 @@ fn no_bandcamp_section_means_purchases_are_not_needed() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_purchased`
 Expected: FAIL with "no function or associated item named `fan_id_from_html` found for module `maxfetch::sources::bandcamp`".
 
-- [ ] **Step 3: Implement the purchase lookup**
+- [x] **Step 3: Implement the purchase lookup**
 
 `fan_id_from_html` finds the script element whose attribute list contains `data-tralbum-collect-info`, extracts the attribute value for both the single-quoted and the double-quoted spelling (Bandcamp emits single quotes), parses it as JSON and returns `fan_id` as `u64`.
 
@@ -1125,12 +1125,12 @@ Expected: FAIL with "no function or associated item named `fan_id_from_html` fou
 
 `lookup_purchases` POSTs the JSON body with `Cookie: identity=<cookie>`, `Content-Type: application/json` and the default `http_client` timeout. On a non-2xx status or an empty parsed list it sets the purchase state to `Expired`, logs `NO_PURCHASES_MESSAGE` at `tracing::warn!` and returns `Ok(vec![])`; on at least one entry it sets `Ok`. It never returns an error, so an expired cookie cannot abort a run. `with_lookups` injects the transport; `without_credentials` leaves `creds: None` and the state at `NotNeeded`.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test bandcamp_purchased`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1163,7 +1163,7 @@ git commit -m "feat(bandcamp): identity cookie and purchase lookup"
   - `maxfetch::sources::bandcamp::match_album_members(members: &[&str], track_titles: &[&str]) -> Vec<(String, u32)>` — the pure matching helper (see the algorithm above): `(member_name, track_no)` for each member that matched a title, in member order, unmatched members omitted.
   - `maxfetch::sources::bandcamp::verify_purchased_quality(path: &Path, claimed: &Quality) -> anyhow::Result<Option<Quality>>` — probes `path`; `Ok(None)` when the measured quality is strictly worse than `claimed` (the file is deleted first), `Ok(Some(measured))` otherwise.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fixtures/bandcamp/download_page.html`:
 
@@ -1392,12 +1392,12 @@ async fn a_file_below_its_claimed_quality_is_rejected_and_deleted() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_redownload`
 Expected: FAIL with "no function or associated item named `parse_download_page`".
 
-- [ ] **Step 3: Implement the redownload path**
+- [x] **Step 3: Implement the redownload path**
 
 Add `cargo add zip` (a reader for the album archive the spec mandates; it is not transcoding). `parse_download_page` finds the `id="pagedata"` element's `data-blob` attribute, unescapes `&quot;`, `&#39;` and `&amp;`, parses the JSON, reads `digital_items[0].downloads`, and emits `BandcampFormat::all()` order, skipping a key that is absent, has an empty `url`, or has `size_mb == 0` with an empty `encoding_name`. `size_mb` becomes `size_bytes` as `(size_mb * 1024.0 * 1024.0) as u64`; `size_mb: None` becomes `size_bytes: None`.
 
@@ -1411,12 +1411,12 @@ Add `cargo add zip` (a reader for the album archive the spec mandates; it is not
 
 `impl Source for BandcampSource::download` is the trait entry point for a purchased album: it calls `download_zip` into a scratch directory under `dest`'s parent, runs `match_album_members` against the release's tracklist to assign `track_no`, applies `verify_purchased_quality` to every matched member, and copies each surviving file into the pipeline's expected per-track location under `dest` (one file per matched track, named from the release), leaving tagging and the final move to the pipeline. A member that fails verification is dropped silently once its own `tracing::warn!` line is written; the call itself only returns an error when the archive cannot be fetched or unpacked at all. This closes the gap where a purchased album had no `Source::download` path at all.
 
-- [ ] **Step 4: Run the test**
+- [x] **Step 4: Run the test**
 
 Run: `cargo test --test bandcamp_redownload`
 Expected: PASS, 12 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1450,7 +1450,7 @@ git commit -m "feat(bandcamp): redownload formats, pagedata and album zip unpack
   - `SoundCloudSource::download_original(&self, candidate: &Candidate, dest: &Path, sink: &dyn ProgressSink) -> anyhow::Result<()>` — `yt-dlp -f <format_id> -o <dest> --username oauth --password <token> <url>`, then `probe`, deleting `dest` when the probe fails.
   - `SoundCloudSource::with_ytdlp(creds: SoundCloudCredentials, yt_dlp_path: String) -> SoundCloudSource`, `SoundCloudSource::without_credentials() -> SoundCloudSource`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/fixtures/soundcloud/track_lossless.json`:
 
@@ -1627,12 +1627,12 @@ async fn an_empty_oauth_token_is_treated_as_no_token() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soundcloud_original`
 Expected: FAIL with "no function or associated item named `parse_ytdlp_json`".
 
-- [ ] **Step 3: Implement the original-file path**
+- [x] **Step 3: Implement the original-file path**
 
 `parse_ytdlp_json` deserialises one `serde_json::Value` and reads `url`, `ext`, `format_id`, `abr`, `asr`, `audio_bitdepth`; `lossless` is true when `ext` is one of `flac`, `wav`, `aiff`, `alac` **and** `vcodec == "none"`, and in that case `bitrate_kbps` is forced to `None` even when `abr` is present. `m4a` is not in that list: a core `Container::M4aAac` is lossy, so an `m4a` original parses to `Container::M4aAac`, `lossless: false`, with its `abr` kept in `bitrate_kbps`.
 
@@ -1644,7 +1644,7 @@ Expected: FAIL with "no function or associated item named `parse_ytdlp_json`".
 
 `aac_candidate` builds the lossy `Candidate` from the stage 1b track object's `aac_160k` transcode with `bitrate_kbps: Some(160)` and `Locator::SoundCloud { track_id, format: SoundCloudFormat::Aac160 }`. The HLS download itself stays with the stage 1b path; this task does not touch it.
 
-- [ ] **Step 4: Run the test and the whole suite**
+- [x] **Step 4: Run the test and the whole suite**
 
 Run: `cargo test --test soundcloud_original`
 Expected: PASS, 8 tests.
@@ -1652,7 +1652,7 @@ Expected: PASS, 8 tests.
 Run: `cargo test --test soundcloud_source`
 Expected: PASS, 11 tests. The stage 1b suite is untouched in behaviour. §7.4 is now stated explicitly (no open decision): lossy candidates are dropped from the ranked list whenever a lossless alternative exists, so the stage 1b `the_only_candidate_is_the_lossy_aac_stream` test keeps `ranked.len() == 1` for a track that has **no** original; a track that has both yields `ranked.len() == 1` too, holding only the original. The AAC candidate survives as a separate entry in the candidate list and in the database (`lossless = false`), but never in the auto-select ranked list. If a stage 1b test asserted that a both-stream track's ranked list had two entries, that assertion is wrong under §7.4 and is corrected to `ranked.len() == 1` with the original first.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1684,7 +1684,7 @@ git commit -m "feat(soundcloud): oauth original file ranked above the aac transc
   - **End-to-end coverage (§10).** `tests/e2e_stage2.rs` under `#![cfg(feature = "e2e")]` runs a «поиск → fetch → library scan» scenario per stage 2 source against `tiny_http` mocks, so every authenticated path is exercised once end to end; run it with `cargo test --features e2e --test e2e_stage2`.
   - `maxfetch::tui::App::set_statuses(&mut self, statuses: Vec<SourceStatus>)` and `maxfetch::tui::App::status_lines(&self) -> Vec<String>` — one line per source; `App::render_status_line(&self, status: SourceStatus) -> String` maps a status to its line.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/stage2_end_to_end.rs`:
 ```rust
@@ -1916,12 +1916,12 @@ async fn search_fetch_and_library_scan_round_trip_on_a_mock_server() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test stage2_end_to_end`
 Expected: FAIL with "method `status` is not a member of trait `Source`".
 
-- [ ] **Step 3: Extend the trait, the registry, `auth login` and the TUI**
+- [x] **Step 3: Extend the trait, the registry, `auth login` and the TUI**
 
 Add `fn status(&self) -> SourceStatus` as a defaulted method on `Source` in `src/sources/mod.rs`; `source_statuses` maps a slice through `status()`. `registry` stays as the core left it: it returns **every** implemented source unconditionally, with no `enabled_in` check and no credential check inside it; only the callers filter. Qobuz is therefore always registered, its `status()` reporting `нет учётных данных` when its section is missing. Apply the `detail` table from Interfaces: `SpotifySource::status()` returns `нужна повторная авторизация` when `reauth_hint()` is set and `нет авторизации: только поиск и метаданные` when `auth_state() == Missing`; `BandcampSource::status()` returns `нет доступа к покупкам` / `покупки доступны` / `нет авторизации`; `SoundCloudSource::status()` returns `оригинал доступен` / `только AAC 160k: нет oauth_token`. Each is a trait impl (`impl Source for X { fn status ... }`), never an inherent method with the same name. Set capabilities as they are: Bandcamp `lossless: true`, SoundCloud `lossless: !oauth_token.is_empty()`, Spotify `metadata_only: true`.
 
@@ -1929,7 +1929,7 @@ Add `fn status(&self) -> SourceStatus` as a defaulted method on `Source` in `src
 
 `App::set_statuses` stores the vector in the existing `status` field; `status_lines` maps it through `render_status_line`. `render_status_line` builds `format!("{} — {}", id.as_str(), text)` where `text` is, in order: `недоступен по сети` when the detail contains `не резолвится`; `нет авторизации` when `auth == Missing` and there is no detail; the detail verbatim otherwise. The TUI never invents a quality claim and never translates a source's own sentence.
 
-- [ ] **Step 4: Run the test, the e2e test and the whole suite**
+- [x] **Step 4: Run the test, the e2e test and the whole suite**
 
 Run: `cargo test --test stage2_end_to_end`
 Expected: PASS, 10 tests.
@@ -1943,9 +1943,15 @@ Expected: PASS after the hint-text update from Step 3 (the old `stage1b_login_hi
 Run: `cargo test`
 Expected: all tests pass, including every core plan test.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
 git commit -m "feat(stage2): register qobuz, oauth logins and honest source statuses"
 ```
+## Status
+
+Closed 2026-11-29 by audit against feature/core (HEAD 0d383de): all tasks implemented, suite green.
+
+- Task 5 has no `QueryItem::Playlist` branch in `src/pipeline.rs`; `SpotifySource` expands playlists itself (`src/sources/spotify.rs` `fetch_playlist`), same behavior and tests.
+- Task 9: there is no `src/tui/app.rs`; `App` lives in `src/tui/mod.rs`.

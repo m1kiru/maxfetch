@@ -64,7 +64,7 @@ The spec is a vision document; these inputs are implied by it but not covered by
   - `maxfetch::sources::soulseek::into_candidate(peer: &PeerCandidate, release: &Release) -> Candidate` — builds a `Candidate` with `Locator::Soulseek { username, filename, size }`.
   - `maxfetch::sources::soulseek::describe_peer(peer: &PeerCandidate) -> String` — `"пир <username>: скорость <speed>, слотов <slots>"`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/soulseek_selection.rs`:
 ```rust
@@ -232,12 +232,12 @@ fn into_candidate_carries_the_soulseek_locator() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soulseek_selection`
 Expected: FAIL with "unresolved import `maxfetch::sources::soulseek`".
 
-- [ ] **Step 3: Implement `src/sources/soulseek.rs`**
+- [x] **Step 3: Implement `src/sources/soulseek.rs`**
 
 Add the dependency first: `cargo add soulseek-rs-lib@20.0.0`. The crate is imported as `use soulseek_rs::{Client, DownloadStatus, File, SearchResult};`. There is no typed attribute enum and no public response wrapper in this version: attribute data arrives only as `File::attribs: HashMap<u32, u32>`, keyed by the numeric codes the protocol uses, and `File` exposes `name: String`, `size: u64` and `attribs`.
 
@@ -247,14 +247,14 @@ Add the dependency first: `cargo add soulseek-rs-lib@20.0.0`. The crate is impor
 
 `rank_peers` filters `slots > 0`, then sorts with `compare_quality` on the quality first (`Greater` means better, so compare the second against the first), then compares `slots`, `speed` and `size` descending.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod soulseek;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test soulseek_selection`
 Expected: PASS, 15 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -280,7 +280,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(soulseek): peer model,
   - `maxfetch::sources::soulseek::SoulseekSource` — `struct` with `SoulseekSource::new(credentials: SoulseekCredentials, download: DownloadConfig) -> SoulseekSource` (never touches the network, never constructs a `Client`), plus `pub fn peers(&self) -> Vec<PeerCandidate>`.
   - `impl Source for SoulseekSource`: `id` → `SourceId::Soulseek`; `capabilities` → `Capabilities { audio: true, metadata_only: false, lossless: true, needs_auth: true }`; `auth_state` → `AuthState::Missing` when username or password is empty, else `AuthState::Ok`; `search` splits the query text into the Soulseek search string; `resolve` returns the search results for a URL-shaped query; `candidates` ranks the peers found for the release; `download` runs `download_ranked` over the peers for the candidate's locator.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/soulseek_client.rs`:
 ```rust
@@ -432,12 +432,12 @@ fn a_source_without_credentials_is_missing() {
 ```
 Import `SoulseekSource` from `maxfetch::sources::soulseek` alongside the rest.
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soulseek_client`
 Expected: FAIL with "unresolved import `download_ranked`".
 
-- [ ] **Step 3: Implement the client layer**
+- [x] **Step 3: Implement the client layer**
 
 `drain_transfer` is a blocking loop over the std mpsc `Receiver<DownloadStatus>`: `events.recv_timeout(stall_timeout)`; `Ok(DownloadStatus::InProgress { bytes_downloaded, total_bytes, speed_bytes_per_sec })` calls `sink.on_progress(bytes_downloaded, Some(total_bytes))`, remembers `total_bytes`, logs the speed at `trace!` level and continues; `Ok(DownloadStatus::Queued)` and `Ok(DownloadStatus::Paused { .. })` continue; any status where `is_terminal()` holds ends the loop — `Completed` calls `sink.on_finished(total)` and returns the remembered total, `Failed(Some(msg))` returns `anyhow::bail!("{msg}")`, `Failed(None)` returns `anyhow::bail!("transfer failed")`, `Cancelled` returns `anyhow::bail!("transfer cancelled")`, `TimedOut` returns `anyhow::bail!("transfer timed out")`; `Err(RecvTimeoutError::Timeout)` returns `anyhow::bail!("transfer stalled after {}s", stall_timeout.as_secs())`; `Err(RecvTimeoutError::Disconnected)` returns `anyhow::bail!("peer disconnected")`.
 
@@ -445,12 +445,12 @@ Expected: FAIL with "unresolved import `download_ranked`".
 
 `LibSoulseekTransfer` (private to `src/sources/soulseek.rs`) implements `Transfer` on top of `soulseek-rs-lib` 20.0.0. The trait method is synchronous, so `fetch` does all its work inside `tokio::task::spawn_blocking(...)` and the async `Source::download` awaits that handle; no `block_on` is used anywhere. The exact sequence is: `Client::new(username, password)` (the two-argument constructor; `Client::with_settings(settings)` is the alternative when non-default settings are needed and its fields are not used by this plan), `client.connect()?`, `client.login()?` (returns `Result<bool>`; `false` means bad credentials and is surfaced as "Soulseek отклонил логин"). Search is `client.search(&query, timeout)? -> Vec<SearchResult>`, and every `SearchResult { username, slots, speed, files, .. }` contributes one `PeerCandidate` per `File` through `peer_from_file(&sr.username, sr.slots, sr.speed, &file.name, file.size, &file.attribs)`, dropping the `None`s. Download is `client.download(filename.clone(), username.clone(), size, download_dir)? -> (Download, std::sync::mpsc::Receiver<DownloadStatus>)`; the receiver is passed straight to `drain_transfer` with `Duration::from_secs(download_config.stall_timeout_sec)` (the `DownloadConfig` field, not anything on `Download`) as the stall budget, and the returned `Download` value is kept alive for as long as the loop runs. The `Client` is never given shared directories, never binds a listen port and never calls UPnP/NAT-PMP. Searches are spaced by a short sleep to avoid flood disconnects. The client is constructed and dropped inside each `fetch` call, i.e. inside its own `spawn_blocking` closure, so no `Client` is shared across threads.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test soulseek_client`
 Expected: PASS, 11 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -481,7 +481,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(soulseek): blocking cl
   - `maxfetch::youtube::binary_status(path: &str) -> Option<String>` — `None` when `<path> --version` exits 0, otherwise `Some("yt-dlp не найден: <path>")`.
   - `maxfetch::youtube::is_playlist_url(url: &str) -> bool` — true for a URL containing `list=`.
 
-- [ ] **Step 1: Create the fixtures and the failing test**
+- [x] **Step 1: Create the fixtures and the failing test**
 
 `tests/fixtures/youtube/playlist.json`:
 ```json
@@ -605,23 +605,23 @@ fn playlist_urls_are_recognized() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test youtube_parse`
 Expected: FAIL with "unresolved import `maxfetch::youtube`".
 
-- [ ] **Step 3: Implement `src/youtube.rs`**
+- [x] **Step 3: Implement `src/youtube.rs`**
 
 `run_json` spawns `std::process::Command::new(yt_dlp_path).args(args).output()`, propagates a spawn error as `anyhow::Error` whose message names `yt-dlp`, fails on a non-zero exit including the tail of stderr, and parses stdout with `serde_json::from_slice`. `binary_status` runs `Command::new(path).arg("--version")` and returns the Russian message on a spawn error or a non-zero status. `bestaudio_quality` iterates `formats`, ignores entries without `abr`, keeps the highest, and reads `asr`/`abr` as `f64` then converts. `parse_video` reads the string fields defensively: a missing `track` falls back to `title`, a missing `artist` to `uploader` then `channel`; a trailing ` - Topic` (case-insensitive) is stripped from whichever artist source won, and `Topic` alone falls through to `"Unknown Artist"`; a missing title is an error mentioning the video id when present. A `duration` above `MAX_TRACK_SECONDS` (900) is an error naming the video as a DJ set or radio broadcast; a missing `duration` is not a rejection, it just leaves the length unknown.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod youtube;` to `src/lib.rs`.
 
 Run: `cargo test --test youtube_parse`
 Expected: PASS, 10 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -651,7 +651,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(youtube): yt-dlp json 
   - `maxfetch::sources::youtube::split_artist_title(filename: &str) -> Option<(String, String)>` — the one splitter this task uses. Input is a file name of the shape `<artist> - <title>.<ext>`; the stem is taken first, then split on the first ` - ` separator (case-insensitive ` - ` with optional surrounding spaces is not required: the separator is the literal ` - `). `Some((artist, title))` with both sides trimmed and non-empty when a separator exists; `None` when the stem has no ` - ` or either side would be empty. This replaces every "`release_from_filename`-style splitting" reference in this task; `soulseek::release_from_filename` stays a Soulseek-only helper with its own fallback contract.
   - `maxfetch::sources::youtube::YoutubeSource` — `struct` with `new(config: &YoutubeConfig, media: &MediaConfig) -> YoutubeSource`; `impl Source` with `id` → `SourceId::Youtube`, `capabilities` → `Capabilities { audio: true, metadata_only: false, lossless: false, needs_auth: false }`, `auth_state` → `AuthState::NotNeeded`, `search` → one `Release` per playlist entry or the single video, `resolve` → the same for a playlist URL, `candidates` → one `Candidate` with the `bestaudio_quality` result and `Locator::Youtube { url, video_id }`, `download` → `download_audio` then `finalize` into `dest`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/youtube_audio.rs`:
 ```rust
@@ -789,12 +789,12 @@ fn relocation_without_a_sidecar_is_not_an_error() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test youtube_audio`
 Expected: FAIL with "unresolved import `finalize`".
 
-- [ ] **Step 3: Implement the audio path and the source**
+- [x] **Step 3: Implement the audio path and the source**
 
 `download_audio` builds the output template with `format!("{}/{}.%(ext)s", work_dir.display(), video_id)`, runs `yt-dlp -f bestaudio -o <template> <url>` through `std::process::Command`, fails on a non-zero exit with the tail of stderr, then scans `work_dir` for the file whose stem equals `video_id` and returns it (exactly one such file; otherwise an error listing what was found).
 
@@ -802,14 +802,14 @@ Expected: FAIL with "unresolved import `finalize`".
 
 `YoutubeSource::download` creates a temporary work directory under `std::env::temp_dir()`, downloads, finalizes into `dest`, and removes the work directory; a missing `yt-dlp` surfaces as a clear error mentioning the configured path. `search` for a playlist URL runs `run_json(path, &["-J", "--flat-playlist", url])` and maps every entry to a `Release` through `split_artist_title(&video.title)`, falling back to the video title as the title and `"Unknown Artist"` as the artist; `resolve` for `Query::url` does the same for a playlist and `-J <url>` for a single video.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod youtube;` to `src/sources/mod.rs` (`src/lib.rs` already declares the top-level module in Task 3).
 
 Run: `cargo test --test youtube_audio`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -839,7 +839,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(youtube): audio downlo
   - `maxfetch::sources::spotify::SpotifySource` — `struct` with `new(api: std::sync::Arc<dyn SpotifyApi>, client_id: String, client_secret: String) -> SpotifySource`.
   - `maxfetch::sources::spotify::RspotifyApi` — `struct` with `RspotifyApi::new(client_id: String, client_secret: String) -> RspotifyApi`; implements `SpotifyApi` on top of `rspotify` 0.16.1 with the `client_credentials` flow and the three working endpoints.
 
-- [ ] **Step 1: Write the fixture and the failing test**
+- [x] **Step 1: Write the fixture and the failing test**
 
 `tests/fixtures/spotify/track.json`:
 ```json
@@ -921,25 +921,25 @@ fn the_unconfigured_api_errors_instead_of_panicking() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test spotify_mapping`
 Expected: FAIL with "unresolved import `maxfetch::sources::spotify`".
 
-- [ ] **Step 3: Implement the mapping and the seam**
+- [x] **Step 3: Implement the mapping and the seam**
 
 Add the dependency: `cargo add rspotify@0.16.1`.
 
 `release_from_track` returns an error naming the missing field when `id` or `name` is absent, ignores entries without `artists`, and never invents a year: an unparsable `release_date` yields `None`. `duration_sec` divides by 1000.0 keeping the fraction. `parse_token_response` checks the body for an `error` member first and returns `anyhow!(SPOTIFY_KEYS_REJECTED)` for `invalid_client` (and for any other credential-shaped error) before it ever looks for `access_token`, so an HTTP 200 carrying an error body never counts as a successful login; the caller records `AuthState::Expired` on the source and logs the same string with `tracing::warn!`. `RspotifyApi` performs the `client_credentials` exchange with `rspotify`'s credentials flow and keeps the resulting token in a `Mutex`, refreshing it when a request answers 401. `search_tracks` uses `/v1/search?q=&type=track,album,artist`, `track` uses `/v1/tracks/{id}`, `album` uses `/v1/albums/{id}`, and `playlist_items` uses `/v1/playlists/{id}/items` — this method is only reachable from the stage-2 user-auth flow, and in stage 1 its error is replaced by the friendly message in Task 6 before it is ever called.
 
-- [ ] **Step 4: Declare the module and run the test**
+- [x] **Step 4: Declare the module and run the test**
 
 Add `pub mod spotify;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test spotify_mapping`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -961,7 +961,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(spotify): json mapping
   - `maxfetch::sources::spotify::adopt_reference(target: &mut Release, reference: &Release) -> bool` — overwrites `target.title`, `target.artist`, `target.album` and `target.isrc` from `reference` when `target.isrc` equals `reference.isrc`, or when both ISRCs are `None` and `match_key(target) == match_key(reference)`; returns whether anything was adopted. `duration_sec`, `track_no` and `year` are never touched.
   - `impl Source for SpotifySource`: `id` → `SourceId::Spotify`; `capabilities` → `Capabilities { audio: false, metadata_only: true, lossless: false, needs_auth: true }`; `auth_state` → `Missing` when either credential string is empty, else `Ok`; `search` → `release_from_track` for every `search_tracks` hit; `resolve` → the track/album for `QueryItem::Track`/`QueryItem::Album`, and `Err(playlist_requires_auth_message())` for `QueryItem::Playlist { source: SourceId::Spotify, .. }` **before** calling the API; `candidates` → `Vec::new()`; `download` → `Err` with `"Spotify не отдаёт аудио: источник только для метаданных"`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/spotify_source.rs`:
 ```rust
@@ -1049,21 +1049,21 @@ fn credentials_decide_the_auth_state() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test spotify_source`
 Expected: FAIL with "no method named `resolve`".
 
-- [ ] **Step 3: Implement the trait**
+- [x] **Step 3: Implement the trait**
 
 `resolve` inspects `q.items` first: a `QueryItem::Playlist { source: SourceId::Spotify, .. }` returns `Err(anyhow!("{}", playlist_requires_auth_message()))` without touching `self.api`; `QueryItem::Track` calls `track` and `release_from_track`; `QueryItem::Album` calls `album` and maps every track of it. `search` maps every hit of `search_tracks` and drops entries that fail to map, logging them with `tracing::warn!`. `adopt_reference` implements exactly the two acceptance conditions and leaves `source` and `source_item_id` of the target alone.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test spotify_source`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1086,7 +1086,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(spotify): catalog sour
   - `maxfetch::sources::enabled_in(ids: &[SourceId], config: &Config) -> Vec<SourceId>` — returns `ids` filtered by `config.sources.enabled`, preserving the input order. An empty `enabled` list means "everything enabled". This is the single filter the pipeline and the TUI use, so `registry` stays a pure constructor and no consumer re-implements the string matching. Its per-id helper is `is_enabled(id: &SourceId, config: &Config) -> bool` (core Task 10); `enabled_in` is the only selection function, and there is no second name for it.
   - `maxfetch::sources::skip_reason(source: &dyn Source) -> Option<String>` — `Some("источник <id> пропущен: нет авторизации")` for `AuthState::Missing`, `Some("источник <id> пропущен: ключи протухли")` for `Expired`, `None` for `Ok` and `NotNeeded`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/sources_registry.rs`:
 ```rust
@@ -1167,21 +1167,21 @@ fn unauthorized_sources_get_a_skip_reason() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test sources_registry`
 Expected: FAIL: `the_registry_holds_the_three_stage_one_sources` sees an empty vector.
 
-- [ ] **Step 3: Implement the registry, the statuses and the skip rule**
+- [x] **Step 3: Implement the registry, the statuses and the skip rule**
 
 `registry` replaces the empty `Vec` and the marker comment of core Task 10 with the three pushes described in the Interfaces block, in a fixed order so the TUI and the CLI render a stable list. `enabled_in` is the one filter both `Pipeline::search` and the sources screen call: it keeps the input order, treats an empty `config.sources.enabled` as "all enabled", and compares the configured names against `SourceId::as_str()`; an unknown name logs `tracing::warn!` and is ignored rather than silently disabling everything. `source_statuses` builds `SourceStatus { id, capabilities, auth, detail }` per source; the detail for a `Missing` Soulseek is `"нет данных для входа в Soulseek: секция [soulseek] в credentials.toml"`, for a `Missing` Spotify `"нет client_id/client_secret Spotify: секция [spotify] в credentials.toml"`, and the `youtube::binary_status` message is appended when `yt-dlp` is absent even though `auth_state` is `NotNeeded`. `Capabilities` and `SourceStatus` derive `PartialEq` (add the derive to the core definitions if it is missing; that is the only change this stage makes to them).
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test sources_registry`
 Expected: PASS, 6 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1210,7 +1210,7 @@ git commit --author="m1kiru <m1kiru@github.com>" -m "feat(sources): register sou
   - `maxfetch::tui::App::candidate_badge(&self, candidate: &Candidate, downloaded: Option<&Path>) -> Option<&'static str>` — `Some("UNTAGGED")` when `downloaded` is `Some(path)` and `maxfetch::youtube::untagged(path)` holds, `Some("LOSSY")` for any other candidate whose `quality.lossless` is false, `None` for lossless.
   - `maxfetch::tui::transfer_line(peer: &PeerCandidate, title: &str) -> String` — the one line the Downloads screen prints per active transfer: `"<title>: пир <username>, слотов <slots>, скорость <speed>"`. When `peer.slots == 0` it returns `"<title>: пир <username> недоступен (0 слотов)"` instead, so a transfer whose peer has no free slots is visibly unusable even though it is still running. Lives in `src/tui/views/downloads.rs` and is re-exported from `maxfetch::tui`; it takes the same `PeerCandidate` the ranked loop chose, so no second source of truth for slots or speed.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/stage1_wiring.rs`:
 ```rust
@@ -1320,12 +1320,12 @@ fn an_untagged_download_gets_its_own_badge() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test stage1_wiring`
 Expected: FAIL with "unresolved import `maxfetch::auth::describe_status`".
 
-- [ ] **Step 3: Implement the wiring**
+- [x] **Step 3: Implement the wiring**
 
 `describe_status` formats exactly as above; `Missing` and `Expired` carry the core's Russian wording so the Sources screen and `sources check` share one string. `cli::run_with` gains the three stage-1 behaviours: `SourcesCommand::Check` prints `describe_status` for every `sources::source_statuses(&registry(&config, &credentials))` entry, `AuthCommand::Status` prints the same lines plus the note `"вход для soulseek, youtube и spotify появится в следующем этапе"`, and `Command::Fetch { playlist: Some(url), .. }` sends `playlist_query(url)` through the pipeline. `AuthCommand::Login` keeps calling `auth::login`, which is untouched and still returns the core build's "not implemented" error.
 
@@ -1333,19 +1333,25 @@ Expected: FAIL with "unresolved import `maxfetch::auth::describe_status`".
 
 The TUI: the Sources screen renders `app.source_rows()` from `Pipeline::source_statuses()` and binds `c` to a re-check; the Candidates screen renders `candidate_badge` in the quality column; the Downloads screen prints `tui::transfer_line(&peer, &title)` for every active transfer, taking the `PeerCandidate` that the ranked loop selected so the peer name, the free slots and the speed come from the same struct, and showing the "недоступен" variant as soon as the peer's slots reach zero. The Settings screen has no Soulseek sharing section, matching the download-only constraint.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test stage1_wiring`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 5: Run the whole suite**
+- [x] **Step 5: Run the whole suite**
 
 Run: `cargo test`
 Expected: every core test and every stage-1 test passes; nothing requires the network.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
 git commit --author="m1kiru <m1kiru@github.com>" -m "feat(stage1): wire soulseek, youtube and spotify into cli, tui and pipeline"
 ```
+
+## Status
+
+Closed 2026-11-29 by audit against feature/core (HEAD 0d383de): all tasks implemented, suite green.
+
+- `auth::login("youtube")` intentionally stays "not implemented" (no login needed); Soulseek login landed later in the source-yield plan.

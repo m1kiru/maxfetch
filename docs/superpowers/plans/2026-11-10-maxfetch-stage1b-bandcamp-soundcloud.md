@@ -66,7 +66,7 @@ The spec is a vision document; these inputs are implied by it but not covered by
   - `maxfetch::sources::bandcamp::parse_bandcamp_ids(html: &str) -> Option<BandcampIds>` — first `&amp;band_id=([0-9]+)`, first `"name":"item_id","value":([0-9]+)`.
   - `tests/support/mod.rs`: `Reply`, `Route`, `MockServer` with `MockServer::start(routes: Vec<Route>) -> MockServer`, `MockServer::start_with(build: impl FnOnce(&str) -> Vec<Route>) -> MockServer` (the closure receives the base URL, so a recorded body can embed it), `MockServer::base_url(&self) -> String`, `MockServer::request_count(&self, path: &str) -> usize`; plus `fixture(rel: &str) -> PathBuf` and `write_zip(path: &Path, members: &[(&str, &[u8])]) -> anyhow::Result<()>`.
 
-- [ ] **Step 1: Add the two dependencies**
+- [x] **Step 1: Add the two dependencies**
 
 Run:
 ```bash
@@ -75,7 +75,7 @@ cargo add zip
 ```
 Expected: both appear in `[dependencies]` and `cargo build` succeeds. Do not pin a version by hand; `cargo add` picks the current release. If `zip` needs a feature for deflate support, run `cargo add zip --features deflate` with the feature names printed by `cargo add zip --help`.
 
-- [ ] **Step 2: Write the failing test**
+- [x] **Step 2: Write the failing test**
 
 Create `tests/bandcamp_url.rs`:
 ```rust
@@ -139,12 +139,12 @@ async fn the_mock_server_serves_a_recorded_body_and_counts_requests() {
 }
 ```
 
-- [ ] **Step 3: Run the test to verify it fails**
+- [x] **Step 3: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_url`
 Expected: FAIL with "unresolved import `maxfetch::sources::bandcamp`" (and "file not found for module `support`").
 
-- [ ] **Step 4: Implement the mock server and the fixture**
+- [x] **Step 4: Implement the mock server and the fixture**
 
 Create `tests/fixtures/bandcamp/album_page.html`:
 ```html
@@ -170,18 +170,18 @@ pub struct MockServer { base: String, hits: Arc<Mutex<HashMap<String, usize>>>, 
 
 Add `fixture(rel: &str) -> PathBuf` (`CARGO_MANIFEST_DIR/tests/fixtures/rel`) and `write_zip(path, members)` using `zip::ZipWriter` with `zip::write::SimpleFileOptions::default()`.
 
-- [ ] **Step 5: Implement `classify_url` and `parse_bandcamp_ids`**
+- [x] **Step 5: Implement `classify_url` and `parse_bandcamp_ids`**
 
 Create `src/sources/bandcamp.rs` with the two enums, the struct and the two functions. `classify_url` splits the input at the first `/` after `://`: the host must end with `.bandcamp.com` (case-insensitive) or equal `bandcamp.com`; then `Track` if the remainder contains `/track/`, `Album` if it contains `/album/`, else `Artist` only when the host is a subdomain. `parse_bandcamp_ids` uses `regex::Regex` built lazily with `std::sync::OnceLock`.
 
-- [ ] **Step 6: Declare the module and run the test**
+- [x] **Step 6: Declare the module and run the test**
 
 Add `pub mod bandcamp;` to `src/sources/mod.rs` (next to the existing trait definitions).
 
 Run: `cargo test --test bandcamp_url`
 Expected: PASS, 7 tests.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add -A
@@ -211,7 +211,7 @@ git commit -m "feat(bandcamp): fixture replay harness and url resolution"
   - `maxfetch::sources::bandcamp::DiscographyItem` — `struct { item_id: u64, item_type: TralbumType, title: String, release_date_unix: u64 }`, `Clone + Debug + PartialEq`.
   - `maxfetch::sources::bandcamp::parse_band_details(json: &str) -> anyhow::Result<Vec<DiscographyItem>>` — accepts `"album"`/`"track"` and `"a"`/`"t"` for `item_type`, skips anything else.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/bandcamp_catalog.rs`:
 ```rust
@@ -324,12 +324,12 @@ fn unstreamable_tracks_are_not_offered() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_catalog`
 Expected: FAIL with "cannot find function `parse_fuzzy_search`".
 
-- [ ] **Step 3: Create the fixtures**
+- [x] **Step 3: Create the fixtures**
 
 `tests/fixtures/bandcamp/fuzzysearch.json`:
 ```json
@@ -362,18 +362,18 @@ The album hit deliberately omits a direct `band_id` and carries it only inside `
 ]}
 ```
 
-- [ ] **Step 4: Implement the parsers**
+- [x] **Step 4: Implement the parsers**
 
 `parse_fuzzy_search` walks `json["results"]` as an array and, per element, takes `type` (falling back to `item_type` when `type` is absent), `item_id` as the hit id (an artist result uses `band_id` because it has no `item_id`), `band_id` from the direct field or from the `band_id=` query parameter of `location`, and `location` verbatim; `"b"`/`"a"`/`"t"` map to the three kinds and everything else is skipped. Without the `band_id` an album or track hit cannot be passed to `tralbum_details`, so both sources are needed. `parse_tralbum_details` reads the scalar fields with fallbacks (`price`, `currency` optional; `free_download`, `is_purchasable`, `has_digital_download` default to `false`) and maps `tracks[]` into `BandcampTrack`; a missing `track_num` takes the array position plus one, a missing `duration` becomes `0.0`. `year` in `to_releases` comes from `chrono::DateTime::from_timestamp(release_date_unix as i64, 0)`. `split_source_item_id` splits at the **last** `|` so a page URL may itself contain one.
 
 Add `tralbum_json(track_count: u32) -> String` to `tests/support/mod.rs`: a `serde_json::json!` payload with `id: 2814`, `title: "Night Drive"`, `tralbum_artist: "Nightwave"`, `release_date: 1609459200`, `free_download: true`, and one-based `tracks[i] = {track_id: 9000 + i, title: "Track <i+1>", track_num: i + 1, duration: 200.0 + i, band_name: "Nightwave", album_title: "Night Drive", is_streamable: true, track_url: "https://nightwave.bandcamp.com/track/track-<i+1>", streaming_url: "..."}` for `i` in `1..=track_count`. Numbering starts at one because `track_num` is the position inside the archive and `track_number_from_stem` compares against it; a helper starting at zero would silently hide an off-by-one between the tralbum metadata and the archive members.
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `cargo test --test bandcamp_catalog`
 Expected: PASS, 10 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -415,7 +415,7 @@ git commit -m "feat(bandcamp): fuzzy search, discography and tralbum metadata"
 
     `alac` maps to `Container::Alac` and is reported as `lossless: true`, exactly like the core's `Container::is_lossless()` rule; it carries no bitrate because ALAC is lossless. Every key leaves `bit_depth` and `sample_rate` as `None` because only the probe may fill measured values; `mp3-v0` is VBR and therefore carries `bitrate_kbps: None` rather than a guess. Keys outside the table give `None`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/bandcamp_download_chain.rs`:
 ```rust
@@ -560,12 +560,12 @@ fn unknown_format_keys_are_rejected() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_download_chain`
 Expected: FAIL with "cannot find function `statdownload_url`".
 
-- [ ] **Step 3: Create the fixtures**
+- [x] **Step 3: Create the fixtures**
 
 `tests/fixtures/bandcamp/statdownload_403.txt` — exactly `Download Expired` (no trailing content):
 ```
@@ -576,7 +576,7 @@ Download Expired
 var _statDL_result = {"result":"err","retry_url":"https://nightwave.bandcamp.com/download/album?enc=flac&fsig=abc123&id=2814","errortype":"ExpiredFreeDownloadError"};
 ```
 
-- [ ] **Step 4: Implement the chain helpers**
+- [x] **Step 4: Implement the chain helpers**
 
 `parse_data_tralbum` locates `data-tralbum="`, takes everything up to the closing `"`, and unescapes `&quot;` -> `"`, `&amp;` -> `&`, `&#39;` -> `'`, then parses with `serde_json`. It returns `Some(DataTralbum { free_download_page })` even when the key is absent, so callers can tell "no blob" (`None`) from "blob without a promo" (`Some` with `free_download_page: None`).
 
@@ -584,12 +584,12 @@ var _statDL_result = {"result":"err","retry_url":"https://nightwave.bandcamp.com
 
 `retry_encoding` parses the query string of the `retry_url` and returns the `enc` value, defaulting to `flac`. `format_quality` is the single place that maps a Bandcamp format key to a `Quality`; it fixes the container per the table in the Interfaces block and never fills `bit_depth`, `sample_rate` or an absent bitrate, because the probe is the only source of measured values. `alac` maps to `Container::Alac` and is reported as `lossless: true`, matching the core's `Container::is_lossless()` rule. `mp3-128` is a real spec §8.2 key and is not "unknown": it is lossy MP3 at `Some(128)`.
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `cargo test --test bandcamp_download_chain`
 Expected: PASS, 13 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -615,7 +615,7 @@ git commit -m "feat(bandcamp): statdownload chain and encoding selection"
   - `maxfetch::sources::bandcamp::match_members_to_tracks(members: &[ArchiveEntry], tracks: &[BandcampTrack]) -> Vec<(ArchiveEntry, BandcampTrack)>` — first pass matches the sanitized member stem against the sanitized track title, second pass pairs the leftovers by position in both lists; unmatched members and unmatched tracks are dropped.
   - `maxfetch::sources::bandcamp::track_number_from_stem(stem: &str) -> Option<u32>` — leading digits of a member stem (`"01 Neon"` -> `Some(1)`).
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/bandcamp_archive.rs`:
 ```rust
@@ -733,12 +733,12 @@ fn the_track_number_is_read_from_the_member_stem() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_archive`
 Expected: FAIL with "cannot find function `unpack_archive`".
 
-- [ ] **Step 3: Implement the archive layer**
+- [x] **Step 3: Implement the archive layer**
 
 `unpack_archive` uses `zip::ZipArchive::new(std::fs::File::open(zip_path)?)`, iterates `0..len`, skips `entry.is_dir()`, skips names starting with `__MACOSX/` or equal to `.DS_Store`, joins the sanitized member into `dest` (using `maxfetch::library::sanitize_component` per path segment), creates the parent directory, copies the entry through `std::io::copy`, and pushes `ArchiveEntry { member, path }`. The result is sorted by `member`.
 
@@ -746,12 +746,12 @@ Expected: FAIL with "cannot find function `unpack_archive`".
 
 `unpack_cached` returns early with the listing of `archive_members_dir` when it already contains entries, otherwise calls `unpack_archive(zip_path, &members_dir)`. The cached directory is keyed by `tralbum_id` only, so an album read twice in one run is unpacked once.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test bandcamp_archive`
 Expected: PASS, 8 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -781,7 +781,7 @@ git commit -m "feat(bandcamp): unpack promo archives into per-track candidates"
     - `BandcampSource::with_api_base(api_base: &str, cache_root: &Path) -> BandcampSource` — `api_base` replaces the endpoint host and `cache_root` replaces the cache root verbatim (the test passes a `tempfile::tempdir()` path); used by every test in this stage. This is the only test constructor stage 1b introduces.
   - `impl Source for BandcampSource` — `id() -> SourceId::Bandcamp`; `capabilities() -> Capabilities { audio: true, metadata_only: false, lossless: true, needs_auth: false }`; `auth_state() -> AuthState::NotNeeded`; `search` maps a text query to `fuzzysearch` and resolves the first 5 album/track hits through `tralbum_details` using each hit's `band_id`; `resolve` turns an album/track URL into its releases through `tralbum_details` and an artist URL into one `Release` per discography entry (via `GET /api/mobile/24/band_details?band_id=`); `candidates` runs the promo chain and returns exactly one candidate per matched archive member; `download` copies the matched member (or the single-track file) into `dest`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/bandcamp_source.rs`:
 ```rust
@@ -1189,12 +1189,12 @@ async fn an_artist_url_resolves_to_one_release_per_discography_item() {
 
 `bandcamp_archive_written` in the HTML-body test is a small file helper defined at the top of `tests/bandcamp_source.rs` (next to `promo_zip`, body shown above): it walks the cache root and returns true when any `bandcamp/*/members` directory holds a file. It keeps the assertion independent of the source's error type while pinning "nothing was unpacked from an HTML body". The artist test also needs `use maxfetch::sources::Query;` at the top of the file.
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test bandcamp_source`
 Expected: FAIL with "unresolved import `maxfetch::sources::bandcamp::BandcampSource`".
 
-- [ ] **Step 3: Implement the source**
+- [x] **Step 3: Implement the source**
 
 `candidates` performs, in order:
 1. `split_source_item_id(&release.source_item_id)` -> `(page_url, track_id)`; a malformed id is logged with `tracing::warn!` and returns `Ok(vec![])`.
@@ -1215,12 +1215,12 @@ Expected: FAIL with "unresolved import `maxfetch::sources::bandcamp::BandcampSou
 - Artist page (`classify_url` -> `Artist`): take the `band_id` from `parse_bandcamp_ids` of the fetched page (or from a `band_id=` query parameter when the URL carries one), `GET {api_base}/api/mobile/24/band_details?band_id=<id>` -> `parse_band_details` -> for each `DiscographyItem` issue the step-3 `tralbum_details` call with its `item_id`/`item_type` and collect `to_releases`. The result is the artist's discography, so §8.2 is reachable without `search`. A `band_details` failure or an empty discography logs `tracing::info!("дискография пуста: {}", url)` and returns `Ok(vec![])`.
 - Anything else logs `tracing::info!("неизвестная страница Bandcamp: {}", url)` and returns `Ok(vec![])`.
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test --test bandcamp_source`
 Expected: PASS, 15 tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A
@@ -1252,7 +1252,7 @@ git commit -m "feat(bandcamp): source implementation with promo candidates"
   - `maxfetch::sources::soundcloud::parse_user(json: &str) -> anyhow::Result<SoundCloudUser>` — reads `id`, `username`, `permalink`, `followers_count` (default `0` when absent), `city`, `country` (both optional); a missing `username` or `permalink` is an error naming the missing field.
   - `maxfetch::sources::soundcloud::get_user(client: &reqwest::Client, endpoints: &SoundCloudEndpoints, client_id: &str, user_id: u64) -> anyhow::Result<SoundCloudUser>` — one `GET {api_base}/users/{user_id}?client_id={client_id}` -> `parse_user`. No retry here: the once-only re-scrape on 401/403 belongs to Task 8's `api_get`, which wraps this request shape for every endpoint.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/soundcloud_client_id.rs`:
 ```rust
@@ -1374,12 +1374,12 @@ async fn the_artist_profile_is_read_from_the_users_endpoint() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soundcloud_client_id`
 Expected: FAIL with "unresolved import `maxfetch::sources::soundcloud`".
 
-- [ ] **Step 3: Create the fixtures**
+- [x] **Step 3: Create the fixtures**
 
 `tests/fixtures/soundcloud/home.html`:
 ```html
@@ -1397,7 +1397,7 @@ Expected: FAIL with "unresolved import `maxfetch::sources::soundcloud`".
 ```
 Only the five fields in `SoundCloudUser` are read; the rest is what the service really returns and must not affect the parser.
 
-- [ ] **Step 4: Implement the scraper**
+- [x] **Step 4: Implement the scraper**
 
 `find_client_id` compiles the regex once with `OnceLock`. `script_urls` scans for `<script` tags and pulls the value of a `src="..."` attribute, in order; a tag without `src` is skipped. `scrape_client_id` reverses `script_urls`, maps each absolute URL to `format!("{}{}", endpoints.script_base, path)` where `path` is everything from the first `/` after the scheme and host, fetches it, and returns the first `find_client_id` hit. A fetch error on one bundle is logged with `tracing::debug!` and the walk continues.
 
@@ -1405,14 +1405,14 @@ Only the five fields in `SoundCloudUser` are read; the rest is what the service 
 
 `parse_user` and `get_user` are the §8.9 profile path: `get_user` issues exactly one `GET {api_base}/users/{user_id}?client_id={client_id}` (no retry, no scrape), `parse_user` maps the five fields and defaults `followers_count` to `0` while keeping `city`/`country` optional. Task 8 reuses the same request shape through `api_get`, so the 401/403 re-scrape is implemented once.
 
-- [ ] **Step 5: Declare the module and run the test**
+- [x] **Step 5: Declare the module and run the test**
 
 Add `pub mod soundcloud;` to `src/sources/mod.rs`.
 
 Run: `cargo test --test soundcloud_client_id`
 Expected: PASS, 9 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -1444,7 +1444,7 @@ git commit -m "feat(soundcloud): scrape and cache the public client_id"
   - `maxfetch::sources::soundcloud::ytdlp_format(format: &AudioFormat) -> &'static str` — `LossyAac { 160 }` -> `"hls_aac_160k"`, `LossyAac { 96 }` -> `"hls_aac_96k"`, `ProgressiveOriginal` -> `"bestaudio"`.
   - `maxfetch::sources::soundcloud::format_of(audio_format: &AudioFormat) -> SoundCloudFormat` — the mapping from a picked `AudioFormat` to the locator field: `LossyAac { bitrate_kbps: 160 }` -> `SoundCloudFormat::Aac160`, `LossyAac { bitrate_kbps: 96 }` -> `SoundCloudFormat::Aac96`, `ProgressiveOriginal` -> `SoundCloudFormat::Original`. `M3u8` is produced by stage 2 for an HLS playlist this stage does not pick.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/soundcloud_catalog.rs`:
 ```rust
@@ -1580,12 +1580,12 @@ fn the_locator_format_names_the_picked_stream() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soundcloud_catalog`
 Expected: FAIL with "cannot find function `parse_track`".
 
-- [ ] **Step 3: Create the fixtures**
+- [x] **Step 3: Create the fixtures**
 
 `tests/fixtures/soundcloud/track.json` (the recorded `GET /tracks/880017` body):
 ```json
@@ -1602,7 +1602,7 @@ Expected: FAIL with "cannot find function `parse_track`".
 ```
 `tests/fixtures/soundcloud/track_progressive.json` — the same object with `"id":880018` and a transcoding list of `{"preset":"original","protocol":"progressive","mime_type":"audio/mpeg"}` plus the two HLS entries.
 
-- [ ] **Step 4: Implement the mapping**
+- [x] **Step 4: Implement the mapping**
 
 `parse_track` reads the scalars with `serde_json`, fills the optional fields from `publisher_metadata` (`isrc`, `artist`), `license`, `genre`, `label_name`, `artwork_url` (dropped: it is not part of `Release` and is not needed in this stage beyond the `SoundCloudTrack` shape — keep the field out of the struct and out of the parser), `downloadable` and `has_downloads_left` defaulting to `false`, `user` from `user.id`/`user.username`/`user.permalink`, and `transcodings` from `media.transcodings[]`.
 
@@ -1612,12 +1612,12 @@ Note on `AudioFormat::quality()`: the `Flac` container for `protocol == "progres
 
 The profile endpoint of §8.9 is implemented here as `parse_user`/`get_user` (Task 7), and Task 8's `resolve` calls the same request through `api_get` so a rotated `client_id` is re-scraped for a profile read exactly as it is for a track read. `SoundCloudUser` stays a catalog detail in this stage: it is what the Sources/Track screen shows for the artist, and it never overrides `SoundCloudTrack::release_from_track`'s `artist`, because the track's own `publisher_metadata.artist` is closer to the recording than the account name.
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `cargo test --test soundcloud_catalog`
 Expected: PASS, 12 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -1647,7 +1647,7 @@ git commit -m "feat(soundcloud): track metadata, isrc and format classification"
   - `impl Source for SoundCloudSource` — `capabilities().lossless` is true only when `credentials.soundcloud.oauth_token` is a non-empty string; `auth_state()` is `AuthState::NotNeeded`; `search` handles `Text` through `yt-dlp`; `resolve` handles `Id` and `Url`; `candidates` returns exactly one candidate from `AudioFormat::pick`, carrying the locator `Locator::SoundCloud { track_id, format }` with `format` from `format_of`; `download` fetches the audio with `yt-dlp -f <ytdlp_format>`.
   - `maxfetch::sources::soundcloud::api_get(&self, path: &str) -> anyhow::Result<String>` — GETs `{api_base}{path}?client_id={id}`; on 401/403 it re-scrapes the id once, stores it and retries once; a second 401/403 returns `"soundcloud: client_id rejected after a re-scrape"`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/soundcloud_source.rs`:
 ```rust
@@ -1820,12 +1820,12 @@ async fn a_source_with_an_oauth_token_advertises_lossless() {
 
 Before running, add the stub scripts `tests/fixtures/bin/fake-yt-dlp.sh` and `tests/fixtures/bin/fake-yt-dlp-lossy.sh` (Step 3) and make them executable. The last test's `Config`/`SoundCloudCredentials` come from `maxfetch::config` (core Task 3); the `Credentials::soundcloud` field type is `Option<SoundCloudCredentials>{ client_id: String, oauth_token: String }` — plain `String` fields, exactly as the core plan declares them, where an **empty string means "no value"**. There is no `Option` here: a missing `[soundcloud]` section is already expressed by `Credentials::soundcloud == None`, and a present section with an empty `oauth_token` means "anonymous access only".
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test --test soundcloud_source`
 Expected: FAIL with "unresolved import `maxfetch::sources::soundcloud::classify_input`".
 
-- [ ] **Step 3: Create the yt-dlp stubs and their recorded payloads**
+- [x] **Step 3: Create the yt-dlp stubs and their recorded payloads**
 
 `tests/fixtures/bin/fake-yt-dlp.sh` — the metadata stub used by Task 8 (prints the JSON, and would copy a FLAC only if asked to download, which Task 8 never does):
 ```bash
@@ -1874,7 +1874,7 @@ ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -c:a libmp3lame -b:a 128k tes
 {"id":"scsearch10:nightwave neon","entries":[{"id":"880017","title":"Neon"},{"id":"880018","title":"Midnight"}]}
 ```
 
-- [ ] **Step 4: Implement the source**
+- [x] **Step 4: Implement the source**
 
 `api_get` builds `{api_base}{path}?client_id={id}` (with `&client_id=` when the path already carries a query), reads the status, and on 401/403 runs `ensure_client_id` with `force: true` semantics by calling `scrape_client_id` directly, then `store_client_id`, then repeats the request exactly once.
 
@@ -1884,12 +1884,12 @@ ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -c:a libmp3lame -b:a 128k tes
 
 `download` runs `yt-dlp -f <ytdlp_format> -o <dest> --no-playlist <permalink_url>` through `tokio::process::Command`, fail with the tail of stderr on a non-zero exit, and reports `sink.on_finished(bytes)` with the written size.
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [x] **Step 5: Run the test to verify it passes**
 
 Run: `cargo test --test soundcloud_source`
 Expected: PASS, 11 tests.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add -A
@@ -1919,7 +1919,7 @@ git commit -m "feat(soundcloud): source with client_id retry and lossy download"
   - `tests/e2e_stage1b.rs` — the Stage 1b end-to-end test file, gated behind `#![cfg(feature = "e2e")]`. It contains exactly one test, `bandcamp_promo_roundtrip_records_a_lossless_track`, which drives the whole Bandcamp promo path against the mock server (`fuzzysearch` -> `tralbum_details` -> the 403 `download` -> `statdownload` -> the retry archive), writes the member into a temporary library through `Pipeline::download`, then runs `library scan` and `library dedupe --dry-run` through the headless CLI and asserts that the database holds exactly one lossless Bandcamp row whose path exists and ends in `.flac`, with no duplicate groups and nothing to delete. The file reuses `tests/support/mod.rs` (`mod support;` sits after the `cfg` attribute), so it compiles to nothing without the feature.
   - `tests/fixtures/bandcamp/fuzzysearch_album.json` — the recorded `fuzzysearch` body of the e2e test: one album hit only, so the search resolves exactly one album and the roundtrip has a single expected outcome. It is created by this task and used only by `tests/e2e_stage1b.rs`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Create `tests/stage1b_auth.rs`:
 ```rust
@@ -2087,12 +2087,12 @@ async fn a_soundcloud_only_run_records_an_honest_lossy_track() {
 
 The stub delivers a **real lossy file**: `tests/fixtures/bin/fake-yt-dlp-lossy.sh` copies `tests/fixtures/probe/sine_128k.mp3` (generated above) over the `-o` path, so the probe measures an actual MP3 128 kbps and the pipeline records `lossless = false` plus the `maxfetch: source=lossy` comment from measured bytes — exactly what a real SoundCloud AAC download produces. A stub writing FLAC bytes would have flipped the stored quality to the measured lossless (the probe decides) and made the comment assertion meaningless.
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test --test stage1b_auth --test stage1b_pipeline`
 Expected: FAIL with "cannot find function `stage1b_login_hint`" and with `registry` returning no Bandcamp source.
 
-- [ ] **Step 3: Wire the registry, the auth status and the CLI flags**
+- [x] **Step 3: Wire the registry, the auth status and the CLI flags**
 
 In `src/sources/mod.rs`, replace the empty `registry` body: push `BandcampSource::new(config, credentials)` and then `SoundCloudSource::new(config, credentials)`, **unconditionally**, after the three stage-1 sources. `registry` stays a pure constructor and does not call `enabled_in`; the pipeline and the TUI filter its output through `enabled_in(&ids, config)`, which is why a disabled source still shows up in the Sources screen with its reason. `BandcampSource::new` builds the cache root `$XDG_CACHE_HOME/maxfetch` (created at construction) — never `config::config_dir()`, which is where only `SoundCloudSource::new` looks for the cached `client_id`.
 
@@ -2100,14 +2100,14 @@ In `src/auth.rs`, `auth_status` special-cases the two Stage 1b ids: `AuthState::
 
 In `src/cli.rs`, give the two §7.12 flags their Stage 1b meaning: `Command::Fetch { page: Some(url), .. }` builds `Query { text: None, url: Some(url), items: vec![] }` and routes it to the source whose domain matches (`bandcamp.com` -> `BandcampSource`, `soundcloud.com` -> `SoundCloudSource`); `Command::Fetch { soundcloud: Some(url), .. }` builds the same `Query` but always targets `SoundCloudSource`. Neither flag bypasses `enabled_in`: a source disabled in the config is skipped with the log line from stage 1, so the flags select a source, they do not enable one.
 
-- [ ] **Step 4: Declare nothing new and run the tests**
+- [x] **Step 4: Declare nothing new and run the tests**
 
 No module declaration changes: both modules were declared in Tasks 1 and 6.
 
 Run: `cargo test --test stage1b_auth --test stage1b_pipeline`
 Expected: PASS, 4 and 2 tests.
 
-- [ ] **Step 5: Add the Stage 1b end-to-end test**
+- [x] **Step 5: Add the Stage 1b end-to-end test**
 
 Spec §10 requires an e2e test per source behind `--features e2e`. Create `tests/fixtures/bandcamp/fuzzysearch_album.json`:
 ```json
@@ -2246,14 +2246,18 @@ Seed the `e2e` feature in `Cargo.toml` (`[features] e2e = []`) if the core plan 
 Run: `cargo test --features e2e --test e2e_stage1b`
 Expected: PASS, 1 test. Without the feature the file compiles to nothing and `cargo test` is unaffected.
 
-- [ ] **Step 6: Run the whole suite**
+- [x] **Step 6: Run the whole suite**
 
 Run: `cargo test`
 Expected: every test passes, including the core suite from the core plan.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add -A
 git commit -m "feat(stage1b): register bandcamp and soundcloud sources"
 ```
+
+## Status
+
+Closed 2026-11-29 by audit against feature/core (HEAD 0d383de): all tasks implemented, suite green.
