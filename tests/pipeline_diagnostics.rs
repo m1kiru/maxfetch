@@ -228,7 +228,10 @@ async fn download_result_includes_probe_rejection_reason() {
         Db::open_in_memory().unwrap(),
         vec![Box::new(lying)],
     );
-    let candidates = pipeline.candidates(&group(SourceId::Soulseek)).await.unwrap();
+    let candidates = pipeline
+        .candidates(&group(SourceId::Soulseek))
+        .await
+        .unwrap();
     assert_eq!(candidates.len(), 1);
 
     let result = pipeline.download(&candidates, &NoopSink).await.unwrap();

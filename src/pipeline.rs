@@ -100,8 +100,7 @@ pub fn candidate_error_line(source: SourceId, error: &str) -> String {
 
 /// Why the ranking dropped a lossy candidate; mirrors the lossless rule of
 /// [`rank_candidates`](crate::quality::rank_candidates), which stays unchanged.
-const LOSSLESS_FILTER_REASON: &str =
-    "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты";
+const LOSSLESS_FILTER_REASON: &str = "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты";
 
 impl Pipeline {
     pub fn new(config: Config, db: Db, sources: Vec<Box<dyn Source>>) -> Pipeline {
