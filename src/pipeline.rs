@@ -51,6 +51,10 @@ pub struct DownloadResult {
     pub rejected: bool,
     /// Why the last candidate was dropped, if any.
     pub reason: Option<String>,
+    /// One reason per dropped candidate, in attempt order: a soft skip, a
+    /// failed transfer, a failed probe or a claim that the probe disproved.
+    /// A successful run keeps the history of the candidates it left behind.
+    pub rejected_reasons: Vec<String>,
     /// How many candidates were actually tried.
     pub attempts: usize,
 }
@@ -63,6 +67,9 @@ pub struct CandidateReport {
     /// One `(source, reason)` per source that failed; the chain is flattened
     /// with `{:#}`, so the reason alone tells the whole story.
     pub errors: Vec<(SourceId, String)>,
+    /// Candidates that ranking threw away, each with the reason it was
+    /// dropped; the winner stays in [`CandidateReport::candidates`].
+    pub rejected: Vec<(Candidate, String)>,
 }
 
 impl CandidateReport {
@@ -90,6 +97,11 @@ pub fn candidate_error_line(source: SourceId, error: &str) -> String {
         source.as_str()
     )
 }
+
+/// Why the ranking dropped a lossy candidate; mirrors the lossless rule of
+/// [`rank_candidates`](crate::quality::rank_candidates), which stays unchanged.
+const LOSSLESS_FILTER_REASON: &str =
+    "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты";
 
 impl Pipeline {
     pub fn new(config: Config, db: Db, sources: Vec<Box<dyn Source>>) -> Pipeline {
@@ -254,6 +266,25 @@ impl Pipeline {
             }
         }
 
+        // The losers of the ranking stay visible: whoever was filtered out by
+        // the lossless rule is kept with the reason, in candidate order. The
+        // rule itself lives in `rank_candidates` and is not duplicated here —
+        // only observed.
+        let has_lossless = report.candidates.iter().any(|c| c.quality.lossless);
+        if has_lossless {
+            let lossy: Vec<Candidate> = report
+                .candidates
+                .iter()
+                .filter(|c| !c.quality.lossless)
+                .cloned()
+                .collect();
+            for candidate in lossy {
+                report
+                    .rejected
+                    .push((candidate, LOSSLESS_FILTER_REASON.to_string()));
+            }
+        }
+
         report.candidates = rank_candidates(&report.candidates);
         report
     }
@@ -269,7 +300,10 @@ impl Pipeline {
     /// quality, and recorded in the database.
     ///
     /// Reaching the end of the list is not an error — the result then carries
-    /// `rejected: true` and an empty path.
+    /// `rejected: true` and an empty path. Every rejection along the way, a
+    /// soft skip included, appends its reason to
+    /// [`DownloadResult::rejected_reasons`], so the whole fallback story stays
+    /// readable even when a later candidate succeeds.
     pub async fn download(
         &self,
         candidates: &[Candidate],
@@ -283,6 +317,7 @@ impl Pipeline {
         let mut attempts = 0usize;
         let mut rejected = false;
         let mut reason: Option<String> = None;
+        let mut rejected_reasons: Vec<String> = Vec::new();
         let mut last_probe: Option<ProbeResult> = None;
 
         for candidate in candidates {
@@ -306,6 +341,7 @@ impl Pipeline {
             if let Some(skip) = skip_reason(source.as_ref()) {
                 tracing::warn!(reason = %skip, "candidate skipped");
                 rejected = true;
+                rejected_reasons.push(skip.clone());
                 reason = Some(skip);
                 continue;
             }
@@ -326,8 +362,10 @@ impl Pipeline {
             let claim = match source.download_measured(candidate, &tmp_path, sink).await {
                 Ok(measured) => measured.unwrap_or_else(|| candidate.quality.clone()),
                 Err(err) => {
+                    let why = format!("download failed: {err:#}");
                     rejected = true;
-                    reason = Some(format!("download failed: {err:#}"));
+                    rejected_reasons.push(why.clone());
+                    reason = Some(why);
                     discard(&tmp_path).await;
                     continue;
                 }
@@ -340,8 +378,10 @@ impl Pipeline {
             let probed = match probed {
                 Ok(result) => result,
                 Err(err) => {
+                    let why = format!("probe failed: {err:#}");
                     rejected = true;
-                    reason = Some(format!("probe failed: {err:#}"));
+                    rejected_reasons.push(why.clone());
+                    reason = Some(why);
                     discard(&tmp_path).await;
                     continue;
                 }
@@ -360,8 +400,7 @@ impl Pipeline {
             // claim that describes the same file, tolerating only the rounding
             // both sides do when a bitrate is turned into whole kbps.
             if is_worse_than_claim(&measured, &claim) {
-                rejected = true;
-                reason = Some(if claim.lossless {
+                let why = if claim.lossless {
                     format!(
                         "claimed {} bit / {} Hz, measured {} bit / {} Hz",
                         show(claim.bit_depth),
@@ -375,7 +414,10 @@ impl Pipeline {
                         show(claim.bitrate_kbps),
                         show(measured.bitrate_kbps),
                     )
-                });
+                };
+                rejected = true;
+                rejected_reasons.push(why.clone());
+                reason = Some(why);
                 discard(&tmp_path).await;
                 continue;
             }
@@ -451,6 +493,7 @@ impl Pipeline {
                 probe: probed,
                 rejected,
                 reason,
+                rejected_reasons,
                 attempts,
             });
         }
@@ -461,6 +504,7 @@ impl Pipeline {
             probe: last_probe.unwrap_or_else(neutral_probe),
             rejected: true,
             reason,
+            rejected_reasons,
             attempts,
         })
     }

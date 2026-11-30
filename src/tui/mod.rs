@@ -1691,6 +1691,7 @@ mod tests {
             },
             rejected: true,
             reason: Some(reason.to_string()),
+            rejected_reasons: vec![reason.to_string()],
             attempts: 1,
         }
     }

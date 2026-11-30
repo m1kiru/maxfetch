@@ -454,6 +454,7 @@ async fn perform(
                     Some(candidates) => CandidateReport {
                         candidates,
                         errors: Vec::new(),
+                        rejected: Vec::new(),
                     },
                     None => pipeline.candidates_reporting(&request.group).await,
                 };
