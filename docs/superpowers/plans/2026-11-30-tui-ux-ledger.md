@@ -7,3 +7,4 @@
 - Block B: complete (closed at f8b1e5d)
 - Block C: complete (closed at bbf478b)
 - Block D: handoff issued
+- Ограничение пользователя: все проверки только в CI (GitHub Actions); локально не запускать cargo test/build/clippy (нагрузка на ПК). После коммита и push проверять статус CI через gh run list / gh run view.
