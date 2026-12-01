@@ -5,5 +5,5 @@
 - Started: 2026-11-30
 - Block A: complete (closed at 7ac595b)
 - Block B: complete (closed at f8b1e5d)
-- Block C: pending
+- Block C: handoff issued
 - Block D: pending
