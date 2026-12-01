@@ -13,8 +13,7 @@ use std::sync::Mutex;
 use maxfetch::fetch::{NoopSink, ProgressSink};
 use maxfetch::model::{Container, Quality};
 use maxfetch::sources::soulseek::{
-    PeerCandidate, PeerExtra, Transfer, download_with_extras, extra_local_name,
-    extras_from_results,
+    PeerCandidate, PeerExtra, Transfer, download_with_extras, extra_local_name, extras_from_results,
 };
 use soulseek_rs::{File, SearchResult};
 use tempfile::tempdir;
@@ -88,14 +87,8 @@ fn extras_saved_alongside_audio_by_extension() {
         fetched: Mutex::new(Vec::new()),
     };
 
-    let winner = download_with_extras(
-        &transfer,
-        &[flac_peer()],
-        &extras(),
-        &dest,
-        &NoopSink,
-    )
-    .unwrap();
+    let winner =
+        download_with_extras(&transfer, &[flac_peer()], &extras(), &dest, &NoopSink).unwrap();
 
     assert_eq!(winner.username, "peer42");
     assert!(dest.exists(), "the audio is in place");
@@ -122,8 +115,14 @@ fn extras_not_saved_if_audio_fails() {
 
     assert!(result.is_err(), "the audio failure must surface");
     assert!(!dest.exists(), "no audio after a failed transfer");
-    assert!(!dir.path().join("cover.jpg").exists(), "no cover after a failed audio");
-    assert!(!dir.path().join("lyrics.lrc").exists(), "no lyrics after a failed audio");
+    assert!(
+        !dir.path().join("cover.jpg").exists(),
+        "no cover after a failed audio"
+    );
+    assert!(
+        !dir.path().join("lyrics.lrc").exists(),
+        "no lyrics after a failed audio"
+    );
     // Only the audio attempt ran: the extras were never fetched.
     let fetched = transfer.fetched.lock().unwrap();
     assert_eq!(fetched.len(), 1);
@@ -132,10 +131,16 @@ fn extras_not_saved_if_audio_fails() {
 
 #[test]
 fn extra_local_name_follows_the_extension_only() {
-    assert_eq!(extra_local_name("Music\\folder.jpg").as_deref(), Some("cover.jpg"));
+    assert_eq!(
+        extra_local_name("Music\\folder.jpg").as_deref(),
+        Some("cover.jpg")
+    );
     assert_eq!(extra_local_name("art.PNG").as_deref(), Some("cover.png"));
     assert_eq!(extra_local_name("notes.txt").as_deref(), Some("lyrics.txt"));
-    assert_eq!(extra_local_name("a\\b\\song.lrc").as_deref(), Some("lyrics.lrc"));
+    assert_eq!(
+        extra_local_name("a\\b\\song.lrc").as_deref(),
+        Some("lyrics.lrc")
+    );
     assert_eq!(
         extra_local_name("Music\\Artist - Song.flac"),
         None,
@@ -185,5 +190,9 @@ fn extras_from_results_are_keyed_by_the_audio_file() {
     assert!(saved.iter().any(|extra| extra.local_name == "cover.jpg"));
     assert!(saved.iter().any(|extra| extra.local_name == "lyrics.lrc"));
     assert!(saved.iter().all(|extra| extra.username == "peer42"));
-    assert!(saved.iter().all(|extra| extra.remote.starts_with("Music\\")));
+    assert!(
+        saved
+            .iter()
+            .all(|extra| extra.remote.starts_with("Music\\"))
+    );
 }

@@ -608,7 +608,9 @@ const SOULSEEK_EXTRA_NAMES: [&str; 4] = ["cover.jpg", "cover.png", "lyrics.txt",
 /// folder of the track. Best-effort: a lost cover is logged, not fatal — the
 /// audio is already in place.
 fn move_soulseek_extras(from_dir: &Path, final_audio: &Path) {
-    let Some(target_dir) = final_audio.parent() else { return; };
+    let Some(target_dir) = final_audio.parent() else {
+        return;
+    };
     for name in SOULSEEK_EXTRA_NAMES {
         let from = from_dir.join(name);
         if !from.exists() {

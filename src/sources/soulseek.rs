@@ -294,7 +294,10 @@ pub fn download_with_extras(
 /// [`PeerExtra::local_name`]. Best-effort: a failed extra is logged and
 /// skipped, and a partial transfer's leftover at the target is removed.
 fn save_extras(transfer: &dyn Transfer, extras: &[PeerExtra], dest: &Path) {
-    let dir = match dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    let dir = match dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         Some(dir) => dir,
         None => return,
     };
@@ -754,7 +757,10 @@ pub fn extras_from_results(results: &[SearchResult]) -> HashMap<String, Vec<Peer
             }
         }
         for name in audio {
-            by_audio.entry(name).or_default().extend(extras.iter().cloned());
+            by_audio
+                .entry(name)
+                .or_default()
+                .extend(extras.iter().cloned());
         }
     }
     by_audio
@@ -922,7 +928,11 @@ impl SoulseekSource {
     /// Extras recorded next to `filename` by the most recent search; a
     /// poisoned mutex only loses them.
     fn extras_for(&self, filename: &str) -> Vec<PeerExtra> {
-        self.extras.lock().ok().and_then(|map| map.get(filename).cloned()).unwrap_or_default()
+        self.extras
+            .lock()
+            .ok()
+            .and_then(|map| map.get(filename).cloned())
+            .unwrap_or_default()
     }
 
     /// Blocking search behind [`tokio::task::block_in_place`].
