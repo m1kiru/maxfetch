@@ -136,6 +136,60 @@ pub(crate) fn hint_style() -> Style {
     Style::new().add_modifier(ratatui::style::Modifier::DIM)
 }
 
+/// Why a candidate was dropped, in the language the UI speaks.
+///
+/// The pipeline keeps its own wording for the ndjson stream and the English
+/// fallback texts it inherited (`download failed: …`, `claimed X bit / Y Hz, …`);
+/// those are translated here, at the view layer only. Reasons that are already
+/// Russian (the lossless filter, source skips) pass through unchanged.
+pub(crate) fn localized_reason(reason: &str) -> String {
+    if let Some(rest) = reason.strip_prefix("download failed: ") {
+        return format!("загрузка не удалась: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("probe failed: ") {
+        return format!("проверка не удалась: {rest}");
+    }
+    if let Some(localized) = localize_claim(reason) {
+        return localized;
+    }
+    reason.to_string()
+}
+
+/// Translates a `claimed …, measured …` mismatch line into Russian.
+///
+/// `None` when the text is not one of the two claim shapes the pipeline
+/// prints, so unknown future reasons fall through untranslated instead of
+/// being mangled.
+fn localize_claim(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix("claimed ")?;
+    let (claim, measured) = rest.split_once(", measured ")?;
+    if let Some((bits, rate)) = claim.split_once(" bit / ")
+        && let Some(hz) = rate.strip_suffix(" Hz")
+        && let Some((m_bits, m_rate)) = measured.split_once(" bit / ")
+        && let Some(m_hz) = m_rate.strip_suffix(" Hz")
+    {
+        return Some(format!(
+            "обещано {bits} бит / {hz} Гц, измерено {m_bits} бит / {m_hz} Гц"
+        ));
+    }
+    let kbps = claim.strip_suffix(" kbps")?;
+    let m_kbps = measured.strip_suffix(" kbps")?;
+    Some(format!("обещано {kbps} кбит/с, измерено {m_kbps} кбит/с"))
+}
+
+/// One line that tells the whole fallback story: every reason a candidate was
+/// dropped, localized, or `None` when nothing was rejected.
+pub(crate) fn rejection_summary(reasons: &[String]) -> Option<String> {
+    if reasons.is_empty() {
+        return None;
+    }
+    let localized: Vec<String> = reasons
+        .iter()
+        .map(|reason| localized_reason(reason))
+        .collect();
+    Some(format!("отброшено: {}", localized.join("; ")))
+}
+
 /// Cuts `text` to `width` display columns, appending `…` when it was cut.
 ///
 /// The shell renders Cyrillic, ASCII paths, and single-column glyphs (`↑↓ · …`)

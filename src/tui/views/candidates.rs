@@ -1,14 +1,16 @@
-//! Candidates screen: every way the pipeline found to deliver one release.
+//! Candidates screen: every way the pipeline found to deliver one release,
+//! including the candidates the ranking threw away and why.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 
 use crate::tui::App;
 use crate::tui::views::{
-    has_conflict, hint_style, human_size, quality_label, render_scrollbar, truncate,
+    has_conflict, hint_style, human_size, localized_reason, quality_label, render_scrollbar,
+    truncate,
 };
 
 /// Column widths: источник, качество, размер, бейджи.
@@ -18,6 +20,9 @@ const WIDTHS: [Constraint; 4] = [
     Constraint::Length(12),
     Constraint::Min(10),
 ];
+
+/// At most this many rejection lines stay visible; the strip counts the rest.
+const MAX_REASON_LINES: u16 = 3;
 
 /// Draws the candidates of the expanded release as a table.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -35,8 +40,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     // borders of a narrow terminal stay closed instead of being pushed aside.
     let title = truncate(&title, usize::from(area.width).saturating_sub(4));
     let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+
+    // The ranking's rejects get a strip under the table: a lost candidate with
+    // no reason is a decision the user cannot audit.
+    let (table_area, reasons_area) = if app.candidates.is_empty() || app.rejected.is_empty() {
+        (area, None)
+    } else {
+        let height = (app.rejected.len() as u16 + 2).min(MAX_REASON_LINES + 2);
+        let [table, reasons] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+        (table, Some(reasons))
+    };
+
+    let inner = block.inner(table_area);
+    frame.render_widget(block, table_area);
 
     if app.candidates.is_empty() {
         let empty = Paragraph::new(Line::styled(
@@ -83,4 +100,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(table, inner, &mut state);
 
     render_scrollbar(frame, inner, app.candidates.len(), state.offset() as u16, 1);
+
+    if let Some(reasons_area) = reasons_area {
+        render_rejections(frame, reasons_area, app);
+    }
+}
+
+/// Draws the strip of rejected candidates under the table.
+///
+/// The strip height was already clamped by the caller, so only the first
+/// reasons fit; each line is cut to the strip width instead of overflowing.
+fn render_rejections(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::bordered().title(format!("Отклонено ({})", app.rejected.len()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let width = usize::from(inner.width);
+    let lines: Vec<Line> = app
+        .rejected
+        .iter()
+        .take(usize::from(MAX_REASON_LINES))
+        .map(|(_, reason)| {
+            Line::styled(
+                truncate(&format!("· {}", localized_reason(reason)), width),
+                hint_style(),
+            )
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }

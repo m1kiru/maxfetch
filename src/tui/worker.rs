@@ -72,7 +72,9 @@ pub(super) enum WorkerEvent {
     SearchPartial(JobId, Vec<ReleaseGroup>),
     /// A non-fatal message from inside a running job, for the journal.
     Log(String),
-    Expand(JobId, Result<Vec<Candidate>, String>),
+    /// The full candidate report for the expanded group: the ranked survivors
+    /// plus the candidates ranking rejected, each with its reason.
+    Expand(JobId, Result<CandidateReport, String>),
     Download {
         job: JobId,
         row: u64,
@@ -438,11 +440,12 @@ async fn perform(
             let report = pipeline.candidates_reporting(&group).await;
             // The TUI has no stderr console, so a failure has to travel in the
             // event: the reasons are shown when nothing could be offered, and
-            // otherwise the sources that answered stay usable.
+            // otherwise the sources that answered stay usable. The whole report
+            // travels, so the ranking's rejected candidates stay visible too.
             let outcome = if report.candidates.is_empty() && !report.errors.is_empty() {
                 Err(report.absence_reason())
             } else {
-                Ok(report.candidates)
+                Ok(report)
             };
             WorkerEvent::Expand(id, outcome)
         }

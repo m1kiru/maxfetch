@@ -608,6 +608,50 @@ fn the_status_row_has_no_dangling_separator_when_idle() {
     );
 }
 
+/// Rejections of the last ranking render inside 80 columns: the strip may
+/// truncate a long reason but must keep its title and the frame intact.
+#[test]
+fn candidates_screen_rejections_stay_inside_80_columns() {
+    use maxfetch::model::{Candidate, Container, Locator, Quality};
+
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Candidates;
+    app.groups = vec![release_group("Get Lucky")];
+    app.expanded = Some(0);
+    app.candidates = vec![Candidate {
+        source: SourceId::Soulseek,
+        release: sample_release(),
+        quality: Quality {
+            lossless: true,
+            container: Container::Flac,
+            bit_depth: Some(16),
+            sample_rate: Some(44_100),
+            bitrate_kbps: None,
+        },
+        size_bytes: Some(23_000),
+        locator: Locator::Soulseek {
+            username: "peer".into(),
+            filename: "track.flac".into(),
+            size: 23_000,
+        },
+    }];
+    app.rejected = vec![(
+        app.candidates[0].clone(),
+        "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты".into(),
+    )];
+
+    let rows = draw_rows(&app, 80, 24);
+    let joined = rows.join("\n");
+    assert!(
+        joined.contains("Отклонено"),
+        "the rejection strip must render on 80x24, buffer was: {joined:?}"
+    );
+    assert!(
+        joined.contains("lossless-фильтром"),
+        "the Russian reason text must be visible, buffer was: {joined:?}"
+    );
+}
+
 fn draw_text(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal

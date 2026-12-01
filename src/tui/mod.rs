@@ -174,13 +174,24 @@ pub struct LogEntry {
 }
 
 /// Work the event loop must perform; `on_key` is synchronous, the pipeline is not.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Eq` is not derivable: `DownloadRanked` carries candidates, and a candidate
+/// compares with `PartialEq` only (its release has a float duration).
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Search,
     Expand,
     CheckSources,
     DownloadMarked,
     DownloadBest,
+    /// Downloads the ranked candidates Expand produced for `index`.
+    ///
+    /// The pending-download intent consumes the Expand outcome: the download
+    /// reuses the ranked list instead of querying the sources a second time.
+    DownloadRanked {
+        index: usize,
+        candidates: Vec<Candidate>,
+    },
     SaveConfig,
 }
 
@@ -231,6 +242,15 @@ pub struct App {
     /// expanded release needs an index of its own.
     pub expanded: Option<usize>,
     pub candidates: Vec<Candidate>,
+    /// Candidates the ranking threw away in the last Expand, each with its
+    /// reason; shown on the Candidates screen so a loss is auditable.
+    pub rejected: Vec<(Candidate, String)>,
+    /// Group index of a DownloadBest issued from Results, waiting for Expand.
+    ///
+    /// `Some` while the Expand started by `a` is in flight; the completion
+    /// consumes it and starts the download of the ranked candidates instead of
+    /// switching to the Candidates screen.
+    pub pending_download: Option<usize>,
     pub downloads: Vec<DownloadItem>,
     pub log: Vec<LogEntry>,
     pub config: Config,
@@ -269,6 +289,8 @@ impl App {
             selected: 0,
             expanded: None,
             candidates: Vec::new(),
+            rejected: Vec::new(),
+            pending_download: None,
             downloads: Vec::new(),
             log: Vec::new(),
             config,
@@ -453,7 +475,13 @@ impl App {
                 KeyCode::Enter => self.pending.push(Action::Expand),
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('d') => self.pending.push(Action::DownloadMarked),
-                KeyCode::Char('a') => self.pending.push(Action::DownloadBest),
+                KeyCode::Char('a') => {
+                    // `a` downloads the best of a release that is not expanded
+                    // yet: arm the intent and let Expand produce the ranked
+                    // candidates the download will reuse.
+                    self.pending_download = Some(self.selected);
+                    self.pending.push(Action::DownloadBest);
+                }
                 _ => {}
             },
             Screen::Candidates => match key.code {
@@ -963,25 +991,31 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             app.results_generation = id;
             app.expanded = None;
             app.candidates.clear();
-            Work::Search(Query {
+            app.rejected.clear();
+            app.pending_download = None;
+            Some(Work::Search(Query {
                 text: Some(app.query.clone()),
                 url: None,
                 items: Vec::new(),
-            })
+            }))
         }
         Action::Expand => {
-            if app.search_job.is_some() {
+            // An explicit Expand answers to the user, not to a pending download.
+            app.pending_download = None;
+            expand_work(app, worker, id)
+        }
+        Action::DownloadBest if app.screen == Screen::Results => {
+            // The intent was armed in `on_key`; the Expand it starts is consumed
+            // by the download. Any bail-out here disarms it again.
+            if app.download_job.is_some() {
+                app.pending_download = None;
                 return;
             }
-            let Some(group) = app.groups.get(app.selected).cloned() else {
-                app.log_line("ошибка", "нечего раскрывать");
-                return;
-            };
-            if let Some((old, ..)) = app.expand_job.take() {
-                worker.cancel(old);
+            let work = expand_work(app, worker, id);
+            if work.is_none() {
+                app.pending_download = None;
             }
-            app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
-            Work::Expand(group)
+            work
         }
         Action::DownloadMarked | Action::DownloadBest => {
             if app.download_job.is_some() {
@@ -1000,25 +1034,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 let Some(group) = app.groups.get(index).cloned() else {
                     continue;
                 };
-                let row = app.downloads.len() as u64;
-                let title = format!("{} — {}", group.primary.artist, group.primary.title);
-                let source = group.primary.source;
-                app.push_download(DownloadItem {
-                    title: title.clone(),
-                    source,
-                    state: "ожидание".into(),
-                    transferred: 0,
-                    total: None,
-                    speed: None,
-                    detail: None,
-                });
-                app.download_rows.push(DownloadRow {
-                    job: id,
-                    row,
-                    index: row as usize,
-                    attempt: 0,
-                    done: false,
-                });
+                let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
                     row,
                     title,
@@ -1032,14 +1048,33 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 return;
             }
             app.download_job = Some(id);
-            Work::Downloads(requests)
+            Some(Work::Downloads(requests))
+        }
+        Action::DownloadRanked { index, candidates } => {
+            app.pending_download = None;
+            if app.download_job.is_some() {
+                return;
+            }
+            let Some(group) = app.groups.get(index).cloned() else {
+                return;
+            };
+            let (row, title, source) = stage_row(app, id, &group);
+            app.download_job = Some(id);
+            Some(Work::Downloads(vec![DownloadRequest {
+                row,
+                title,
+                source,
+                group,
+                // The ranked list Expand produced: no second source query.
+                candidates: Some(candidates),
+            }]))
         }
         Action::CheckSources => {
             if app.sources_job.is_some() {
                 return;
             }
             app.sources_job = Some(id);
-            Work::CheckSources
+            Some(Work::CheckSources)
         }
         Action::SaveConfig => {
             match app.config.save_to(&config::config_dir()) {
@@ -1052,10 +1087,56 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             return;
         }
     };
+    let Some(work) = work else {
+        return;
+    };
     if let Err(err) = worker.submit(id, work) {
         app.finish_job(id, Terminal::Failed(err.to_string()));
     }
     app.refresh_activity();
+}
+
+/// Registers an Expand for the selected group and returns its work.
+///
+/// Shared by the explicit Expand (`Enter`) and by DownloadBest from Results,
+/// which arms a pending download before calling this.
+fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> {
+    if app.search_job.is_some() {
+        return None;
+    }
+    let Some(group) = app.groups.get(app.selected).cloned() else {
+        app.log_line("ошибка", "нечего раскрывать");
+        return None;
+    };
+    if let Some((old, ..)) = app.expand_job.take() {
+        worker.cancel(old);
+    }
+    app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
+    Some(Work::Expand(group))
+}
+
+/// Stages one Downloads row for `group` and returns what the request needs.
+fn stage_row(app: &mut App, job: JobId, group: &ReleaseGroup) -> (u64, String, SourceId) {
+    let row = app.downloads.len() as u64;
+    let title = format!("{} — {}", group.primary.artist, group.primary.title);
+    let source = group.primary.source;
+    app.push_download(DownloadItem {
+        title: title.clone(),
+        source,
+        state: "ожидание".into(),
+        transferred: 0,
+        total: None,
+        speed: None,
+        detail: None,
+    });
+    app.download_rows.push(DownloadRow {
+        job,
+        row,
+        index: row as usize,
+        attempt: 0,
+        done: false,
+    });
+    (row, title, source)
 }
 
 impl App {
@@ -1216,6 +1297,7 @@ impl App {
     }
 
     fn worker_failed(&mut self, error: String) {
+        self.pending_download = None;
         let jobs = [
             self.search_job,
             self.expand_job.as_ref().map(|job| job.0),
@@ -1260,16 +1342,21 @@ impl App {
         item.speed = None;
         match result {
             // Success is the verified, non-empty library path — never the mere
-            // end of a transfer, and never a rejected candidate.
+            // end of a transfer, and never a rejected candidate. A history of
+            // fallbacks stays readable next to the path.
             Ok(result) if !result.path.as_os_str().is_empty() => {
                 item.state = "готово".into();
-                item.detail = Some(result.path.display().to_string());
+                let path = result.path.display().to_string();
+                item.detail = Some(match views::rejection_summary(&result.rejected_reasons) {
+                    Some(summary) => format!("{path} ({summary})"),
+                    None => path,
+                });
             }
             Ok(result) => {
                 item.state = "не добыто".into();
                 item.detail = Some(
-                    result
-                        .reason
+                    views::rejection_summary(&result.rejected_reasons)
+                        .or_else(|| result.reason.map(|reason| views::localized_reason(&reason)))
                         .unwrap_or_else(|| "все кандидаты отбракованы".into()),
                 );
             }
@@ -1301,6 +1388,8 @@ impl App {
                     self.selected = 0;
                     self.expanded = None;
                     self.candidates.clear();
+                    self.rejected.clear();
+                    self.pending_download = None;
                     self.marked.clear();
                     self.results_scroll.reset();
                     self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
@@ -1317,23 +1406,51 @@ impl App {
                 if *generation != self.results_generation || self.groups.get(*index) != Some(group)
                 {
                     self.finish_job(id, Terminal::Failed("раскрытие устарело".into()));
+                    self.pending_download = None;
                     return;
                 }
                 let index = *index;
+                // Only the Expand this intent armed may consume it.
+                let intent = if self.pending_download == Some(index) {
+                    self.pending_download.take()
+                } else {
+                    None
+                };
                 match result {
-                    Ok(candidates) => {
-                        self.candidates = candidates;
-                        self.expanded = Some(index);
-                        self.selected = 0;
-                        self.results_scroll.reset();
-                        self.screen = Screen::Candidates;
+                    Ok(report) => {
+                        let absence = report.absence_reason();
+                        self.candidates = report.candidates;
+                        self.rejected = report.rejected;
                         self.log_line(
                             "кандидаты",
                             format!("кандидатов: {}", self.candidates.len()),
                         );
+                        if intent.is_some() {
+                            if self.candidates.is_empty() {
+                                // Nothing ranked to download; say why instead of
+                                // staging a row that can only fail.
+                                self.log_line("ошибка", format!("кандидатов нет: {absence}"));
+                            } else {
+                                // The intent wins over the screen: the download
+                                // starts from the ranked list right away and the
+                                // user stays where they are.
+                                self.pending.push(Action::DownloadRanked {
+                                    index,
+                                    candidates: self.candidates.clone(),
+                                });
+                            }
+                        } else {
+                            self.expanded = Some(index);
+                            self.selected = 0;
+                            self.results_scroll.reset();
+                            self.screen = Screen::Candidates;
+                        }
                         self.finish_job(id, Terminal::Done);
                     }
-                    Err(err) => self.finish_job(id, Terminal::Failed(err)),
+                    Err(err) => {
+                        self.pending_download = None;
+                        self.finish_job(id, Terminal::Failed(err));
+                    }
                 }
             }
             WorkerEvent::Download {
@@ -1369,6 +1486,7 @@ mod tests {
     use crate::fetch::ProgressSink;
     use crate::matching::{ReleaseGroup, group_releases};
     use crate::model::{Container, Locator, Quality, Release};
+    use crate::pipeline::CandidateReport;
     use crate::pipeline::Pipeline;
     use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
@@ -1387,6 +1505,9 @@ mod tests {
         download_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
         /// Fail every transfer with this message instead of writing a file.
         fail_download: Option<String>,
+        /// How many times the sources were queried for candidates; a download
+        /// that reuses the ranked Expand output must not query again.
+        candidates_calls: std::sync::Arc<std::sync::Mutex<usize>>,
     }
 
     impl Flaky {
@@ -1400,6 +1521,7 @@ mod tests {
                 progress: None,
                 download_gate: None,
                 fail_download: None,
+                candidates_calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
             }
         }
 
@@ -1452,6 +1574,7 @@ mod tests {
         }
 
         async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+            *self.candidates_calls.lock().unwrap() += 1;
             if self.candidates_gate
                 && let Some(gate) = &self.gate
             {
@@ -1809,10 +1932,10 @@ mod tests {
         app.selected = 1;
         apply_action(&mut app, &worker, Action::Expand);
         let new = app.expand_job.as_ref().unwrap().0;
-        app.apply_worker_event(WorkerEvent::Expand(old, Ok(Vec::new())));
+        app.apply_worker_event(WorkerEvent::Expand(old, Ok(CandidateReport::default())));
         assert_eq!(app.expand_job.as_ref().unwrap().0, new);
         app.groups[1] = group("changed identity");
-        app.apply_worker_event(WorkerEvent::Expand(new, Ok(Vec::new())));
+        app.apply_worker_event(WorkerEvent::Expand(new, Ok(CandidateReport::default())));
         assert!(app.expanded.is_none());
         assert!(app.expand_job.is_none());
     }
@@ -1866,7 +1989,9 @@ mod tests {
         let config = config_in(dir.path());
         let (mut worker, entered, gate) = gated_worker(config.clone(), true);
         let mut app = App::new(config);
-        app.screen = Screen::Results;
+        // DownloadBest from Results expands first now; this test is about the
+        // transfer snapshots, so it starts the direct download instead.
+        app.screen = Screen::Downloads;
         app.groups = vec![group("snapshot")];
         apply_action(&mut app, &worker, Action::DownloadBest);
         entered.notified().await;
@@ -1975,6 +2100,295 @@ mod tests {
             app.downloads[0].title, "Daft Punk — Get Lucky",
             "the row must be named after the expanded release",
         );
+    }
+
+    /// `a` on Results must go through Expand: the pending intent arms the
+    /// expansion, and its ranked output starts the download. The sources are
+    /// queried once — the download reuses the ranked list — and the user stays
+    /// on Results instead of being dropped on the Candidates screen.
+    #[tokio::test]
+    async fn download_best_from_results_expands_then_downloads_ranked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let source = Flaky::new();
+        let calls = source.candidates_calls.clone();
+        let worker_config = config.clone();
+        let mut worker = worker::start_with(move || Ok(pipeline(source, &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("Get Lucky")];
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.pending_download,
+            Some(0),
+            "the download intent is armed while Expand runs"
+        );
+        assert!(
+            app.expand_job.is_some(),
+            "Expand, not a download, is in flight"
+        );
+        assert!(
+            app.download_job.is_none(),
+            "no download before Expand answers"
+        );
+        assert_eq!(
+            app.screen,
+            Screen::Results,
+            "the user is not moved to Candidates by `a`"
+        );
+        assert!(
+            app.downloads.is_empty(),
+            "no row is staged before candidates exist"
+        );
+
+        settle(&mut app, &mut worker).await;
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "the download must reuse the ranked Expand output, not query sources again"
+        );
+        assert_eq!(app.downloads.len(), 1, "one row for the best-of download");
+        assert_eq!(app.downloads[0].title, "Daft Punk — Get Lucky");
+        assert_eq!(
+            app.screen,
+            Screen::Results,
+            "the intent consumes Expand: the user is not left on Candidates"
+        );
+        assert_eq!(app.pending_download, None, "the intent is consumed");
+        drop(worker);
+    }
+
+    /// Pressing Enter (a plain Expand) after `a` is the user asking for the
+    /// Candidates screen: the pending download is dropped, not auto-started.
+    #[tokio::test]
+    async fn an_explicit_expand_cancels_pending_download_best() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let worker_config = config.clone();
+        let mut worker =
+            worker::start_with(move || Ok(pipeline(Flaky::new(), &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("Get Lucky")];
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert_eq!(app.pending_download, Some(0));
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert_eq!(
+            app.pending_download, None,
+            "an explicit Expand supersedes the pending download"
+        );
+
+        settle(&mut app, &mut worker).await;
+
+        assert_eq!(
+            app.screen,
+            Screen::Candidates,
+            "the user asked for the Candidates screen and gets it"
+        );
+        assert!(
+            app.downloads.is_empty(),
+            "no download may start behind the user's back"
+        );
+        drop(worker);
+    }
+
+    /// A new search invalidates everything built on the old results, the
+    /// pending best-of download included.
+    #[tokio::test]
+    async fn a_new_search_cancels_pending_download_best() {
+        let config = Config::default();
+        let (mut worker, _entered, gate) = gated_worker(config.clone(), false);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("One")];
+        step(
+            &mut app,
+            &worker,
+            UiEvent::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        )
+        .unwrap();
+        assert_eq!(app.pending_download, Some(0));
+
+        apply_action(&mut app, &worker, Action::Search);
+        assert_eq!(
+            app.pending_download, None,
+            "a new search supersedes the pending download"
+        );
+        gate.notify_one();
+        settle(&mut app, &mut worker).await;
+        assert!(
+            app.downloads.is_empty(),
+            "no download may survive its own result set"
+        );
+    }
+
+    /// Every inherited English reason is translated on the view layer; the
+    /// already-Russian pipeline reasons pass through untouched.
+    #[test]
+    fn rejection_reasons_are_localized_for_the_ui() {
+        let localize = super::views::localized_reason;
+        assert_eq!(
+            localize("download failed: peer went away"),
+            "загрузка не удалась: peer went away"
+        );
+        assert_eq!(
+            localize("probe failed: bad header"),
+            "проверка не удалась: bad header"
+        );
+        assert_eq!(
+            localize("claimed 24 bit / 96000 Hz, measured 16 bit / 44100 Hz"),
+            "обещано 24 бит / 96000 Гц, измерено 16 бит / 44100 Гц"
+        );
+        assert_eq!(
+            localize("claimed 320 kbps, measured 128 kbps"),
+            "обещано 320 кбит/с, измерено 128 кбит/с"
+        );
+        assert_eq!(
+            localize("отброшен lossless-фильтром: в выдаче есть lossless-кандидаты"),
+            "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты"
+        );
+        assert_eq!(
+            localize("mystery"),
+            "mystery",
+            "unknown text is not mangled"
+        );
+    }
+
+    /// A fully rejected download tells the whole fallback story in the row
+    /// detail, localized; nothing of the English pipeline wording leaks out.
+    #[tokio::test]
+    async fn rejected_download_names_every_reason_in_russian() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let worker_config = config.clone();
+        let worker =
+            worker::start_with(move || Ok(pipeline(Flaky::new(), &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Downloads;
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        let job = app.download_job.unwrap();
+
+        app.apply_worker_event(WorkerEvent::Download {
+            job,
+            row: 0,
+            attempt: 1,
+            source: SourceId::Soulseek,
+            result: Ok(DownloadResult {
+                path: PathBuf::new(),
+                quality: Quality::default(),
+                probe: crate::probe::ProbeResult {
+                    container: Container::Opus,
+                    bit_depth: None,
+                    sample_rate: None,
+                    bitrate_kbps: None,
+                    duration_sec: None,
+                    channels: None,
+                },
+                rejected: true,
+                reason: Some("probe failed: bad header".into()),
+                rejected_reasons: vec![
+                    "download failed: peer went away".into(),
+                    "probe failed: bad header".into(),
+                ],
+                attempts: 2,
+            }),
+        });
+
+        assert_eq!(app.downloads[0].state, "не добыто");
+        assert_eq!(
+            app.downloads[0].detail.as_deref(),
+            Some("отброшено: загрузка не удалась: peer went away; проверка не удалась: bad header"),
+            "the full fallback story is localized and joined"
+        );
+
+        let text = render_text(&app);
+        assert!(
+            text.contains("отброшено"),
+            "the summary is visible: {text:?}"
+        );
+        assert!(
+            !text.contains("probe failed"),
+            "English wording must not leak into the view: {text:?}"
+        );
+        drop(worker);
+    }
+
+    /// A download that succeeded after fallbacks keeps the history next to the
+    /// library path, so the losses stay auditable.
+    #[tokio::test]
+    async fn accepted_download_keeps_rejection_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let worker_config = config.clone();
+        let worker =
+            worker::start_with(move || Ok(pipeline(Flaky::new(), &worker_config))).unwrap();
+
+        let mut app = App::new(config);
+        app.screen = Screen::Downloads;
+        app.groups = vec![group("Get Lucky")];
+        apply_action(&mut app, &worker, Action::DownloadBest);
+        let job = app.download_job.unwrap();
+
+        let path = dir
+            .path()
+            .join("library")
+            .join("Daft Punk")
+            .join("Get Lucky.flac");
+        app.apply_worker_event(WorkerEvent::Download {
+            job,
+            row: 0,
+            attempt: 2,
+            source: SourceId::Soulseek,
+            result: Ok(DownloadResult {
+                path: path.clone(),
+                quality: Quality::default(),
+                probe: crate::probe::ProbeResult {
+                    container: Container::Flac,
+                    bit_depth: Some(16),
+                    sample_rate: Some(44_100),
+                    bitrate_kbps: None,
+                    duration_sec: None,
+                    channels: None,
+                },
+                rejected: false,
+                reason: None,
+                rejected_reasons: vec!["download failed: first peer offline".into()],
+                attempts: 2,
+            }),
+        });
+
+        assert_eq!(app.downloads[0].state, "готово");
+        let expected = format!(
+            "{} (отброшено: загрузка не удалась: first peer offline)",
+            path.display()
+        );
+        assert_eq!(
+            app.downloads[0].detail.as_deref(),
+            Some(expected.as_str()),
+            "the path leads, the rejection history follows"
+        );
+        drop(worker);
     }
 
     /// The row exists before completion and the reducer paints real bytes.
