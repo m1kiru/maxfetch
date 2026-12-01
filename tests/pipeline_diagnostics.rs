@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use maxfetch::config::Config;
 use maxfetch::db::Db;
 use maxfetch::fetch::NoopSink;
-use maxfetch::matching::ReleaseGroup;
+use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::pipeline::Pipeline;
 use maxfetch::sources::{AuthState, Capabilities, Query, Source};
@@ -92,6 +92,7 @@ fn group(source: SourceId) -> ReleaseGroup {
         primary: rel(source),
         members: Vec::new(),
         sources: vec![source],
+        kind: GroupKind::Release,
     }
 }
 

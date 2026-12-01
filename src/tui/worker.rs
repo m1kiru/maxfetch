@@ -598,6 +598,7 @@ mod tests {
             },
             members: Vec::new(),
             sources: vec![SourceId::Soulseek],
+            kind: crate::matching::GroupKind::Release,
         }
     }
 

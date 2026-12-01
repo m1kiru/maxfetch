@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maxfetch::config::Config;
-use maxfetch::matching::ReleaseGroup;
+use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::sources::{AuthState, Capabilities, SourceStatus};
 use maxfetch::tui::{App, DownloadItem, LogEntry, Screen, ScrollState};
@@ -181,6 +181,7 @@ fn every_screen_renders_without_panicking() {
         primary: sample_release(),
         members: vec![sample_release()],
         sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
     });
     app.downloads.push(DownloadItem {
         title: "Get Lucky".into(),
@@ -690,6 +691,7 @@ fn group_named(artist: &str, title: &str) -> ReleaseGroup {
         },
         members: Vec::new(),
         sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
     }
 }
 

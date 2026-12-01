@@ -1004,6 +1004,10 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             // A fresh search starts its counter from nothing: the groups still
             // on screen belong to the previous search, not to this progress.
             app.search_found = None;
+            // A text query names no items: album and playlist containers arrive
+            // with the search results as `GroupKind::Album`/`Playlist` groups
+            // (see `SpotifySource::search_groups`), and their tracks are
+            // resolved on Enter, never here.
             Some(Work::Search(Query {
                 text: Some(app.query.clone()),
                 url: None,
@@ -1569,7 +1573,7 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::fetch::ProgressSink;
-    use crate::matching::{ReleaseGroup, group_releases};
+    use crate::matching::{GroupKind, ReleaseGroup, group_releases};
     use crate::model::{Container, Locator, Quality, Release};
     use crate::pipeline::CandidateReport;
     use crate::pipeline::Pipeline;
@@ -1751,6 +1755,7 @@ mod tests {
             },
             members: Vec::new(),
             sources: vec![SourceId::Soulseek],
+            kind: GroupKind::Release,
         }
     }
 

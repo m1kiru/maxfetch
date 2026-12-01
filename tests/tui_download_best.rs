@@ -9,7 +9,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maxfetch::config::Config;
-use maxfetch::matching::ReleaseGroup;
+use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::tui::{App, Screen};
 use ratatui::Terminal;
@@ -23,6 +23,7 @@ fn press(app: &mut App, code: KeyCode) {
 
 fn group(title: &str) -> ReleaseGroup {
     ReleaseGroup {
+        kind: GroupKind::Release,
         primary: Release {
             title: title.into(),
             artist: "Daft Punk".into(),

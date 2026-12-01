@@ -18,7 +18,7 @@ use rspotify::model::{AlbumId, PlaylistId, SearchType, TrackId};
 
 use crate::config::SpotifyCredentials;
 use crate::fetch::ProgressSink;
-use crate::matching::match_key;
+use crate::matching::{GroupKind, ReleaseGroup, match_key};
 use crate::model::{Candidate, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 
@@ -539,6 +539,106 @@ impl SpotifySource {
             })
             .collect()
     }
+
+    /// One [`ReleaseGroup`] per distinct album named by the hits, in hit order.
+    ///
+    /// The container is a real group, not a track: `source_item_id` is the album
+    /// id from the hit's `album.id`, which is what `QueryItem::Album` later
+    /// resolves. A hit whose album has no id or no name is skipped with a log
+    /// rather than guessed at, and an album seen twice is listed once.
+    fn albums_from(records: &[serde_json::Value]) -> Vec<ReleaseGroup> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut groups = Vec::new();
+        for record in records {
+            let album = record.get("album").filter(|value| !value.is_null());
+            let Some(album) = album else { continue };
+            let Some(id) = album.get("id").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let Some(name) = album.get("name").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if seen.iter().any(|known| known == id) {
+                continue;
+            }
+            seen.push(id.to_string());
+            let artist = album
+                .get("artists")
+                .and_then(|value| value.as_array())
+                .and_then(|artists| artists.first())
+                .and_then(|artist| artist.get("name"))
+                .and_then(|value| value.as_str())
+                .or_else(|| {
+                    record
+                        .get("artists")
+                        .and_then(|value| value.as_array())
+                        .and_then(|artists| artists.first())
+                        .and_then(|artist| artist.get("name"))
+                        .and_then(|value| value.as_str())
+                });
+            let Some(artist) = artist else {
+                tracing::warn!(album = %id, "spotify: dropping an album container without an artist");
+                continue;
+            };
+            groups.push(ReleaseGroup::container(
+                GroupKind::Album,
+                Release {
+                    title: name.to_string(),
+                    artist: artist.to_string(),
+                    album: Some(name.to_string()),
+                    track_no: None,
+                    duration_sec: None,
+                    isrc: None,
+                    year: album_year(album),
+                    source: SourceId::Spotify,
+                    source_item_id: id.to_string(),
+                },
+            ));
+        }
+        groups
+    }
+
+    /// The tracks of a search, plus one container group per album the hits name.
+    ///
+    /// A hit carries its album's `name`, `release_date` and (when Spotify sends
+    /// it) the album object with an `id`. That is enough to show "this whole
+    /// album is here" without a second request: the container carries the album
+    /// id, and its tracks are resolved only when the user expands it. The
+    /// plain track list is unchanged, so nothing that relied on `search` moves.
+    pub fn search_groups(&self, q: &Query) -> anyhow::Result<Vec<ReleaseGroup>> {
+        let hits = search_records(&self.api, q)?;
+        let mut groups: Vec<ReleaseGroup> = Self::releases_from(&hits)
+            .into_iter()
+            .map(|release| ReleaseGroup {
+                members: vec![release.clone()],
+                primary: release,
+                sources: vec![SourceId::Spotify],
+                kind: GroupKind::Release,
+            })
+            .collect();
+        groups.extend(Self::albums_from(&hits));
+        Ok(groups)
+    }
+}
+
+/// The raw records of a text search; an empty query is turned away first.
+fn search_records(api: &Arc<dyn SpotifyApi>, q: &Query) -> anyhow::Result<Vec<serde_json::Value>> {
+    let query = q
+        .text
+        .as_deref()
+        .or(q.url.as_deref())
+        .unwrap_or_default()
+        .trim();
+    if query.is_empty() {
+        anyhow::bail!("пустой поисковый запрос");
+    }
+    api.search_tracks(query)
+}
+
+/// The album year from `album.release_date`, read the same way as a track's.
+fn album_year(album: &serde_json::Value) -> Option<i32> {
+    let date = album.get("release_date")?.as_str()?;
+    date.get(..4)?.parse().ok()
 }
 
 /// Picks the API the way the registry does: a full key pair or the stub.
@@ -726,16 +826,7 @@ impl Source for SpotifySource {
     }
 
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
-        let query = q
-            .text
-            .as_deref()
-            .or(q.url.as_deref())
-            .unwrap_or_default()
-            .trim();
-        if query.is_empty() {
-            anyhow::bail!("пустой поисковый запрос");
-        }
-        let hits = self.api.search_tracks(query)?;
+        let hits = search_records(&self.api, q)?;
         Ok(Self::releases_from(&hits))
     }
 

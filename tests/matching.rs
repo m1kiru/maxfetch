@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use maxfetch::matching::{ReleaseGroup, artist_title_key, group_releases, match_key, norm};
+use maxfetch::matching::{
+    GroupKind, ReleaseGroup, artist_title_key, group_releases, match_key, norm,
+};
 use maxfetch::model::{Release, SourceId};
 
 fn rel(
@@ -41,6 +43,42 @@ fn match_key_includes_album_or_empty_slot() {
     let without = rel(SourceId::Soulseek, "T", "A", None, None, None);
     assert_eq!(match_key(&with), "a|t|alb");
     assert_eq!(match_key(&without), "a|t|");
+}
+
+#[test]
+fn release_group_default_kind_is_release() {
+    let primary = rel(SourceId::Soulseek, "T", "A", None, None, None);
+    let g = ReleaseGroup {
+        primary,
+        members: Vec::new(),
+        sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
+    };
+    assert_eq!(g.kind, GroupKind::Release);
+    assert_eq!(GroupKind::default(), GroupKind::Release);
+}
+
+#[test]
+fn grouping_never_produces_container_kinds() {
+    let a = rel(
+        SourceId::Spotify,
+        "Get Lucky",
+        "Daft Punk",
+        Some("RAM"),
+        None,
+        Some(369.0),
+    );
+    let b = rel(
+        SourceId::Soulseek,
+        "Get Lucky",
+        "Daft Punk",
+        None,
+        None,
+        Some(369.0),
+    );
+    let groups = group_releases(vec![a, b], 2.0);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kind, GroupKind::Release);
 }
 
 #[test]

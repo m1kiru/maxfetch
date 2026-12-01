@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use maxfetch::config::Config;
 use maxfetch::db::Db;
 use maxfetch::fetch::{NoopSink, ProgressSink};
-use maxfetch::matching::{ReleaseGroup, match_key};
+use maxfetch::matching::{GroupKind, ReleaseGroup, match_key};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::pipeline::{DownloadResult, Pipeline};
 use maxfetch::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
@@ -1256,6 +1256,7 @@ async fn an_unauthorized_source_is_not_asked_for_candidates() {
         primary: rel(SourceId::Soulseek),
         members: Vec::new(),
         sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
     };
 
     let candidates = pipeline.candidates(&group).await.unwrap();
@@ -1323,6 +1324,7 @@ async fn a_youtube_sidecar_follows_the_file_into_the_library() {
         primary: rel(SourceId::Youtube),
         members: Vec::new(),
         sources: vec![SourceId::Youtube],
+        kind: GroupKind::Release,
     };
 
     let candidates = pipeline.candidates(&group).await.unwrap();
@@ -1447,6 +1449,7 @@ async fn a_failed_download_reports_the_whole_cause_chain() {
         primary: rel(SourceId::Soulseek),
         members: Vec::new(),
         sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
     };
 
     let candidates = pipeline.candidates(&group).await.unwrap();
@@ -1476,6 +1479,7 @@ async fn a_failed_candidate_source_is_reported_with_its_cause() {
         primary: rel(SourceId::Soulseek),
         members: Vec::new(),
         sources: vec![SourceId::Soulseek],
+        kind: GroupKind::Release,
     };
 
     let report = pipeline.candidates_reporting(&group).await;

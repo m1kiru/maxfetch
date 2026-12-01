@@ -24,7 +24,7 @@ use maxfetch::cli::{
     Cli, FailedSource, read_input_csv, run_with, search_json_payload, warn_if_credentials_too_open,
 };
 use maxfetch::config::{Config, Credentials};
-use maxfetch::matching::ReleaseGroup;
+use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Release, SourceId};
 
 /// Serialises all environment mutation: the process environment is global,
@@ -503,6 +503,7 @@ fn search_group(title: &str, source: SourceId) -> ReleaseGroup {
         primary: release.clone(),
         members: vec![release],
         sources: vec![source],
+        kind: GroupKind::Release,
     }
 }
 

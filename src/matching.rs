@@ -4,11 +4,46 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::model::{Release, SourceId};
 
+/// What a [`ReleaseGroup`] stands for.
+///
+/// A [`GroupKind::Release`] group is one recording and expands into candidates.
+/// An [`GroupKind::Album`] or [`GroupKind::Playlist`] group is a container: its
+/// tracks stay empty until the user expands it, so a search never pays for a
+/// metadata walk nobody asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupKind {
+    /// A single recording; the primary release names it.
+    #[default]
+    Release,
+    /// An album container; `primary.source_item_id` is the source's album id.
+    Album,
+    /// A playlist container; `primary.source_item_id` is the playlist id.
+    Playlist,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseGroup {
     pub primary: Release,
     pub members: Vec<Release>,
     pub sources: Vec<SourceId>,
+    pub kind: GroupKind,
+}
+
+impl ReleaseGroup {
+    /// A container group standing for a whole album or playlist.
+    ///
+    /// `primary` carries the container: its `source_item_id` is the album or
+    /// playlist id that `QueryItem::Album`/`QueryItem::Playlist` resolves, and
+    /// `sources` is the one source that named it. `members` stays empty: the
+    /// tracks are fetched only when the user expands the container.
+    pub fn container(kind: GroupKind, primary: Release) -> Self {
+        ReleaseGroup {
+            sources: vec![primary.source],
+            primary,
+            members: Vec::new(),
+            kind,
+        }
+    }
 }
 
 const KNOWN_MARKERS: &[&str] = &[
@@ -257,6 +292,7 @@ pub fn group_releases(releases: Vec<Release>, duration_tolerance_sec: f64) -> Ve
                 primary,
                 members,
                 sources,
+                kind: GroupKind::Release,
             }
         })
         .collect()
