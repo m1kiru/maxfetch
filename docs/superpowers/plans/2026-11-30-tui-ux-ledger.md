@@ -4,6 +4,6 @@
 - Branch: feature/core
 - Started: 2026-11-30
 - Block A: complete (closed at 7ac595b)
-- Block B: pending
+- Block B: in progress
 - Block C: pending
 - Block D: pending
