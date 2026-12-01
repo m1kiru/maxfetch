@@ -25,10 +25,10 @@ use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::{self, Config, Credentials};
-use crate::matching::ReleaseGroup;
+use crate::matching::{GroupKind, ReleaseGroup};
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::DownloadResult;
-use crate::sources::{AuthState, Query, SourceStatus};
+use crate::sources::{AuthState, Query, SourceStatus, spotify};
 use worker::{DownloadLive, DownloadRequest, JobId, Phase, Work, WorkerEvent, WorkerHandle};
 
 /// How many log lines the in-memory journal keeps.
@@ -36,6 +36,14 @@ const LOG_LIMIT: usize = 500;
 
 /// Status text of a job the user cancelled.
 pub(crate) const CANCELLED: &str = "отменено";
+
+/// The note a playlist shows while Spotify has no user token.
+///
+/// Stage 2 brings the user flow; until then the playlist itself stays on screen
+/// with its metadata, and only its track list is missing. Exposed so the view
+/// and the tests share one wording.
+pub const PLAYLIST_LOGIN_NOTE: &str =
+    "нужен вход: плейлист раскроется после авторизации Spotify (этап 2)";
 
 /// The screens of the shell, in `Tab` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +91,7 @@ impl Screen {
         match self {
             Screen::Search => "/ запрос · Enter искать · Tab экраны · ? справка · q выход",
             Screen::Results => {
-                "↑↓ выбор · Enter кандидаты · Space отметить · d скачать · a лучшее · Tab экраны"
+                "↑↓ выбор · Enter открыть · Space отметить · d скачать · a лучшее · Tab экраны"
             }
             Screen::Candidates => {
                 "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
@@ -195,6 +203,21 @@ pub(crate) enum Action {
     SaveConfig,
 }
 
+/// What `Enter` on Results does for the selected group.
+///
+/// Exposed so a test can pin the branching without starting a worker: the
+/// screen-level decision is pure, the pipeline call is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterPlan {
+    /// A single release: expand it into ranked candidates, as before.
+    Candidates,
+    /// An album or playlist container: resolve its track list.
+    Container(GroupKind),
+    /// A Spotify playlist while Spotify has no user token: show the note
+    /// instead of asking the source for tracks it would refuse to give.
+    LoginRequired,
+}
+
 /// Where a Downloads row came from: which job owns it and which item it maps to.
 #[derive(Clone, Debug)]
 struct DownloadRow {
@@ -241,6 +264,15 @@ pub struct App {
     /// `selected` is the candidate cursor while Candidates is on screen, so the
     /// expanded release needs an index of its own.
     pub expanded: Option<usize>,
+    /// True when Spotify holds a user token, so playlists can be resolved.
+    ///
+    /// Client credentials alone are enough for albums; only playlists need the
+    /// user flow of stage 2. The flag is the shell's view of that difference,
+    /// because `SourceStatus` reports both token kinds as `AuthState::Ok`.
+    pub spotify_user: bool,
+    /// Index of the container whose tracks were inserted into `groups`, with
+    /// the number of inserted rows; `None` while no album or playlist is open.
+    expanded_container: Option<(usize, usize)>,
     pub candidates: Vec<Candidate>,
     /// Candidates the ranking threw away in the last Expand, each with its
     /// reason; shown on the Candidates screen so a loss is auditable.
@@ -273,6 +305,9 @@ pub struct App {
     /// footer counter reads it.
     search_found: Option<usize>,
     expand_job: Option<(JobId, JobId, usize, ReleaseGroup)>,
+    /// The container expand in flight, if any: its job, the results generation,
+    /// the container index and the group it was started for.
+    container_job: Option<(JobId, JobId, usize, ReleaseGroup)>,
     /// Candidates the last expand partial held, while an expand is running;
     /// the footer counter reads it.
     expand_found: Option<usize>,
@@ -294,6 +329,8 @@ impl App {
             groups: Vec::new(),
             selected: 0,
             expanded: None,
+            spotify_user: false,
+            expanded_container: None,
             candidates: Vec::new(),
             rejected: Vec::new(),
             pending_download: None,
@@ -315,6 +352,7 @@ impl App {
             search_job: None,
             search_found: None,
             expand_job: None,
+            container_job: None,
             expand_found: None,
             results_generation: 0,
             download_job: None,
@@ -331,6 +369,11 @@ impl App {
             .iter()
             .map(crate::auth::describe_status)
             .collect()
+    }
+
+    /// The live activity line the footer shows: running phases or the last note.
+    pub fn activity_text(&self) -> &str {
+        &self.activity
     }
 
     /// Replaces the status list, keeping the caller's order.
@@ -480,15 +523,32 @@ impl App {
                     let len = self.groups.len() as isize;
                     self.scroll_results(len);
                 }
-                KeyCode::Enter => self.pending.push(Action::Expand),
+                KeyCode::Enter => match self.enter_plan() {
+                    // A Spotify playlist without the user token only explains
+                    // why it cannot open; the source would refuse the fetch.
+                    Some(EnterPlan::LoginRequired) => self.note_playlist_login(),
+                    _ => self.pending.push(Action::Expand),
+                },
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('d') => self.pending.push(Action::DownloadMarked),
                 KeyCode::Char('a') => {
-                    // `a` downloads the best of a release that is not expanded
-                    // yet: arm the intent and let Expand produce the ranked
-                    // candidates the download will reuse.
-                    self.pending_download = Some(self.selected);
-                    self.pending.push(Action::DownloadBest);
+                    // `a` ranks a single recording; a container has no one
+                    // "best" track, so it points at Enter instead of arming a
+                    // download that would query the container as a release.
+                    match self.enter_plan() {
+                        Some(EnterPlan::Container(_)) => self.log_line(
+                            "заметка",
+                            "альбом или плейлист: Enter раскроет треки, d скачает отмеченные",
+                        ),
+                        Some(EnterPlan::LoginRequired) => self.note_playlist_login(),
+                        _ => {
+                            // `a` downloads the best of a release that is not
+                            // expanded yet: arm the intent and let Expand
+                            // produce the ranked candidates the download reuses.
+                            self.pending_download = Some(self.selected);
+                            self.pending.push(Action::DownloadBest);
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -655,6 +715,122 @@ impl App {
         if !self.marked.remove(&self.selected) {
             self.marked.insert(self.selected);
         }
+    }
+
+    /// What `Enter` on Results would do for the selected row; `None` on an
+    /// empty list.
+    ///
+    /// Pure on purpose: the tests pin the branching by kind without starting a
+    /// worker, and `expand_work` asks the same question before it submits work.
+    pub fn enter_plan(&self) -> Option<EnterPlan> {
+        let group = self.groups.get(self.selected)?;
+        Some(self.plan_for(group))
+    }
+
+    /// The Enter decision for one group, independent of the cursor.
+    fn plan_for(&self, group: &ReleaseGroup) -> EnterPlan {
+        match group.kind {
+            GroupKind::Release => EnterPlan::Candidates,
+            GroupKind::Album => EnterPlan::Container(GroupKind::Album),
+            GroupKind::Playlist => {
+                // Albums resolve with client credentials alone; playlists need
+                // the stage-2 user flow, and asking the source would only make
+                // it refuse. Other sources are not gated here.
+                if group.primary.source == SourceId::Spotify && !self.spotify_user {
+                    EnterPlan::LoginRequired
+                } else {
+                    EnterPlan::Container(GroupKind::Playlist)
+                }
+            }
+        }
+    }
+
+    /// Shows the metadata note for a playlist that needs the user token.
+    fn note_playlist_login(&mut self) {
+        self.note = PLAYLIST_LOGIN_NOTE.into();
+        self.log_line("заметка", PLAYLIST_LOGIN_NOTE);
+        self.refresh_activity();
+    }
+
+    /// Removes the track rows of the container opened last, if any.
+    ///
+    /// The block is `expanded_container`: the container index plus how many
+    /// rows were inserted right after it. Marks and the cursor are shifted so
+    /// they keep naming the same groups; a cursor inside the block collapses
+    /// onto the container.
+    fn collapse_container(&mut self) {
+        let Some((index, count)) = self.expanded_container.take() else {
+            return;
+        };
+        let start = index + 1;
+        if start >= self.groups.len() {
+            return;
+        }
+        let end = (start + count).min(self.groups.len());
+        self.groups.drain(start..end);
+        let removed = end - start;
+        self.marked = self
+            .marked
+            .iter()
+            .filter_map(|mark| {
+                if *mark < start {
+                    Some(*mark)
+                } else if *mark >= end {
+                    Some(*mark - removed)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if self.selected >= end {
+            self.selected -= removed;
+        } else if self.selected >= start {
+            self.selected = index;
+        }
+        if let Some(expanded) = self.expanded {
+            self.expanded = if expanded < start {
+                Some(expanded)
+            } else if expanded >= end {
+                Some(expanded - removed)
+            } else {
+                None
+            };
+        }
+        self.results_scroll.scroll_by(0, self.groups.len());
+    }
+
+    /// Inserts resolved container tracks after the container at `index`.
+    ///
+    /// A playlist marks every inserted row right away: the group download is
+    /// the existing `DownloadMarked` over those rows. An album stays unmarked,
+    /// so `d` on a track still downloads just that track.
+    fn insert_tracks(&mut self, index: usize, tracks: Vec<ReleaseGroup>) {
+        let count = tracks.len();
+        if count == 0 {
+            return;
+        }
+        let start = index + 1;
+        self.marked = self
+            .marked
+            .iter()
+            .map(|mark| if *mark >= start { *mark + count } else { *mark })
+            .collect();
+        if self.selected >= start {
+            self.selected += count;
+        }
+        if let Some(expanded) = self.expanded
+            && expanded >= start
+        {
+            self.expanded = Some(expanded + count);
+        }
+        self.groups.splice(start..start, tracks);
+        self.expanded_container = Some((index, count));
+        if self.groups[index].kind == GroupKind::Playlist {
+            for offset in 0..count {
+                self.marked.insert(start + offset);
+            }
+        }
+        self.results_scroll.scroll_by(0, self.groups.len());
     }
 
     /// Ends the text-editing mode: commit on Settings, search everywhere else.
@@ -887,8 +1063,15 @@ fn render_help(frame: &mut Frame, area: Rect) {
 /// Runs the shell; the UI never owns a Pipeline or awaits a network operation.
 pub async fn run(config: Config) -> Result<()> {
     let credentials = Credentials::load_from(&config::config_dir())?;
+    // A user refresh token is what lets Spotify resolve playlists; client
+    // credentials alone are enough for albums and single tracks.
+    let spotify_user = credentials
+        .spotify
+        .as_ref()
+        .is_some_and(|spotify| !spotify.refresh_token.trim().is_empty());
     let mut worker = worker::start(config.clone(), credentials)?;
     let mut app = App::new(config);
+    app.spotify_user = spotify_user;
     let mut terminal = ratatui::try_init()?;
     let outcome = event_loop(&mut terminal, &mut app, &mut worker).await;
     ratatui::restore();
@@ -995,9 +1178,13 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             if let Some((old, ..)) = app.expand_job.take() {
                 worker.cancel(old);
             }
+            if let Some((old, ..)) = app.container_job.take() {
+                worker.cancel(old);
+            }
             app.search_job = Some(id);
             app.results_generation = id;
             app.expanded = None;
+            app.expanded_container = None;
             app.candidates.clear();
             app.rejected.clear();
             app.pending_download = None;
@@ -1027,6 +1214,24 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 app.pending_download = None;
                 return;
             }
+            // A container has no single "best" track: never arm a download for
+            // it, whatever key got here.
+            match app.enter_plan() {
+                Some(EnterPlan::Container(_)) => {
+                    app.pending_download = None;
+                    app.log_line(
+                        "заметка",
+                        "альбом или плейлист: Enter раскроет треки, d скачает отмеченные",
+                    );
+                    return;
+                }
+                Some(EnterPlan::LoginRequired) => {
+                    app.pending_download = None;
+                    app.note_playlist_login();
+                    return;
+                }
+                _ => {}
+            }
             let work = expand_work(app, worker, id);
             if work.is_none() {
                 app.pending_download = None;
@@ -1046,10 +1251,18 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 app.marked.iter().copied().collect()
             };
             let mut requests = Vec::new();
+            let mut saw_container = false;
             for index in indices {
                 let Some(group) = app.groups.get(index).cloned() else {
                     continue;
                 };
+                // A container is a list of tracks, not a downloadable release:
+                // its tracks arrived as their own rows and are marked (playlist)
+                // or picked one by one (album). Never query it as a release.
+                if group.kind != GroupKind::Release {
+                    saw_container = true;
+                    continue;
+                }
                 let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
                     row,
@@ -1060,7 +1273,14 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 });
             }
             if requests.is_empty() {
-                app.log_line("ошибка", "нечего качать");
+                if saw_container {
+                    app.log_line(
+                        "заметка",
+                        "контейнер: Enter раскроет треки, отметьте их и нажмите d",
+                    );
+                } else {
+                    app.log_line("ошибка", "нечего качать");
+                }
                 return;
             }
             app.download_job = Some(id);
@@ -1124,14 +1344,40 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
         app.log_line("ошибка", "нечего раскрывать");
         return None;
     };
-    if let Some((old, ..)) = app.expand_job.take() {
-        worker.cancel(old);
+    match app.plan_for(&group) {
+        // Answered without work: the source would only refuse the fetch.
+        EnterPlan::LoginRequired => {
+            app.note_playlist_login();
+            None
+        }
+        EnterPlan::Container(_) => {
+            if let Some((old, ..)) = app.expand_job.take() {
+                worker.cancel(old);
+            }
+            if let Some((old, ..)) = app.container_job.take() {
+                worker.cancel(old);
+            }
+            // Re-expanding the open container collapses its tracks first, so
+            // the list never grows a second copy.
+            app.collapse_container();
+            let index = app.selected;
+            app.container_job = Some((id, app.results_generation, index, group.clone()));
+            Some(Work::ExpandContainer(group))
+        }
+        EnterPlan::Candidates => {
+            if let Some((old, ..)) = app.container_job.take() {
+                worker.cancel(old);
+            }
+            if let Some((old, ..)) = app.expand_job.take() {
+                worker.cancel(old);
+            }
+            app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
+            // A new expand counts from nothing; the footer must not carry the
+            // previous expansion's counter.
+            app.expand_found = None;
+            Some(Work::Expand(group))
+        }
     }
-    app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
-    // A new expand counts from nothing; the footer must not carry the
-    // previous expansion's counter.
-    app.expand_found = None;
-    Some(Work::Expand(group))
 }
 
 /// Stages one Downloads row for `group` and returns what the request needs.
@@ -1174,6 +1420,14 @@ impl App {
                 None => "кандидаты…".to_string(),
             });
         }
+        if let Some((_, _, _, group)) = &self.container_job {
+            let label = if group.kind == GroupKind::Playlist {
+                "треки плейлиста…"
+            } else {
+                "треки альбома…"
+            };
+            phases.push(label.to_string());
+        }
         if self.download_job.is_some() {
             phases.push("загрузка…".to_string());
         }
@@ -1197,8 +1451,9 @@ impl App {
         }
         let before = self.groups.len();
         self.groups = groups;
-        // The snapshot replaces the list wholesale, so the cursor may now point
-        // past the end; clamping keeps the same row when it still exists.
+        // The snapshot replaces the list wholesale, so the inserted track rows
+        // no longer exist; the cursor is clamped to a row that still does.
+        self.expanded_container = None;
         self.selected = self.selected.min(self.groups.len().saturating_sub(1));
         self.marked.retain(|index| *index < self.groups.len());
         self.results_scroll.scroll_by(0, self.groups.len());
@@ -1315,6 +1570,10 @@ impl App {
             self.expand_found = None;
             matched = true;
         }
+        if self.container_job.as_ref().is_some_and(|job| job.0 == id) {
+            self.container_job = None;
+            matched = true;
+        }
         if self.sources_job == Some(id) {
             self.sources_job = None;
             matched = true;
@@ -1384,6 +1643,7 @@ impl App {
         let jobs = [
             self.search_job,
             self.expand_job.as_ref().map(|job| job.0),
+            self.container_job.as_ref().map(|job| job.0),
             self.download_job,
             self.sources_job,
         ];
@@ -1470,6 +1730,7 @@ impl App {
                     self.groups = groups;
                     self.selected = 0;
                     self.expanded = None;
+                    self.expanded_container = None;
                     self.candidates.clear();
                     self.rejected.clear();
                     self.pending_download = None;
@@ -1488,6 +1749,40 @@ impl App {
                 total,
             } => self.apply_expand_partial(job, source, found, total),
             WorkerEvent::Log(message) => self.log_line("источник", message),
+            WorkerEvent::Container(id, result)
+                if self.container_job.as_ref().is_some_and(|job| job.0 == id) =>
+            {
+                let (_, generation, index, group) = self.container_job.as_ref().unwrap();
+                if *generation != self.results_generation || self.groups.get(*index) != Some(group)
+                {
+                    self.finish_job(id, Terminal::Failed("раскрытие устарело".into()));
+                    return;
+                }
+                let index = *index;
+                match result {
+                    Ok(tracks) => {
+                        let count = tracks.len();
+                        // A refreshed list must never stack a second block.
+                        self.collapse_container();
+                        self.insert_tracks(index, tracks);
+                        self.log_line("треки", format!("треков: {count}"));
+                        // The cursor lands on the first track, so Up/Down walk
+                        // the list instead of re-selecting the container.
+                        self.selected = (index + 1).min(self.groups.len().saturating_sub(1));
+                        self.finish_job(id, Terminal::Done);
+                    }
+                    Err(err) => {
+                        // One wording for the stage-2 gate, whether the shell
+                        // refused the fetch or the source did.
+                        if err.contains(spotify::playlist_requires_auth_message()) {
+                            self.finish_job(id, Terminal::Done);
+                            self.note_playlist_login();
+                        } else {
+                            self.finish_job(id, Terminal::Failed(err));
+                        }
+                    }
+                }
+            }
             WorkerEvent::Expand(id, result)
                 if self.expand_job.as_ref().is_some_and(|job| job.0 == id) =>
             {
@@ -1597,6 +1892,8 @@ mod tests {
         /// How many times the sources were queried for candidates; a download
         /// that reuses the ranked Expand output must not query again.
         candidates_calls: std::sync::Arc<std::sync::Mutex<usize>>,
+        /// Titles a container resolve returns, one release each.
+        container_tracks: Vec<String>,
     }
 
     impl Flaky {
@@ -1611,6 +1908,7 @@ mod tests {
                 download_gate: None,
                 fail_download: None,
                 candidates_calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+                container_tracks: Vec::new(),
             }
         }
 
@@ -1659,7 +1957,11 @@ mod tests {
         }
 
         async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
-            Ok(Vec::new())
+            Ok(self
+                .container_tracks
+                .iter()
+                .map(|title| release(title))
+                .collect())
         }
 
         async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
@@ -1958,6 +2260,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             while app.search_job.is_some()
                 || app.expand_job.is_some()
+                || app.container_job.is_some()
                 || app.download_job.is_some()
                 || app.sources_job.is_some()
             {
@@ -3286,5 +3589,136 @@ mod tests {
         // The observed run equals the unobserved one, whatever the timing was.
         let again = pipeline.candidates_reporting(&group).await;
         assert_eq!(report, again, "the report does not depend on the observer");
+    }
+
+    fn container(kind: GroupKind) -> ReleaseGroup {
+        ReleaseGroup::container(
+            kind,
+            Release {
+                title: "container".to_string(),
+                artist: "Daft Punk".to_string(),
+                album: None,
+                track_no: None,
+                duration_sec: None,
+                isrc: None,
+                year: None,
+                source: SourceId::Soulseek,
+                source_item_id: "container-1".to_string(),
+            },
+        )
+    }
+
+    /// A worker whose fake source resolves these titles for a container.
+    fn container_worker(config: Config, titles: &[&str]) -> WorkerHandle {
+        let mut source = Flaky::new();
+        source.container_tracks = titles.iter().map(|title| title.to_string()).collect();
+        worker::start_with(move || Ok(pipeline(source, &config))).unwrap()
+    }
+
+    /// Enter on an album inserts its tracks under the container, one row each,
+    /// and the container itself stays where it was.
+    #[tokio::test]
+    async fn album_enter_inserts_tracks_under_the_container() {
+        let config = Config::default();
+        let mut worker = container_worker(config.clone(), &["One More Time", "Aerodynamic"]);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![group("first"), container(GroupKind::Album), group("last")];
+        app.selected = 1;
+
+        apply_action(&mut app, &worker, Action::Expand);
+        assert!(
+            app.container_job.is_some(),
+            "the container expand is in flight"
+        );
+        settle(&mut app, &mut worker).await;
+
+        assert_eq!(app.groups.len(), 5, "two tracks were inserted");
+        assert_eq!(
+            app.groups[1].kind,
+            GroupKind::Album,
+            "the container stayed put"
+        );
+        assert_eq!(app.groups[2].primary.title, "One More Time");
+        assert_eq!(app.groups[3].primary.title, "Aerodynamic");
+        assert_eq!(
+            app.groups[4].primary.title, "last",
+            "rows after keep their order"
+        );
+        assert_eq!(app.selected, 2, "the cursor lands on the first track");
+        assert!(app.candidates.is_empty(), "no candidate expansion ran");
+        assert!(app.expand_job.is_none());
+
+        // A second Enter on the same container replaces the block, never stacks it.
+        app.selected = 1;
+        apply_action(&mut app, &worker, Action::Expand);
+        settle(&mut app, &mut worker).await;
+        assert_eq!(app.groups.len(), 5, "no duplicate block on re-expansion");
+
+        let text = render_text(&app);
+        assert!(text.contains("альбом"), "the row is labelled: {text:?}");
+        drop(worker);
+    }
+
+    /// A playlist marks every inserted track, so `d` stages one download per
+    /// track and never the container itself.
+    #[tokio::test]
+    async fn playlist_enter_marks_every_track_for_group_download() {
+        let config = Config::default();
+        let mut worker = container_worker(config.clone(), &["track one", "track two"]);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![container(GroupKind::Playlist)];
+        app.selected = 0;
+
+        apply_action(&mut app, &worker, Action::Expand);
+        settle(&mut app, &mut worker).await;
+
+        assert_eq!(app.groups.len(), 3);
+        assert_eq!(app.groups[0].kind, GroupKind::Playlist);
+        assert!(app.marked.contains(&1) && app.marked.contains(&2));
+        assert!(app.candidates.is_empty());
+
+        // The group download is the existing DownloadMarked over the marked rows.
+        let downloads_before = app.downloads.len();
+        apply_action(&mut app, &worker, Action::DownloadMarked);
+        assert_eq!(
+            app.downloads.len() - downloads_before,
+            2,
+            "one row per track, none for the container"
+        );
+        drop(worker);
+    }
+
+    /// Without a Spotify user token a playlist is refused before any work is
+    /// submitted: no job starts, nothing panics, the note explains why.
+    #[tokio::test]
+    async fn playlist_without_user_token_does_not_start_work() {
+        let config = Config::default();
+        let worker = container_worker(config.clone(), &["track one"]);
+        let mut app = App::new(config);
+        app.screen = Screen::Results;
+        app.groups = vec![ReleaseGroup::container(
+            GroupKind::Playlist,
+            Release {
+                source: SourceId::Spotify,
+                ..container(GroupKind::Playlist).primary
+            },
+        )];
+
+        assert_eq!(app.enter_plan(), Some(EnterPlan::LoginRequired));
+        apply_action(&mut app, &worker, Action::Expand);
+
+        assert!(app.container_job.is_none(), "the source was never asked");
+        assert_eq!(app.groups.len(), 1, "no tracks arrived");
+        assert!(
+            app.log
+                .iter()
+                .any(|entry| entry.message == PLAYLIST_LOGIN_NOTE),
+            "the note is journalled: {:?}",
+            app.log
+        );
+        draw_test(&app);
+        drop(worker);
     }
 }

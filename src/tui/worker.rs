@@ -30,6 +30,8 @@ pub(super) struct DownloadRequest {
 pub(super) enum Work {
     Search(Query),
     Expand(ReleaseGroup),
+    /// Resolves the track list of an album or playlist container.
+    ExpandContainer(ReleaseGroup),
     Downloads(Vec<DownloadRequest>),
     CheckSources,
 }
@@ -75,6 +77,9 @@ pub(super) enum WorkerEvent {
     /// The full candidate report for the expanded group: the ranked survivors
     /// plus the candidates ranking rejected, each with its reason.
     Expand(JobId, Result<CandidateReport, String>),
+    /// The track list of an album or playlist container, as plain release
+    /// groups the Results screen can show under the container.
+    Container(JobId, Result<Vec<ReleaseGroup>, String>),
     /// One more source answered a running Expand, before the terminal event.
     ///
     /// Like [`WorkerEvent::SearchPartial`], always a whole snapshot of the
@@ -502,6 +507,18 @@ async fn perform(
                 Ok(report)
             };
             WorkerEvent::Expand(id, outcome)
+        }
+        Work::ExpandContainer(group) => {
+            // One source answers with the whole list: there is no per-source
+            // streaming to mirror the candidate partials, and the terminal
+            // event carries either the tracks or the reason there are none.
+            WorkerEvent::Container(
+                id,
+                pipeline
+                    .container_tracks(&group)
+                    .await
+                    .map_err(|err| format!("{err:#}")),
+            )
         }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
         Work::Downloads(requests) => {

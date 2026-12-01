@@ -24,12 +24,13 @@ use crate::db::Db;
 use crate::dedup;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
-use crate::matching::{ReleaseGroup, group_releases, match_key};
+use crate::matching::{GroupKind, ReleaseGroup, group_releases, match_key};
 use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
 use crate::quality::{is_worse_than_claim, rank_candidates};
 use crate::sources::{
-    CandidateObserver, Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason,
+    CandidateObserver, Query, QueryItem, SearchObserver, Source, SourceStatus, enabled_in,
+    skip_reason,
 };
 use crate::tags::{TagMeta, write_tags};
 
@@ -224,6 +225,62 @@ impl Pipeline {
         }
 
         Ok(groups)
+    }
+
+    /// Resolves the track list of an album or playlist container.
+    ///
+    /// Only the source that named the container is asked: its
+    /// `primary.source_item_id` becomes a [`QueryItem::Album`] or
+    /// [`QueryItem::Playlist`], and the source's `resolve` returns the plain
+    /// track list, which is then grouped the way a search groups its releases.
+    /// A release group is not a container and is refused, so an accidental
+    /// call can never resolve a single track as a track list.
+    ///
+    /// A source switched off in the config or without credentials is reported
+    /// with the same Russian reason the search uses; an empty answer is an
+    /// error, because the caller has nothing to show for it.
+    pub async fn container_tracks(
+        &self,
+        group: &ReleaseGroup,
+    ) -> anyhow::Result<Vec<ReleaseGroup>> {
+        let primary = &group.primary;
+        let item = match group.kind {
+            GroupKind::Album => QueryItem::Album {
+                source: primary.source,
+                id: primary.source_item_id.clone(),
+            },
+            GroupKind::Playlist => QueryItem::Playlist {
+                source: primary.source,
+                id: primary.source_item_id.clone(),
+            },
+            GroupKind::Release => anyhow::bail!("не контейнер: раскрывать нечего"),
+        };
+        let source = self
+            .sources
+            .iter()
+            .find(|source| source.id() == primary.source)
+            .ok_or_else(|| anyhow::anyhow!("источник {} не подключён", primary.source.as_str()))?;
+        if !enabled_in(&[primary.source], &self.config).contains(&primary.source) {
+            anyhow::bail!("источник {} выключен в настройках", primary.source.as_str());
+        }
+        if let Some(reason) = skip_reason(source.as_ref()) {
+            anyhow::bail!("{reason}");
+        }
+        let releases = source
+            .resolve(&Query {
+                text: None,
+                url: None,
+                items: vec![item],
+                isrc: None,
+            })
+            .await?;
+        if releases.is_empty() {
+            anyhow::bail!("источник {} не вернул треков", primary.source.as_str());
+        }
+        Ok(group_releases(
+            releases,
+            self.config.matching.duration_tolerance_sec as f64,
+        ))
     }
 
     /// Collects candidates for `group` from every runnable source and ranks them.

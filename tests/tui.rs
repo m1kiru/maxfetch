@@ -5,7 +5,7 @@ use maxfetch::config::Config;
 use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::sources::{AuthState, Capabilities, SourceStatus};
-use maxfetch::tui::{App, DownloadItem, LogEntry, Screen, ScrollState};
+use maxfetch::tui::{App, DownloadItem, EnterPlan, LogEntry, Screen, ScrollState};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -651,6 +651,113 @@ fn candidates_screen_rejections_stay_inside_80_columns() {
         joined.contains("lossless-фильтром"),
         "the Russian reason text must be visible, buffer was: {joined:?}"
     );
+}
+
+// Task 9: Enter by GroupKind ------------------------------------------------
+
+#[test]
+fn enter_on_album_expands_tracks_not_candidates() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![container_group(GroupKind::Album)];
+    app.selected = 0;
+
+    assert_eq!(
+        app.enter_plan(),
+        Some(EnterPlan::Container(GroupKind::Album)),
+        "Enter on an album must ask for its tracks, not for candidates"
+    );
+
+    app.on_key(key(KeyCode::Enter)).unwrap();
+    assert_eq!(
+        app.screen,
+        Screen::Results,
+        "track loading stays on Results"
+    );
+    assert!(app.candidates.is_empty(), "no candidate expansion happened");
+
+    let text = draw_text(&app, 80, 24);
+    assert!(
+        text.contains("альбом"),
+        "the album row is labelled: {text:?}"
+    );
+}
+
+#[test]
+fn enter_on_release_expands_candidates_as_before() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![release_group("Get Lucky")];
+    app.selected = 0;
+
+    assert_eq!(
+        app.enter_plan(),
+        Some(EnterPlan::Candidates),
+        "a single release keeps the old candidate expansion"
+    );
+}
+
+#[test]
+fn playlist_without_user_token_shows_metadata_note() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![container_group(GroupKind::Playlist)];
+    app.selected = 0;
+    assert!(!app.spotify_user, "a fresh shell has no Spotify user token");
+
+    assert_eq!(app.enter_plan(), Some(EnterPlan::LoginRequired));
+    app.on_key(key(KeyCode::Enter)).unwrap();
+
+    assert!(
+        app.log
+            .iter()
+            .any(|entry| entry.message.contains("нужен вход")),
+        "the note must reach the journal, entries were: {:?}",
+        app.log
+    );
+    assert!(
+        app.activity_text().contains("нужен вход"),
+        "the note must reach the footer, activity was: {:?}",
+        app.activity_text()
+    );
+    assert_eq!(
+        app.screen,
+        Screen::Results,
+        "no screen change without a fetch"
+    );
+    assert_eq!(
+        app.groups.len(),
+        1,
+        "the playlist metadata stays on screen and no tracks were fetched"
+    );
+
+    // 80x24 must render the playlist row and the note without panicking.
+    let text = draw_text(&app, 80, 24);
+    assert!(text.contains("плейлист"), "the row is labelled: {text:?}");
+
+    // With a user token the same playlist opens its tracks.
+    app.spotify_user = true;
+    assert_eq!(
+        app.enter_plan(),
+        Some(EnterPlan::Container(GroupKind::Playlist))
+    );
+}
+
+fn container_group(kind: GroupKind) -> ReleaseGroup {
+    ReleaseGroup::container(
+        kind,
+        Release {
+            title: "A container".into(),
+            artist: "Daft Punk".into(),
+            album: None,
+            track_no: None,
+            duration_sec: None,
+            isrc: None,
+            year: None,
+            source: SourceId::Spotify,
+            source_item_id: format!("{kind:?}-1"),
+        },
+    )
 }
 
 fn draw_text(app: &App, width: u16, height: u16) -> String {

@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
-use crate::matching::ReleaseGroup;
+use crate::matching::{GroupKind, ReleaseGroup};
 use crate::tui::App;
 use crate::tui::views::{hint_style, render_scrollbar};
 
@@ -36,8 +36,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 "[ ]"
             };
+            // Rows right under an open container are its tracks: a two-space
+            // indent keeps them visually inside the album or playlist.
+            let nested = app
+                .expanded_container
+                .is_some_and(|(container, count)| index > container && index <= container + count);
+            let headline = if nested {
+                format!("  {}", headline(group))
+            } else {
+                headline(group)
+            };
             ListItem::new(vec![
-                Line::from(format!("{mark} {}", headline(group))),
+                Line::from(format!("{mark} {headline}")),
                 details(group),
             ])
         })
@@ -63,6 +73,11 @@ fn headline(group: &ReleaseGroup) -> String {
 /// Album, year, source badges and ISRC of one group.
 fn details(group: &ReleaseGroup) -> Line<'static> {
     let mut parts: Vec<String> = Vec::new();
+    match group.kind {
+        GroupKind::Album => parts.push("альбом".into()),
+        GroupKind::Playlist => parts.push("плейлист".into()),
+        GroupKind::Release => {}
+    }
     if let Some(album) = group.primary.album.clone() {
         parts.push(album);
     }
