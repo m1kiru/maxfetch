@@ -70,12 +70,60 @@ fn relative_path_uses_artist_album_track_title() {
 }
 
 #[test]
-fn missing_album_falls_back_to_singles() {
+fn release_without_album_uses_title_as_folder() {
+    let r = Release {
+        title: "My Track".into(),
+        artist: "Artist".into(),
+        album: None,
+        track_no: Some(1),
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source: SourceId::Soulseek,
+        source_item_id: "x".into(),
+    };
+    assert_eq!(relative_path(&r, "flac"), "Artist/My Track/01 My Track.flac");
+}
+
+#[test]
+fn release_with_album_uses_album_folder() {
+    let r = Release {
+        title: "Track".into(),
+        artist: "Artist".into(),
+        album: Some("My Album".into()),
+        track_no: Some(2),
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source: SourceId::Soulseek,
+        source_item_id: "x".into(),
+    };
+    assert_eq!(relative_path(&r, "mp3"), "Artist/My Album/02 Track.mp3");
+}
+
+#[test]
+fn empty_album_string_treated_as_none() {
+    let r = Release {
+        title: "T".into(),
+        artist: "A".into(),
+        album: Some(String::new()),
+        track_no: None,
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source: SourceId::Soulseek,
+        source_item_id: "x".into(),
+    };
+    assert_eq!(relative_path(&r, "flac"), "A/T/01 T.flac");
+}
+
+#[test]
+fn missing_album_uses_title_as_folder() {
     let mut r = release();
     r.album = None;
     assert_eq!(
         relative_path(&r, "opus"),
-        "Daft Punk/Singles/08 Get Lucky.opus"
+        "Daft Punk/Get Lucky/08 Get Lucky.opus"
     );
 
     let mut r2 = release();
@@ -84,6 +132,6 @@ fn missing_album_falls_back_to_singles() {
     let joined: PathBuf = absolute_path(Path::new("/music"), &r2, "mp3");
     assert_eq!(
         joined,
-        Path::new("/music/Daft Punk/Singles/01 Get Lucky.mp3")
+        Path::new("/music/Daft Punk/Get Lucky/01 Get Lucky.mp3")
     );
 }

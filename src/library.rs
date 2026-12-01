@@ -39,17 +39,18 @@ pub fn sanitize_component(input: &str) -> String {
 
 /// Builds the library-relative path `<Artist>/<Album>/<NN> <Title>.<ext>`.
 ///
-/// A release without an album is filed under `Singles`; a release without a
-/// track number is numbered `01`.
+/// A release without an album (or with an empty one) uses the track title as
+/// the middle component; a release without a track number is numbered `01`.
 pub fn relative_path(release: &Release, ext: &str) -> String {
     let artist = sanitize_component(&release.artist);
-    let album = match release.album.as_deref() {
-        Some(album) => sanitize_component(album),
-        None => "Singles".to_string(),
+    let folder = match release.album.as_deref() {
+        Some(album) if !album.is_empty() => album,
+        _ => &release.title,
     };
+    let folder = sanitize_component(folder);
     let track_no = release.track_no.unwrap_or(1);
     let title = sanitize_component(&release.title);
-    format!("{artist}/{album}/{track_no:02} {title}.{ext}")
+    format!("{artist}/{folder}/{track_no:02} {title}.{ext}")
 }
 
 /// Joins the library root with the path produced by [`relative_path`].
