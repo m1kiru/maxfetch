@@ -498,6 +498,12 @@ impl Pipeline {
                 }
             }
 
+            // The Soulseek extras were fetched next to the temporary file,
+            // because only now is the library folder of the track known.
+            if candidate.source == SourceId::Soulseek {
+                move_soulseek_extras(&tmp_dir, &final_path);
+            }
+
             let acquired_at = chrono::Utc::now().to_rfc3339();
             let meta = TagMeta {
                 title: candidate.release.title.clone(),
@@ -594,6 +600,30 @@ fn show<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
 }
 
+/// Local names a Soulseek extra can take next to the audio; mirrors
+/// `soulseek::extra_local_name`, which is the only writer of these.
+const SOULSEEK_EXTRA_NAMES: [&str; 4] = ["cover.jpg", "cover.png", "lyrics.txt", "lyrics.lrc"];
+
+/// Moves the extras fetched next to the temporary audio onto the library
+/// folder of the track. Best-effort: a lost cover is logged, not fatal — the
+/// audio is already in place.
+fn move_soulseek_extras(from_dir: &Path, final_audio: &Path) {
+    let Some(target_dir) = final_audio.parent() else { return; };
+    for name in SOULSEEK_EXTRA_NAMES {
+        let from = from_dir.join(name);
+        if !from.exists() {
+            continue;
+        }
+        let to = target_dir.join(name);
+        match std::fs::rename(&from, &to) {
+            Ok(()) => tracing::debug!(extra = %to.display(), "saved the soulseek extra"),
+            Err(error) => {
+                tracing::warn!(from = %from.display(), error = %error, "failed to move the soulseek extra");
+            }
+        }
+    }
+}
+
 /// Best-effort removal of a temporary file.
 ///
 /// This is the only deletion the pipeline performs; library files are never
@@ -604,6 +634,14 @@ async fn discard(path: &Path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             tracing::warn!(path = %path.display(), error = %err, "failed to remove temporary file");
+        }
+    }
+    // Soulseek extras land next to the temporary audio; a rejected attempt
+    // must not leave its cover in `.tmp` for the next candidate or the next
+    // track to move into the library.
+    if let Some(dir) = path.parent() {
+        for name in SOULSEEK_EXTRA_NAMES {
+            let _ = tokio::fs::remove_file(dir.join(name)).await;
         }
     }
 }

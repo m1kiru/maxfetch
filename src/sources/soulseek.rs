@@ -16,7 +16,7 @@ use anyhow::Context;
 use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult};
 
 use crate::config::{DownloadConfig, SoulseekCredentials};
-use crate::fetch::ProgressSink;
+use crate::fetch::{NoopSink, ProgressSink};
 use crate::matching::{group_releases, norm};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
@@ -270,6 +270,50 @@ pub fn download_ranked(
         // in `Display`; `anyhow::Context` would hide it behind the outer text.
         Some((username, err)) => Err(anyhow::anyhow!("peer {username} failed: {err}")),
         None => anyhow::bail!("нет кандидатов со свободными слотами"),
+    }
+}
+
+/// [`download_ranked`], then the winner's extras written next to the audio.
+///
+/// Extras are fetched only after a successful audio transfer: a failed or
+/// abandoned download leaves no covers or lyrics behind. An extra that fails
+/// to transfer never fails the download — the audio is already delivered.
+pub fn download_with_extras(
+    transfer: &dyn Transfer,
+    ranked: &[PeerCandidate],
+    extras: &[PeerExtra],
+    dest: &Path,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<PeerCandidate> {
+    let winner = download_ranked(transfer, ranked, dest, sink)?;
+    save_extras(transfer, extras, dest);
+    Ok(winner)
+}
+
+/// Fetches `extras` and writes them next to the audio at `dest`, under their
+/// [`PeerExtra::local_name`]. Best-effort: a failed extra is logged and
+/// skipped, and a partial transfer's leftover at the target is removed.
+fn save_extras(transfer: &dyn Transfer, extras: &[PeerExtra], dest: &Path) {
+    let dir = match dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(dir) => dir,
+        None => return,
+    };
+    for extra in extras {
+        let target = dir.join(&extra.local_name);
+        let peer = PeerCandidate {
+            username: extra.username.clone(),
+            filename: extra.remote.clone(),
+            size: extra.size,
+            slots: 1,
+            speed: 0,
+            quality: Quality::default(),
+        };
+        // Extras report no progress: the audio transfer already closed the
+        // sink's attempt, and a cover must not reopen it.
+        if let Err(err) = transfer.fetch(&peer, &target, &NoopSink) {
+            let _ = std::fs::remove_file(&target);
+            tracing::warn!(extra = %extra.remote, error = %err, "soulseek extra failed");
+        }
     }
 }
 
@@ -654,6 +698,68 @@ pub fn peers_from_results(results: &[SearchResult]) -> Vec<PeerCandidate> {
     peers
 }
 
+/// An extra (non-audio) file a peer shares next to the audio: a cover image
+/// or lyrics.
+///
+/// An extra never becomes a [`Candidate`]: it is fetched and written next to
+/// the downloaded audio only after the audio transfer succeeded, under its
+/// [`PeerExtra::local_name`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerExtra {
+    /// Full remote path on the peer's share, as the search returned it.
+    pub remote: String,
+    /// Peer that shares the file.
+    pub username: String,
+    /// Claimed size in bytes.
+    pub size: u64,
+    /// Local file name next to the audio: `cover.<ext>` or `lyrics.<ext>`.
+    pub local_name: String,
+}
+
+/// Local name for an extra file, decided by the extension alone: `jpg`/`png`
+/// become `cover.<ext>` (case preserved in the extension), `txt`/`lrc` become
+/// `lyrics.<ext>`. Everything else, an audio file included, is not an extra.
+pub fn extra_local_name(remote: &str) -> Option<String> {
+    let basename = remote_basename(remote);
+    let ext = basename.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "png" => Some(format!("cover.{ext}")),
+        "txt" | "lrc" => Some(format!("lyrics.{ext}")),
+        _ => None,
+    }
+}
+
+/// Extras (covers, lyrics) shared in the same search result as the audio,
+/// keyed by the audio file's remote path.
+///
+/// A search result is the whole answer of one peer: the files it shares, the
+/// audio among them, the covers and lyrics beside it. Extras of a result with
+/// no audio have nothing to attach to and are dropped, so a stray shared
+/// `cover.jpg` never reaches the library.
+pub fn extras_from_results(results: &[SearchResult]) -> HashMap<String, Vec<PeerExtra>> {
+    let mut by_audio: HashMap<String, Vec<PeerExtra>> = HashMap::new();
+    for result in results {
+        let mut extras: Vec<PeerExtra> = Vec::new();
+        let mut audio: Vec<String> = Vec::new();
+        for file in &result.files {
+            if quality_from_attributes(&file.name, &file.attribs).is_some() {
+                audio.push(file.name.clone());
+            } else if let Some(local_name) = extra_local_name(&file.name) {
+                extras.push(PeerExtra {
+                    username: result.username.clone(),
+                    remote: file.name.clone(),
+                    size: file.size,
+                    local_name,
+                });
+            }
+        }
+        for name in audio {
+            by_audio.entry(name).or_default().extend(extras.iter().cloned());
+        }
+    }
+    by_audio
+}
+
 /// Builds and logs in a client through [`client_settings`]; the one place
 /// where search-side credentials touch the network.
 fn connect_client(credentials: &SoulseekCredentials) -> anyhow::Result<Client> {
@@ -667,16 +773,17 @@ fn connect_client(credentials: &SoulseekCredentials) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-/// Blocking search: connect, login, search, map files to peers.
+/// Blocking search: connect, login, search, map files to peers, and collect
+/// the extras shared next to the audio.
 fn search_peers(
     credentials: &SoulseekCredentials,
     download: &DownloadConfig,
     query: &str,
-) -> anyhow::Result<Vec<PeerCandidate>> {
+) -> anyhow::Result<(Vec<PeerCandidate>, HashMap<String, Vec<PeerExtra>>)> {
     // untested: requires network
     let client = connect_client(credentials)?;
     let results = client.search(query, Duration::from_secs(download.timeout_sec))?;
-    Ok(peers_from_results(&results))
+    Ok((peers_from_results(&results), extras_from_results(&results)))
 }
 
 /// Live search: one `FileSearch` on the wire for the whole window, results
@@ -694,7 +801,7 @@ fn search_streaming(
     download: &DownloadConfig,
     query: &str,
     observer: &dyn SearchObserver,
-) -> anyhow::Result<Vec<PeerCandidate>> {
+) -> anyhow::Result<(Vec<PeerCandidate>, HashMap<String, Vec<PeerExtra>>)> {
     // untested: requires network
     let client = Arc::new(connect_client(credentials)?);
     let window = Duration::from_secs(download.timeout_sec);
@@ -736,10 +843,12 @@ fn search_streaming(
         Err(_) => anyhow::bail!("soulseek search thread panicked"),
     }
 
-    Ok(peers_from_results(&client.get_search_results(query))
+    let final_results = client.get_search_results(query);
+    let peers = peers_from_results(&final_results)
         .into_iter()
         .filter(|peer| matches_query(query, &release_from_peer(peer)))
-        .collect())
+        .collect();
+    Ok((peers, extras_from_results(&final_results)))
 }
 
 /// Maps one search hit onto the pipeline's [`Release`].
@@ -771,6 +880,9 @@ pub struct SoulseekSource {
     credentials: SoulseekCredentials,
     download: DownloadConfig,
     peers: Mutex<Vec<PeerCandidate>>,
+    /// Extras of the most recent search, keyed by the audio file's remote
+    /// path; the same snapshot semantics as `peers`.
+    extras: Mutex<HashMap<String, Vec<PeerExtra>>>,
 }
 
 impl SoulseekSource {
@@ -780,6 +892,7 @@ impl SoulseekSource {
             credentials,
             download,
             peers: Mutex::new(Vec::new()),
+            extras: Mutex::new(HashMap::new()),
         }
     }
 
@@ -798,13 +911,28 @@ impl SoulseekSource {
         }
     }
 
+    /// Replaces both search snapshots; a poisoned mutex only loses them.
+    fn store_search(&self, peers: Vec<PeerCandidate>, extras: HashMap<String, Vec<PeerExtra>>) {
+        self.store_peers(peers);
+        if let Ok(mut slot) = self.extras.lock() {
+            *slot = extras;
+        }
+    }
+
+    /// Extras recorded next to `filename` by the most recent search; a
+    /// poisoned mutex only loses them.
+    fn extras_for(&self, filename: &str) -> Vec<PeerExtra> {
+        self.extras.lock().ok().and_then(|map| map.get(filename).cloned()).unwrap_or_default()
+    }
+
     /// Blocking search behind [`tokio::task::block_in_place`].
     fn search_blocking(&self, query: &str) -> anyhow::Result<Vec<PeerCandidate>> {
         // untested: requires network
         let credentials = &self.credentials;
         let download = &self.download;
-        let peers = tokio::task::block_in_place(|| search_peers(credentials, download, query))?;
-        self.store_peers(peers.clone());
+        let (peers, extras) =
+            tokio::task::block_in_place(|| search_peers(credentials, download, query))?;
+        self.store_search(peers.clone(), extras);
         Ok(peers)
     }
 
@@ -815,10 +943,10 @@ impl SoulseekSource {
         observer: &dyn SearchObserver,
     ) -> anyhow::Result<Vec<PeerCandidate>> {
         // untested: requires network
-        let peers = tokio::task::block_in_place(|| {
+        let (peers, extras) = tokio::task::block_in_place(|| {
             search_streaming(&self.credentials, &self.download, query, observer)
         })?;
-        self.store_peers(peers.clone());
+        self.store_search(peers.clone(), extras);
         Ok(peers)
     }
 }
@@ -958,7 +1086,10 @@ impl Source for SoulseekSource {
             credentials: self.credentials.clone(),
             download: self.download.clone(),
         };
-        tokio::task::block_in_place(|| download_ranked(&transfer, &peers, dest, sink))?;
+        let extras = self.extras_for(filename);
+        tokio::task::block_in_place(|| {
+            download_with_extras(&transfer, &peers, &extras, dest, sink)
+        })?;
         Ok(())
     }
 }
