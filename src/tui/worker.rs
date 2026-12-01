@@ -13,7 +13,7 @@ use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::{CandidateReport, DownloadResult, Pipeline};
-use crate::sources::{self, Query, SearchObserver, SourceStatus};
+use crate::sources::{self, CandidateObserver, Query, SearchObserver, SourceStatus};
 
 pub(super) type JobId = u64;
 
@@ -75,6 +75,20 @@ pub(super) enum WorkerEvent {
     /// The full candidate report for the expanded group: the ranked survivors
     /// plus the candidates ranking rejected, each with its reason.
     Expand(JobId, Result<CandidateReport, String>),
+    /// One more source answered a running Expand, before the terminal event.
+    ///
+    /// Like [`WorkerEvent::SearchPartial`], always a whole snapshot of the
+    /// candidates accumulated so far, never a delta: the newest one replaces
+    /// the list the UI shows.
+    ExpandPartial {
+        job: JobId,
+        /// The source whose answer grew the snapshot.
+        source: SourceId,
+        /// The candidates accumulated so far, across the sources that answered.
+        found: Vec<Candidate>,
+        /// How many sources were asked in all.
+        total: usize,
+    },
     Download {
         job: JobId,
         row: u64,
@@ -418,6 +432,42 @@ impl SearchObserver for SearchStream {
     }
 }
 
+/// Streams partial candidate snapshots from the pipeline into the event queue.
+///
+/// Same contract as [`SearchStream`]: every snapshot is offered with a
+/// non-blocking `try_send`, a full queue drops it, and the terminal
+/// [`WorkerEvent::Expand`] always travels on the blocking path.
+struct ExpandStream {
+    job: JobId,
+    tx: mpsc::Sender<WorkerEvent>,
+}
+
+impl ExpandStream {
+    fn new(job: JobId, tx: mpsc::Sender<WorkerEvent>) -> Self {
+        ExpandStream { job, tx }
+    }
+}
+
+impl CandidateObserver for ExpandStream {
+    fn on_partial(&self, source: SourceId, found: &[Candidate], total: usize) {
+        // A full queue is a reason to drop this snapshot, never to wait.
+        let _ = self.tx.try_send(WorkerEvent::ExpandPartial {
+            job: self.job,
+            source,
+            found: found.to_vec(),
+            total,
+        });
+    }
+
+    fn on_source_error(&self, source: SourceId, error: &str) {
+        // One failed source does not fail the expand; journal it instead.
+        let _ = self.tx.try_send(WorkerEvent::Log(format!(
+            "источник {}: кандидаты не получены: {error}",
+            source.as_str()
+        )));
+    }
+}
+
 async fn perform(
     pipeline: &Pipeline,
     id: JobId,
@@ -437,7 +487,11 @@ async fn perform(
             )
         }
         Work::Expand(group) => {
-            let report = pipeline.candidates_reporting(&group).await;
+            // The sources answer one by one; each answer is offered as a
+            // partial (same try_send pattern as the search snapshots), so the
+            // TUI can show candidates while slower sources are still working.
+            let observer = ExpandStream::new(id, tx.clone());
+            let report = pipeline.candidates_observed(&group, &observer).await;
             // The TUI has no stderr console, so a failure has to travel in the
             // event: the reasons are shown when nothing could be offered, and
             // otherwise the sources that answered stay usable. The whole report
@@ -650,6 +704,68 @@ mod tests {
                 assert!(message.contains("connection refused"), "{message}");
             }
             other => panic!("expected a log event, got {other:?}"),
+        }
+    }
+
+    /// Every candidate snapshot becomes one `ExpandPartial` carrying the job
+    /// id, the whole accumulated list and the source total; a failed source is
+    /// journaled instead of failing the expand.
+    #[tokio::test]
+    async fn expand_stream_forwards_partials_and_journals_errors() {
+        fn candidate(title: &str) -> Candidate {
+            Candidate {
+                source: SourceId::Soulseek,
+                release: partial(title).primary,
+                quality: crate::model::Quality {
+                    lossless: true,
+                    container: crate::model::Container::Flac,
+                    bit_depth: Some(16),
+                    sample_rate: Some(44_100),
+                    bitrate_kbps: None,
+                },
+                size_bytes: Some(1024),
+                locator: crate::model::Locator::Soulseek {
+                    username: "peer".into(),
+                    filename: format!("{title}.flac"),
+                    size: 1024,
+                },
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let stream = ExpandStream::new(11, tx);
+
+        stream.on_partial(SourceId::Soulseek, &[candidate("one")], 3);
+        stream.on_partial(SourceId::Soulseek, &[candidate("one"), candidate("two")], 3);
+        stream.on_source_error(SourceId::Qobuz, "connection refused");
+
+        match rx.recv().await {
+            Some(WorkerEvent::ExpandPartial {
+                job,
+                source,
+                found,
+                total,
+            }) => {
+                assert_eq!(job, 11, "the snapshot carries the job it belongs to");
+                assert_eq!(source, SourceId::Soulseek);
+                assert_eq!(found.len(), 1);
+                assert_eq!(total, 3);
+            }
+            other => panic!("expected the first partial, got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(WorkerEvent::ExpandPartial { found, total, .. }) => {
+                assert_eq!(found.len(), 2, "the snapshot is the whole list");
+                assert_eq!(total, 3);
+            }
+            other => panic!("expected the second partial, got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(WorkerEvent::Log(message)) => {
+                assert!(message.contains("qobuz"), "{message}");
+                assert!(message.contains("connection refused"), "{message}");
+            }
+            other => panic!("expected a journal line, got {other:?}"),
         }
     }
 

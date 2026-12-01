@@ -112,6 +112,22 @@ pub trait SearchObserver: Send + Sync {
     fn on_source_error(&self, _source: SourceId, _error: &str) {}
 }
 
+/// Receives candidates while a group expansion is still running.
+///
+/// Mirrors [`SearchObserver`]: every method has an empty default body, the
+/// callbacks must be quick and must not block, and `Send + Sync` keeps
+/// `&dyn CandidateObserver` usable across the `Send` future an
+/// `#[async_trait]` method returns.
+pub trait CandidateObserver: Send + Sync {
+    /// The full snapshot of the candidates accumulated so far, after one more
+    /// source answered. Later calls never shrink the set; `total` is how many
+    /// sources were asked in all.
+    fn on_partial(&self, _source: SourceId, _candidates: &[Candidate], _total: usize) {}
+
+    /// One source failed; the rest of the collection continues.
+    fn on_source_error(&self, _source: SourceId, _error: &str) {}
+}
+
 /// The contract every source implements.
 #[async_trait]
 pub trait Source: Send + Sync {

@@ -28,7 +28,9 @@ use crate::matching::{ReleaseGroup, group_releases, match_key};
 use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
 use crate::quality::{is_worse_than_claim, rank_candidates};
-use crate::sources::{Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason};
+use crate::sources::{
+    CandidateObserver, Query, SearchObserver, Source, SourceStatus, enabled_in, skip_reason,
+};
 use crate::tags::{TagMeta, write_tags};
 
 /// Search, candidate ranking and verified downloading over the enabled sources.
@@ -249,16 +251,59 @@ impl Pipeline {
     /// Every error keeps its whole cause chain (flattened with `{:#}`), so a
     /// caller can hand the real reason to the user instead of a generic line.
     pub async fn candidates_reporting(&self, group: &ReleaseGroup) -> CandidateReport {
+        self.candidates_observed(group, &NoopCollector).await
+    }
+
+    /// Same collection as [`Self::candidates_reporting`], reporting each
+    /// source as soon as it answers.
+    ///
+    /// Mirrors [`Self::search_observed`]: every runnable source is asked in
+    /// parallel, and after one completes the observer receives the candidates
+    /// accumulated so far, so a caller can render while slower sources are
+    /// still working. A failing source does not fail the collection: it is
+    /// handed to the observer and skipped. The group's primary release is the
+    /// one handed to the sources — nothing beyond it is queried.
+    ///
+    /// The returned report is identical to
+    /// [`Self::candidates_reporting`]: candidates are assembled in source
+    /// registration order and ranked afterwards, so the timing of the answers
+    /// never reorders equal candidates.
+    pub async fn candidates_observed(
+        &self,
+        group: &ReleaseGroup,
+        observer: &dyn CandidateObserver,
+    ) -> CandidateReport {
         let sources = self.runnable_sources();
         let primary = &group.primary;
-        let results = futures_util::future::join_all(sources.iter().map(|source| async move {
-            let id = source.id();
-            (id, source.candidates(primary).await)
-        }))
-        .await;
+        let total = sources.len();
+        let mut pending: FuturesUnordered<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(position, source)| async move {
+                let id = source.id();
+                (position, id, source.candidates(primary).await)
+            })
+            .collect();
 
+        let mut accumulated: Vec<Candidate> = Vec::new();
+        let mut answered: Vec<(usize, SourceId, anyhow::Result<Vec<Candidate>>)> = Vec::new();
+        while let Some((position, id, outcome)) = pending.next().await {
+            match &outcome {
+                Ok(found) => {
+                    accumulated.extend(found.iter().cloned());
+                    observer.on_partial(id, &accumulated, total);
+                }
+                Err(err) => observer.on_source_error(id, &format!("{err:#}")),
+            }
+            answered.push((position, id, outcome));
+        }
+
+        // The report is assembled in registration order, whatever order the
+        // sources answered in: a stable rank of equal candidates must not
+        // depend on network timing.
+        answered.sort_by_key(|(position, ..)| *position);
         let mut report = CandidateReport::default();
-        for (id, outcome) in results {
+        for (_, id, outcome) in answered {
             match outcome {
                 Ok(found) => report.candidates.extend(found),
                 Err(err) => report.errors.push((id, format!("{err:#}"))),
@@ -537,6 +582,12 @@ fn sort_releases(releases: &mut [Release]) {
 struct NoopObserver;
 
 impl SearchObserver for NoopObserver {}
+
+/// The observer used by [`Pipeline::candidates_reporting`]: it drops every
+/// signal.
+struct NoopCollector;
+
+impl CandidateObserver for NoopCollector {}
 
 /// Formats an optional measurement for the rejection reason.
 fn show<T: std::fmt::Display>(value: Option<T>) -> String {

@@ -269,7 +269,13 @@ pub struct App {
     pub(crate) help: bool,
     next_job: JobId,
     search_job: Option<JobId>,
+    /// Groups the last search partial held, while a search is running; the
+    /// footer counter reads it.
+    search_found: Option<usize>,
     expand_job: Option<(JobId, JobId, usize, ReleaseGroup)>,
+    /// Candidates the last expand partial held, while an expand is running;
+    /// the footer counter reads it.
+    expand_found: Option<usize>,
     results_generation: JobId,
     download_job: Option<JobId>,
     download_rows: Vec<DownloadRow>,
@@ -307,7 +313,9 @@ impl App {
             help: false,
             next_job: 0,
             search_job: None,
+            search_found: None,
             expand_job: None,
+            expand_found: None,
             results_generation: 0,
             download_job: None,
             download_rows: Vec::new(),
@@ -993,6 +1001,9 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             app.candidates.clear();
             app.rejected.clear();
             app.pending_download = None;
+            // A fresh search starts its counter from nothing: the groups still
+            // on screen belong to the previous search, not to this progress.
+            app.search_found = None;
             Some(Work::Search(Query {
                 text: Some(app.query.clone()),
                 url: None,
@@ -1112,6 +1123,9 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
         worker.cancel(old);
     }
     app.expand_job = Some((id, app.results_generation, app.selected, group.clone()));
+    // A new expand counts from nothing; the footer must not carry the
+    // previous expansion's counter.
+    app.expand_found = None;
     Some(Work::Expand(group))
 }
 
@@ -1144,16 +1158,22 @@ impl App {
     fn refresh_activity(&mut self) {
         let mut phases = Vec::new();
         if self.search_job.is_some() {
-            phases.push("поиск…");
+            phases.push(match self.search_found {
+                Some(found) => format!("поиск… · найдено {found}"),
+                None => "поиск…".to_string(),
+            });
         }
         if self.expand_job.is_some() {
-            phases.push("кандидаты…");
+            phases.push(match self.expand_found {
+                Some(found) => format!("кандидаты… · найдено {found}"),
+                None => "кандидаты…".to_string(),
+            });
         }
         if self.download_job.is_some() {
-            phases.push("загрузка…");
+            phases.push("загрузка…".to_string());
         }
         if self.sources_job.is_some() {
-            phases.push("источники…");
+            phases.push("источники…".to_string());
         }
         // `activity` mirrors the live phases exactly: a finished phase must not
         // linger, so the terminal note takes over as soon as nothing runs.
@@ -1177,12 +1197,68 @@ impl App {
         self.selected = self.selected.min(self.groups.len().saturating_sub(1));
         self.marked.retain(|index| *index < self.groups.len());
         self.results_scroll.scroll_by(0, self.groups.len());
+        // The counter follows the snapshot, so the footer shows live progress.
+        self.search_found = Some(self.groups.len());
         if self.groups.len() != before {
             self.log_line(
                 "поиск",
                 format!("промежуточно групп: {}", self.groups.len()),
             );
         }
+        self.refresh_activity();
+    }
+
+    /// Applies a partial Expand snapshot: one more source answered.
+    ///
+    /// A stale or superseded expand paints nothing; its terminal event cleans
+    /// up. With a download intent armed (`a` on Results) the intent owns the
+    /// outcome: only the footer counter moves, the screen stays put and the
+    /// ranked list is left to the terminal event. Otherwise the partial list
+    /// is shown live: the screen moves to Candidates, the way the terminal
+    /// event would, and every snapshot replaces the provisional list.
+    fn apply_expand_partial(
+        &mut self,
+        id: JobId,
+        source: SourceId,
+        found: Vec<Candidate>,
+        total: usize,
+    ) {
+        if self.should_quit {
+            return;
+        }
+        let Some((job, generation, index, group)) = self.expand_job.clone() else {
+            return;
+        };
+        if job != id
+            || generation != self.results_generation
+            || self.groups.get(index) != Some(&group)
+        {
+            return;
+        }
+        let before = self.expand_found.unwrap_or(0);
+        self.expand_found = Some(found.len());
+        if found.len() != before {
+            self.log_line(
+                "кандидаты",
+                format!(
+                    "источник {}: промежуточно кандидатов: {} из {total} источников",
+                    source.as_str(),
+                    found.len()
+                ),
+            );
+        }
+        // A pending download consumes the terminal outcome: no provisional
+        // list, no screen change — the user stays where they are.
+        if self.pending_download.is_some() {
+            self.refresh_activity();
+            return;
+        }
+        self.candidates = found;
+        // Provisional: the ranking's rejects arrive with the terminal event.
+        self.rejected.clear();
+        self.expanded = Some(index);
+        self.selected = self.selected.min(self.candidates.len().saturating_sub(1));
+        self.screen = Screen::Candidates;
         self.refresh_activity();
     }
 
@@ -1226,10 +1302,12 @@ impl App {
         let mut matched = false;
         if self.search_job == Some(id) {
             self.search_job = None;
+            self.search_found = None;
             matched = true;
         }
         if self.expand_job.as_ref().is_some_and(|job| job.0 == id) {
             self.expand_job = None;
+            self.expand_found = None;
             matched = true;
         }
         if self.sources_job == Some(id) {
@@ -1398,6 +1476,12 @@ impl App {
                 Err(err) => self.finish_job(id, Terminal::Failed(err)),
             },
             WorkerEvent::SearchPartial(id, groups) => self.apply_partial(id, groups),
+            WorkerEvent::ExpandPartial {
+                job,
+                source,
+                found,
+                total,
+            } => self.apply_expand_partial(job, source, found, total),
             WorkerEvent::Log(message) => self.log_line("источник", message),
             WorkerEvent::Expand(id, result)
                 if self.expand_job.as_ref().is_some_and(|job| job.0 == id) =>
@@ -2855,5 +2939,346 @@ mod tests {
             !config.sources.enabled.iter().any(|name| name == "torrent"),
             "torrent must not be enabled by default"
         );
+    }
+
+    /// The drawn frame as one string per row, for width assertions.
+    fn render_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| render(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// A partial Expand moves the footer counter. With a download intent armed
+    /// (`a` on Results), nothing else moves: the screen stays on Results and
+    /// the ranked list is left to the terminal event.
+    #[test]
+    fn expand_partial_updates_activity_with_counter() {
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Results;
+        app.groups = vec![group("Get Lucky")];
+        app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+        app.pending_download = Some(0);
+
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Soulseek,
+            found: vec![candidate(&app.groups[0].primary, "live.flac", 16, 44_100)],
+            total: 2,
+        });
+
+        assert!(app.activity.contains("кандидаты…"), "{}", app.activity);
+        assert!(app.activity.contains("найдено 1"), "{}", app.activity);
+        assert_eq!(
+            app.screen,
+            Screen::Results,
+            "a background Expand must not move the screen"
+        );
+        assert!(
+            app.candidates.is_empty(),
+            "the ranked list waits for the terminal event"
+        );
+        assert!(app.expand_job.is_some(), "partials never clear busy");
+
+        // A fuller snapshot raises the counter.
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Qobuz,
+            found: vec![
+                candidate(&app.groups[0].primary, "one.flac", 24, 96_000),
+                candidate(&app.groups[0].primary, "two.flac", 16, 44_100),
+            ],
+            total: 2,
+        });
+        assert!(app.activity.contains("найдено 2"), "{}", app.activity);
+    }
+
+    /// The search footer shows how many groups the partial snapshot holds: the
+    /// count is visible without opening the journal.
+    #[test]
+    fn search_partial_shows_in_footer_not_only_log() {
+        let mut app = App::new(Config::default());
+        app.search_job = Some(4);
+        app.apply_worker_event(WorkerEvent::SearchPartial(4, vec![group("a"), group("b")]));
+
+        assert!(app.activity.contains("поиск…"), "{}", app.activity);
+        assert!(
+            app.activity.contains("найдено 2"),
+            "the footer reflects the partial count: {}",
+            app.activity
+        );
+        assert!(
+            app.log
+                .iter()
+                .any(|entry| entry.message.contains("промежуточно групп: 2")),
+            "the journal keeps its line too"
+        );
+
+        // A snapshot of another job moves neither the list nor the counter.
+        app.apply_worker_event(WorkerEvent::SearchPartial(3, vec![group("late")]));
+        assert_eq!(app.groups.len(), 2);
+        assert!(
+            app.activity.contains("найдено 2"),
+            "a stale partial must not move the counter: {}",
+            app.activity
+        );
+    }
+
+    /// The live counter and the partial list must not push the frame past
+    /// 80x24: every row stays inside the width, the footer keeps its counter
+    /// and the candidates table shows the snapshot with its quality.
+    #[test]
+    fn expand_partial_does_not_break_80x24() {
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Candidates;
+        app.groups = vec![group("Get Lucky")];
+        app.expand_job = Some((9, app.results_generation, 0, app.groups[0].clone()));
+
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 9,
+            source: SourceId::Soulseek,
+            found: vec![
+                candidate(&app.groups[0].primary, "live-one.flac", 24, 96_000),
+                candidate(&app.groups[0].primary, "live-two.flac", 16, 44_100),
+            ],
+            total: 3,
+        });
+
+        let rows = render_rows(&app, 80, 24);
+        for (y, row) in rows.iter().enumerate() {
+            assert!(
+                row.chars().count() <= 80,
+                "row {y} overflows 80 columns: {row:?}"
+            );
+        }
+        let footer = rows.last().unwrap().clone();
+        assert!(
+            footer.contains("найдено 2"),
+            "the live counter is on the status row: {footer:?}"
+        );
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("24/96 FLAC"),
+            "the partial candidate shows its quality: {joined:?}"
+        );
+        assert!(
+            joined.contains("Get Lucky"),
+            "the title still names the expanded group: {joined:?}"
+        );
+    }
+
+    /// An explicit Expand shows the candidates as the sources answer, before
+    /// the terminal event ranks them.
+    #[test]
+    fn expand_partial_shows_live_candidates_on_an_explicit_expand() {
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Results;
+        app.groups = vec![group("Get Lucky")];
+        app.selected = 0;
+        app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Soulseek,
+            found: vec![candidate(&app.groups[0].primary, "live.flac", 16, 44_100)],
+            total: 2,
+        });
+
+        assert_eq!(
+            app.screen,
+            Screen::Candidates,
+            "the live list is shown as it fills"
+        );
+        assert_eq!(app.expanded, Some(0));
+        assert_eq!(app.candidates.len(), 1);
+        assert!(app.expand_job.is_some(), "busy stays until the terminal");
+        let text = render_text(&app);
+        assert!(
+            text.contains("16/44 FLAC"),
+            "the live row carries its quality: {text:?}"
+        );
+
+        // The snapshot replaces the list wholesale; the cursor clamps.
+        app.selected = 5;
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Soulseek,
+            found: Vec::new(),
+            total: 2,
+        });
+        assert!(app.candidates.is_empty());
+        assert_eq!(app.selected, 0, "the cursor clamps into the new length");
+        assert!(app.activity.contains("найдено 0"), "{}", app.activity);
+    }
+
+    /// A stale Expand partial paints nothing: another job's snapshot, a
+    /// superseded generation and a changed selection are all dead.
+    #[test]
+    fn stale_expand_partial_paints_nothing() {
+        let mut app = App::new(Config::default());
+        app.screen = Screen::Results;
+        app.groups = vec![group("Get Lucky")];
+        app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+
+        // Another job's partial.
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 6,
+            source: SourceId::Soulseek,
+            found: vec![candidate(&app.groups[0].primary, "stale.flac", 16, 44_100)],
+            total: 1,
+        });
+        assert!(app.candidates.is_empty());
+        assert!(
+            !app.activity.contains("найдено"),
+            "a foreign partial moves no counter: {}",
+            app.activity
+        );
+
+        // The selection changed under the job: the snapshot is outdated.
+        app.groups = vec![group("Another")];
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Soulseek,
+            found: vec![candidate(&app.groups[0].primary, "late.flac", 16, 44_100)],
+            total: 1,
+        });
+        assert!(app.candidates.is_empty(), "a stale snapshot paints nothing");
+        assert_eq!(app.screen, Screen::Results);
+    }
+
+    /// The candidate sources answer one by one: the observer sees every
+    /// snapshot as it grows, and the final report equals the unobserved
+    /// collection.
+    #[tokio::test]
+    async fn candidate_partials_stream_and_the_final_report_matches() {
+        use crate::sources::CandidateObserver;
+
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<(usize, usize)>>);
+        impl CandidateObserver for Recording {
+            fn on_partial(&self, _source: SourceId, found: &[Candidate], total: usize) {
+                if let Ok(mut seen) = self.0.lock() {
+                    seen.push((found.len(), total));
+                }
+            }
+        }
+
+        /// A source whose candidate list answers after an optional gate. The
+        /// gate blocks the first call only: a second collection (the
+        /// unobserved comparison) must not wait for a release nobody will
+        /// send.
+        struct Stalled {
+            found: Vec<Candidate>,
+            gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+            entered: Option<std::sync::Arc<tokio::sync::Notify>>,
+            blocked: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl Source for Stalled {
+            fn id(&self) -> SourceId {
+                SourceId::Soulseek
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    audio: true,
+                    metadata_only: false,
+                    lossless: true,
+                    needs_auth: false,
+                }
+            }
+
+            fn auth_state(&self) -> AuthState {
+                AuthState::NotNeeded
+            }
+
+            async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+                Ok(Vec::new())
+            }
+
+            async fn resolve(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
+                Ok(Vec::new())
+            }
+
+            async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+                if let (Some(gate), Some(entered)) = (&self.gate, &self.entered)
+                    && !self.blocked.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    entered.notify_one();
+                    gate.notified().await;
+                }
+                Ok(self.found.clone())
+            }
+
+            async fn download(
+                &self,
+                _candidate: &Candidate,
+                _dest: &Path,
+                _sink: &dyn ProgressSink,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = group("Get Lucky").primary;
+        let fast = Stalled {
+            found: vec![candidate(&release, "fast.flac", 16, 44_100)],
+            gate: None,
+            entered: None,
+            blocked: false.into(),
+        };
+        let slow = Stalled {
+            found: vec![
+                candidate(&release, "slow-one.flac", 24, 96_000),
+                candidate(&release, "slow-two.flac", 16, 44_100),
+            ],
+            gate: Some(gate.clone()),
+            entered: Some(entered.clone()),
+            blocked: false.into(),
+        };
+        let pipeline = Pipeline::new(
+            config.clone(),
+            Db::open_in_memory().expect("in-memory database"),
+            vec![Box::new(fast), Box::new(slow)],
+        );
+        let recorder = Recording::default();
+
+        // Release the gate as soon as the slow source reaches it.
+        let gate_for_task = gate.clone();
+        let entered_for_task = entered.clone();
+        tokio::spawn(async move {
+            entered_for_task.notified().await;
+            gate_for_task.notify_one();
+        });
+
+        let group = group("Get Lucky");
+        let report = pipeline.candidates_observed(&group, &recorder).await;
+
+        let snapshots = recorder.0.lock().unwrap().clone();
+        assert_eq!(
+            snapshots,
+            vec![(1, 2), (3, 2)],
+            "each source answer grows the snapshot; total counts the sources"
+        );
+        assert_eq!(report.candidates.len(), 3, "every candidate is collected");
+        assert!(
+            report.candidates[0].quality.bit_depth == Some(24),
+            "the final report is ranked"
+        );
+        // The observed run equals the unobserved one, whatever the timing was.
+        let again = pipeline.candidates_reporting(&group).await;
+        assert_eq!(report, again, "the report does not depend on the observer");
     }
 }
