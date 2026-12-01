@@ -146,6 +146,7 @@ fn query() -> Query {
             source: SourceId::Qobuz,
             id: "987654".into(),
         }],
+        isrc: None,
     }
 }
 

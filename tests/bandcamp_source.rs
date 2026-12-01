@@ -604,6 +604,7 @@ async fn an_artist_url_resolves_to_one_release_per_discography_item() {
             text: None,
             url: Some(server.base_url()),
             items: vec![],
+            isrc: None,
         })
         .await
         .unwrap();

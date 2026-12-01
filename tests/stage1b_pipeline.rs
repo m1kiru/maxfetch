@@ -85,6 +85,7 @@ async fn a_bandcamp_flac_wins_over_a_soundcloud_aac_track() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap();
@@ -151,6 +152,7 @@ async fn a_soundcloud_only_run_records_an_honest_lossy_track() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap();

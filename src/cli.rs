@@ -214,8 +214,9 @@ struct FetchRequest {
 /// What `fetch` was asked to work on.
 #[derive(Clone, Debug, PartialEq)]
 enum Request {
-    /// Rows of a `--input` CSV file, in file order.
-    Rows(Vec<TrackInput>),
+    /// Rows of a `--input` CSV file, in file order, plus the rows that could
+    /// not be parsed.
+    Rows(Vec<TrackInput>, Vec<RowError>),
     /// A single text or URL query.
     Query(Query),
 }
@@ -533,12 +534,24 @@ pub fn ndjson_progress_line(event: &ExportEvent) -> String {
     line
 }
 
+/// One row of `fetch --input` that could not be turned into a [`TrackInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowError {
+    /// One-based position of the data row: the header is not a track, so it is
+    /// not numbered.
+    pub line: usize,
+    /// Human-readable reason, already naming the offending field.
+    pub message: String,
+}
+
 /// Reads a `fetch --input` CSV file.
 ///
 /// A quoted field may contain commas. The first non-empty row is treated as a
 /// header when it names both `artist` and `title`; otherwise the positional
-/// order `artist,title,album,isrc` is assumed.
-pub fn read_input_csv(path: &Path) -> Result<Vec<TrackInput>> {
+/// order `artist,title,album,isrc` is assumed. A row with an empty `artist` or
+/// `title` is reported in [`RowError`] and skipped; the remaining rows are
+/// returned so the caller can fetch them instead of aborting the whole file.
+pub fn read_input_csv(path: &Path) -> Result<(Vec<TrackInput>, Vec<RowError>)> {
     let raw =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 
@@ -569,21 +582,24 @@ pub fn read_input_csv(path: &Path) -> Result<Vec<TrackInput>> {
     }
 
     let mut inputs = Vec::with_capacity(rows.len());
+    let mut errors = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let line = index + 1;
         let artist = columns.value(row, Some(columns.artist)).unwrap_or_default();
         if artist.is_empty() {
-            return Err(anyhow::anyhow!(
-                "{}: row {line} has an empty artist",
-                path.display()
-            ));
+            errors.push(RowError {
+                line,
+                message: format!("{}: строка {line}: пустое поле artist", path.display()),
+            });
+            continue;
         }
         let title = columns.value(row, Some(columns.title)).unwrap_or_default();
         if title.is_empty() {
-            return Err(anyhow::anyhow!(
-                "{}: row {line} has an empty title",
-                path.display()
-            ));
+            errors.push(RowError {
+                line,
+                message: format!("{}: строка {line}: пустое поле title", path.display()),
+            });
+            continue;
         }
         inputs.push(TrackInput {
             artist: artist.to_string(),
@@ -592,7 +608,7 @@ pub fn read_input_csv(path: &Path) -> Result<Vec<TrackInput>> {
             isrc: columns.value(row, columns.isrc).map(str::to_string),
         });
     }
-    Ok(inputs)
+    Ok((inputs, errors))
 }
 
 /// True when `row` looks like a header naming both `artist` and `title`.
@@ -765,7 +781,8 @@ async fn fetch(
 ) -> Result<()> {
     let request = if let Some(input) = request.input.as_deref() {
         // `--input` wins over the URL flags and the positional query.
-        Request::Rows(read_input_csv(Path::new(input))?)
+        let (rows, errors) = read_input_csv(Path::new(input))?;
+        Request::Rows(rows, errors)
     } else {
         Request::Query(query_from_request(&request)?)
     };
@@ -775,14 +792,21 @@ async fn fetch(
     let mut failed = 0usize;
 
     match request {
-        Request::Rows(rows) => {
-            for row in &rows {
+        Request::Rows(rows, errors) => {
+            // A row that could not be parsed is a failed row, not a reason to
+            // throw away the rest of the file.
+            failed += errors.len();
+            let total = rows.len();
+            for (index, row) in rows.iter().enumerate() {
+                let step = format!("[{}/{}]", index + 1, total);
                 let label = format!(
-                    "{} — {}{}",
+                    "{step} {} — {}{}",
                     row.artist,
                     row.title,
                     album_suffix(row.album.as_deref())
                 );
+                // The counter is part of every row's line, so a long file
+                // cannot look stuck on one track.
                 planned += 1;
                 if dry_run {
                     // The plan never depends on search results: every row is
@@ -791,12 +815,34 @@ async fn fetch(
                     session.plan(&label)?;
                     continue;
                 }
-                let query = Query {
-                    text: Some(format!("{} {}", row.artist, row.title)),
-                    ..Query::default()
-                };
+                if session.mode.ndjson {
+                    session.event("progress", label.clone())?;
+                } else {
+                    session.human(&label)?;
+                }
+                let query = row_query(row);
                 download_groups(session, &query, Some(row), &mut acquired, &mut failed).await?;
             }
+            for error in &errors {
+                if session.mode.ndjson {
+                    session.event("row_error", error.message.clone())?;
+                } else {
+                    session.human(&format!("ошибка: {}", error.message))?;
+                }
+            }
+            write_fetch_summary(session, planned, &acquired, failed, dry_run)?;
+
+            // Partial success keeps exit 0: the caller can rerun only the rows
+            // that were reported. Only a file where nothing at all was
+            // planned or acquired is a failed run.
+            let processed = if dry_run { planned } else { acquired.len() };
+            if processed == 0 {
+                anyhow::bail!(
+                    "ни одна строка не обработана: {} строк(и) с ошибкой, файл не дал ни одного трека",
+                    errors.len()
+                );
+            }
+            return Ok(());
         }
         Request::Query(query) => {
             let label = query
@@ -844,6 +890,44 @@ async fn fetch(
     write_fetch_summary(session, planned, &acquired, failed, dry_run)
 }
 
+/// The query of one `--input` row.
+///
+/// The text keeps the behaviour of a free-text search, so a source that cannot
+/// answer an ISRC still finds the track by name. The ISRC travels alongside as
+/// a refinement: a hit carrying exactly this ISRC is the requested recording,
+/// not a same-name cover.
+pub fn row_query(row: &TrackInput) -> Query {
+    Query {
+        text: Some(format!("{} {}", row.artist, row.title)),
+        isrc: row.isrc.clone(),
+        ..Query::default()
+    }
+}
+
+/// Keeps the groups that the row from `--input` actually names.
+///
+/// An ISRC in the row is the strongest evidence available: when any group
+/// carries exactly that ISRC, only those groups survive, so a same-name cover
+/// cannot win. Without an ISRC — or when no source reported one — the fuzzy
+/// artist/title rule of [`is_relevant_to`] decides, which is what a row
+/// without an ISRC always got.
+pub fn select_for_row(row: &TrackInput, groups: Vec<ReleaseGroup>) -> Vec<ReleaseGroup> {
+    if let Some(isrc) = row.isrc.as_deref() {
+        let exact: Vec<ReleaseGroup> = groups
+            .iter()
+            .filter(|group| group.primary.isrc.as_deref() == Some(isrc))
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|group| is_relevant_to(&row.artist, &row.title, &group.primary))
+        .collect()
+}
+
 /// Searches `query`, downloads the best candidate of every group and records
 /// the outcome. A rejected download is "not acquired", never an error.
 ///
@@ -859,10 +943,7 @@ async fn download_groups(
 ) -> Result<()> {
     let groups = session.pipeline.search(query).await?;
     let groups: Vec<ReleaseGroup> = match request {
-        Some(row) => groups
-            .into_iter()
-            .filter(|group| is_relevant_to(&row.artist, &row.title, &group.primary))
-            .collect(),
+        Some(row) => select_for_row(row, groups),
         None => groups,
     };
 

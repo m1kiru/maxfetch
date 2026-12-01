@@ -116,6 +116,7 @@ async fn search_fetch_and_library_scan_round_trip_on_a_mock_server() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap();

@@ -97,6 +97,7 @@ async fn bandcamp_promo_roundtrip_records_a_lossless_track() {
             text: Some("night drive".into()),
             url: None,
             items: vec![],
+            isrc: None,
         })
         .await
         .unwrap();

@@ -400,7 +400,8 @@ async fn fetch_input_reads_a_csv_and_queues_every_row() {
     )
     .unwrap();
 
-    let rows = read_input_csv(&csv_path).unwrap();
+    let (rows, errors) = read_input_csv(&csv_path).unwrap();
+    assert!(errors.is_empty(), "no row errors expected: {errors:?}");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].title, "Get Lucky");
     assert_eq!(
@@ -476,7 +477,8 @@ fn csv_without_header_uses_the_positional_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.csv");
     fs::write(&path, "Radiohead,Karma Police,OK Computer,GBB971200101\n").unwrap();
-    let rows = read_input_csv(&path).unwrap();
+    let (rows, errors) = read_input_csv(&path).unwrap();
+    assert!(errors.is_empty(), "no row errors expected: {errors:?}");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].artist, "Radiohead");
     assert_eq!(rows[0].title, "Karma Police");

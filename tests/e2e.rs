@@ -131,6 +131,7 @@ fn search_fetch_scan_and_dedupe_dry_run() {
             text: Some("daft punk get lucky".into()),
             url: None,
             items: vec![],
+            isrc: None,
         };
         let groups = pipeline.search(&q).await.unwrap();
         assert_eq!(groups.len(), 1, "the fake source is enabled by default");

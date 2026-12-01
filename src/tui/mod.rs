@@ -1008,6 +1008,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 text: Some(app.query.clone()),
                 url: None,
                 items: Vec::new(),
+                isrc: None,
             }))
         }
         Action::Expand => {

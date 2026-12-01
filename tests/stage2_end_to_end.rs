@@ -241,6 +241,7 @@ async fn a_revoked_spotify_token_drops_playlists_and_leaves_other_sources_ok() {
         text: Some("daft punk".into()),
         url: None,
         items: vec![],
+        isrc: None,
     };
     let groups = pipeline.search(&q).await.unwrap();
     assert!(
@@ -285,6 +286,7 @@ async fn an_expired_bandcamp_cookie_keeps_the_catalogue_working() {
         text: Some("night drive".into()),
         url: None,
         items: vec![],
+        isrc: None,
     };
     let groups = pipeline.search(&q).await.unwrap();
     assert!(

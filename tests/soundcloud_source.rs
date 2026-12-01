@@ -97,6 +97,7 @@ async fn a_track_id_yields_one_release_with_its_isrc() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap();
@@ -141,6 +142,7 @@ async fn a_rotated_client_id_is_rescraped_and_the_request_retried_once() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap();
@@ -178,6 +180,7 @@ async fn a_second_401_fails_the_request_without_a_panic() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap_err();
@@ -229,6 +232,7 @@ async fn assert_lossy_aac_candidate(track_fixture: &str) {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap()[0]
@@ -292,6 +296,7 @@ async fn a_lossy_download_goes_through_ytdlp_with_the_hls_preset() {
                 source: SourceId::SoundCloud,
                 id: "880017".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap()[0]
@@ -349,6 +354,7 @@ async fn a_track_with_an_original_but_no_token_offers_only_the_aac_stream() {
                 source: SourceId::SoundCloud,
                 id: "880018".into(),
             }],
+            isrc: None,
         })
         .await
         .unwrap()[0]

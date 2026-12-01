@@ -39,6 +39,7 @@ async fn a_playlist_request_without_user_auth_returns_a_friendly_error() {
             source: SourceId::Spotify,
             id: "37i9dQ".into(),
         }],
+        isrc: None,
     };
     let err = source().resolve(&q).await.unwrap_err();
     let msg = format!("{err}");

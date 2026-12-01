@@ -83,6 +83,12 @@ pub struct Query {
     pub text: Option<String>,
     pub url: Option<String>,
     pub items: Vec<QueryItem>,
+    /// The recording named by a `fetch --input` row, when the CSV carried one.
+    ///
+    /// Sources may ignore it; the caller uses it to keep only the hits that
+    /// carry exactly this ISRC, which is stronger evidence than a fuzzy
+    /// artist/title match.
+    pub isrc: Option<String>,
 }
 
 /// Reported state of one source, as surfaced to the UI.
