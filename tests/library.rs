@@ -82,7 +82,10 @@ fn release_without_album_uses_title_as_folder() {
         source: SourceId::Soulseek,
         source_item_id: "x".into(),
     };
-    assert_eq!(relative_path(&r, "flac"), "Artist/My Track/01 My Track.flac");
+    assert_eq!(
+        relative_path(&r, "flac"),
+        "Artist/My Track/01 My Track.flac"
+    );
 }
 
 #[test]
