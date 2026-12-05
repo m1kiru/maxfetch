@@ -5,8 +5,8 @@ use maxfetch::config::{DownloadConfig, SoulseekCredentials};
 use maxfetch::fetch::NoopSink;
 use maxfetch::model::{Container, Quality};
 use maxfetch::sources::soulseek::{
-    PeerCandidate, SoulseekSource, Transfer, download_ranked, drain_transfer, release_from_filename,
-    release_from_peer,
+    PeerCandidate, SoulseekSource, Transfer, download_ranked, drain_transfer,
+    release_from_filename, release_from_peer,
 };
 use maxfetch::sources::{AuthState, Source};
 use soulseek_rs::DownloadStatus;
