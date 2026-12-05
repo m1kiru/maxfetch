@@ -6,6 +6,7 @@ use maxfetch::fetch::NoopSink;
 use maxfetch::model::{Container, Quality};
 use maxfetch::sources::soulseek::{
     PeerCandidate, SoulseekSource, Transfer, download_ranked, drain_transfer, release_from_filename,
+    release_from_peer,
 };
 use maxfetch::sources::{AuthState, Source};
 use soulseek_rs::DownloadStatus;
@@ -232,6 +233,14 @@ fn filenames_are_split_into_artist_and_title() {
         release_from_filename("Get Lucky.mp3"),
         (None, "Get Lucky".to_string())
     );
+}
+
+#[test]
+fn peer_without_artist_prefix_gets_unknown_artist() {
+    let mut candidate = peer("alice");
+    candidate.filename = "1-edgebreak-Fragments-KX1O6K.flac".into();
+    let release = release_from_peer(&candidate);
+    assert_eq!(release.artist, "Unknown Artist");
 }
 
 #[test]

@@ -138,3 +138,24 @@ fn missing_album_uses_title_as_folder() {
         Path::new("/music/Daft Punk/Get Lucky/01 Get Lucky.mp3")
     );
 }
+
+#[test]
+fn empty_artist_stays_inside_the_library_root() {
+    let r = Release {
+        title: "Fragments".into(),
+        artist: String::new(),
+        album: Some("Fragments".into()),
+        track_no: None,
+        duration_sec: None,
+        isrc: None,
+        year: None,
+        source: SourceId::Soulseek,
+        source_item_id: "peer:x:1-edgebreak-Fragments-KX1O6K.flac".into(),
+    };
+    assert_eq!(
+        relative_path(&r, "flac"),
+        "Unknown Artist/Fragments/01 Fragments.flac"
+    );
+    let joined = absolute_path(Path::new("/music"), &r, "flac");
+    assert!(joined.starts_with("/music/"));
+}
