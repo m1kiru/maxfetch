@@ -17,6 +17,7 @@ use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult};
 
 use crate::config::{DownloadConfig, SoulseekCredentials};
 use crate::fetch::{NoopSink, ProgressSink};
+use crate::library::UNKNOWN_ARTIST;
 use crate::matching::{group_releases, norm};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, SearchObserver, Source};
@@ -862,14 +863,14 @@ fn search_streaming(
 /// A Soulseek search response carries no artist or title attributes, only the
 /// remote file name, so both fields are parsed from its last component: a
 /// directory such as `Music\\` must not end up inside the artist. The two
-/// fields are always returned together, with an empty artist when the name has
+/// fields are always returned together, with `Unknown Artist` when the name has
 /// no `"Artist - "` prefix.
 pub fn release_from_peer(peer: &PeerCandidate) -> Release {
     let basename = remote_basename(&peer.filename);
     let (artist, title) = release_from_filename(basename);
     Release {
         title,
-        artist: artist.unwrap_or_default(),
+        artist: artist.unwrap_or_else(|| UNKNOWN_ARTIST.to_string()),
         album: None,
         track_no: None,
         duration_sec: None,

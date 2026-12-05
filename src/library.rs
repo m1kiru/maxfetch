@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::model::Release;
 
+/// Fallback artist for sources that cannot parse one from their input.
+pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
+
 /// Maximum length, in bytes, of a single path component.
 const MAX_COMPONENT_BYTES: usize = 240;
 
@@ -42,7 +45,13 @@ pub fn sanitize_component(input: &str) -> String {
 /// A release without an album (or with an empty one) uses the track title as
 /// the middle component; a release without a track number is numbered `01`.
 pub fn relative_path(release: &Release, ext: &str) -> String {
-    let artist = sanitize_component(&release.artist);
+    // A source that parses a filename without an "Artist - " prefix hands back
+    // an empty artist. Joining that would produce `/<Album>/...`, an absolute
+    // path that `create_dir_all` resolves from the filesystem root.
+    let artist = match sanitize_component(&release.artist) {
+        artist if artist.is_empty() => UNKNOWN_ARTIST.to_string(),
+        artist => artist,
+    };
     let folder = match release.album.as_deref() {
         Some(album) if !album.is_empty() => album,
         _ => &release.title,
