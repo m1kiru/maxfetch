@@ -115,12 +115,13 @@ FLAC` (README), `Каталог Creative Commons с FLAC` (CHANGELOG), `FLAC-о�
 ## Проверка
 
 - `cargo fmt --check`: чисто.
-- `cargo build --locked`: без новых предупреждений.
-- `RUST_TEST_THREADS=1 cargo test --locked --no-fail-fast`: тесты проходят,
-  кроме экологичного падения `tests/dedup.rs::scan_library_reports_an_unreadable_root`
-  (песочница работает под root, поэтому права 000 не мешают чтению; под обычным
-  пользователем тест проходит).
-- `cargo clippy --locked --all-targets`: новых предупреждений нет.
-
-Итоговые числа проверки дописаны после прогона CI: финальный гейт это сборка в
-GitHub Actions, а не локальный запуск.
+- `cargo build --locked --all-targets`: без новых предупреждений.
+- `RUST_TEST_THREADS=1 cargo test --locked --no-fail-fast`: 706 тестов прошло,
+  1 упал: `tests/dedup.rs::scan_library_reports_an_unreadable_root`. Тест ждёт
+  отказа в чтении каталога с правами 000, а песочница работает под root, поэтому
+  права не мешают. Тот же бинарник, запущенный от непривилегированного
+  пользователя, тест проходит, а в CI тест идёт от обычного пользователя.
+- `cargo clippy --locked --all-targets`: новых предупреждений нет, базовые
+  предупреждения репозитория остались как были.
+- CI (run 83, ветка `fix/antislop-audit-001`): успешно. Финальный гейт это
+  сборка в GitHub Actions, а не локальный запуск.
