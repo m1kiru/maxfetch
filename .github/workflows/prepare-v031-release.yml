@@ -51,7 +51,7 @@ jobs:
           index = matches[0]
           assert lines[index + 1] == 'version = "0.3.0"', "Cargo.lock maxfetch version mismatch"
           lines[index + 1] = 'version = "0.3.1"'
-          lock.write_text("\\n".join(lines) + "\\n")
+          lock.write_text("\n".join(lines) + "\n")
 
           readme = Path("README.md")
           text = readme.read_text()
