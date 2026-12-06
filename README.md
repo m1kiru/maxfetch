@@ -12,8 +12,8 @@
 странице [Releases](https://github.com/m1kiru/maxfetch/releases):
 
 ```sh
-tar -xzf maxfetch-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 maxfetch-v0.2.1-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
+tar -xzf maxfetch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+install -m 755 maxfetch-v0.3.0-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
 ```
 
 Рядом с архивом публикуется контрольная сумма `.sha256`. Сборка из исходников:
@@ -41,11 +41,14 @@ cargo install --path .
   `library.path`, `sources.enabled`, `matching.duration_tolerance_sec`,
   `matching.require_isrc`, `download.max_concurrency`, `download.retry_attempts`,
   `download.timeout_sec`, `download.stall_timeout_sec`, `youtube.yt_dlp_path`,
-  `media.ffmpeg_path`.
+  `media.ffmpeg_path`, `telegram.channels`, `telegram.max_search_results`.
 - `$XDG_CONFIG_HOME/maxfetch/credentials.toml` - секреты. Файл создаётся с
   режимом `0600`; если существующий файл доступен более широко, права сужаются
   при старте с предупреждением. Секции: `soulseek`, `bandcamp`, `spotify`,
-  `soundcloud`, `qobuz`, `tidal`, `deezer`, `beatport`, `prowlarr`. YouTube
+  `soundcloud`, `qobuz`, `tidal`, `deezer`, `beatport`, `prowlarr`, `telegram`.
+  Для Telegram нужны `api_id` и `api_hash`; используйте `maxfetch auth login telegram`,
+  чтобы создать пользовательскую MTProto-сессию в `telegram.session` (права 0600).
+  YouTube
   учётной записи не требует. Торренту аккаунт тоже не нужен: только `url` и
   `api_key` Prowlarr в секции `[prowlarr]`.
 - `$XDG_DATA_HOME/maxfetch/state.db` - база SQLite в режиме WAL: треки, релизы,
@@ -81,8 +84,8 @@ maxfetch config set library <path>
 Глобальные флаги: `--library`, `--source`, `--dry-run`, `--json`,
 `--ndjson-progress`, `--no-tui`.
 
-Реестр источников собирает 10 источников: Soulseek, YouTube, Spotify, Bandcamp,
-SoundCloud, Qobuz, Tidal, Deezer, Beatport и Torrent; `search` и `fetch`
+Реестр источников собирает 11 источников: Soulseek, YouTube, Spotify, Bandcamp,
+SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent и Telegram; `search` и `fetch`
 работают, а интерактивный `auth login` есть для источников, которым нужен вход.
 Soulseek и YouTube по-прежнему требуют собственной настройки: учётной записи
 Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torrent зарегистрирован
@@ -138,6 +141,25 @@ Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torr
 | 2 | Qobuz, Spotify (user-auth), Bandcamp (купленное) | Qobuz FLAC 16/44.1 без подписки, пользовательские плейлисты Spotify, lossless с купленных на Bandcamp альбомов | Аккаунт Qobuz, аккаунт Spotify, cookie `identity` от Bandcamp |
 | 3 | Tidal, Deezer, Beatport | Tidal и Deezer без подписки дают lossy и ISRC; Beatport - каталог, ISRC и скачивание купленного | Аккаунты Tidal и Deezer; аккаунт Beatport и владение треками |
 | 4 | Torrent (Prowlarr + librqbit) | Поиск релизов через Prowlarr, скачивание одного аудиофайла из раздачи in-process | Работающий Prowlarr, секция `[prowlarr]` с `url` и `api_key`; включается вручную |
+
+## Telegram
+
+Источник Telegram использует пользовательскую MTProto-сессию, а не Bot API.
+Настройте `api_id` и `api_hash` приложения на https://my.telegram.org, затем выполните
+`maxfetch auth login telegram`: потребуется номер телефона, код подтверждения и пароль
+2FA при его наличии. Сессия хранится в каталоге конфигурации maxfetch (`telegram.session`)
+с правами `0600`; не публикуйте и не передавайте этот файл.
+
+`telegram.channels` принимает usernames публичных каналов (`@name`, `name` или
+`https://t.me/name`). Пустой список включает глобальный поиск по публичным сообщениям.
+`telegram.max_search_results` ограничивает число проверяемых сообщений (по умолчанию 30,
+максимум 100). Поддерживаются публичные ссылки `https://t.me/channel/message_id` и
+`https://t.me/s/channel/message_id`. Приватные каналы доступны только аккаунту, который
+уже имеет к ним доступ; приватные invite-ссылки пока не являются поддерживаемым locator.
+Документы скачиваются исходными байтами без перекодирования, а фактический формат
+определяется локальной пробой после загрузки.
+
+Включение: добавьте `telegram` в `sources.enabled` или передайте `--source telegram`.
 
 ## Правовая оговорка
 

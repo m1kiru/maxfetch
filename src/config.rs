@@ -40,6 +40,10 @@ fn default_metadata_timeout_sec() -> u64 {
     60
 }
 
+fn default_telegram_max_search_results() -> usize {
+    30
+}
+
 fn default_yt_dlp_path() -> String {
     "yt-dlp".to_string()
 }
@@ -149,6 +153,25 @@ impl Default for MediaConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TelegramConfig {
+    /// Public channel usernames to include; an empty list enables global search.
+    #[serde(default)]
+    pub channels: Vec<String>,
+    /// Maximum messages inspected per search, bounded by the source at runtime.
+    #[serde(default = "default_telegram_max_search_results")]
+    pub max_search_results: usize,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            max_search_results: default_telegram_max_search_results(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -163,6 +186,8 @@ pub struct Config {
     pub youtube: YoutubeConfig,
     #[serde(default)]
     pub media: MediaConfig,
+    #[serde(default)]
+    pub telegram: TelegramConfig,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -250,6 +275,16 @@ pub struct ProwlarrCredentials {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TelegramCredentials {
+    #[serde(default)]
+    pub api_id: i32,
+    #[serde(default)]
+    pub api_hash: String,
+    #[serde(default)]
+    pub authorized: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
     pub soulseek: Option<SoulseekCredentials>,
@@ -269,6 +304,8 @@ pub struct Credentials {
     pub beatport: Option<BeatportCredentials>,
     #[serde(default)]
     pub prowlarr: Option<ProwlarrCredentials>,
+    #[serde(default)]
+    pub telegram: Option<TelegramCredentials>,
 }
 
 fn xdg_or_home(xdg: &str, home_fallback: PathBuf) -> PathBuf {
