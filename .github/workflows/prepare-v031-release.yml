@@ -73,6 +73,7 @@ jobs:
           git rm -f .github/workflows/prepare-v031-release.yml
           git fetch origin master
           git reset --soft origin/master
+          git add -A
           git config user.name "m1kiru"
           git config user.email "m1kiru@github.com"
           GIT_AUTHOR_NAME="m1kiru" GIT_AUTHOR_EMAIL="m1kiru@github.com" GIT_COMMITTER_NAME="m1kiru" GIT_COMMITTER_EMAIL="m1kiru@github.com" git commit -m "chore: release v0.3.1"
