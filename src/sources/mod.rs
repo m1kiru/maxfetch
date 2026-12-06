@@ -16,6 +16,7 @@ pub mod qobuz;
 pub mod soulseek;
 pub mod soundcloud;
 pub mod spotify;
+pub mod telegram;
 pub mod tidal;
 pub mod torrent;
 pub mod youtube;
@@ -227,7 +228,7 @@ pub trait Source: Send + Sync {
 /// TUI render a stable list. No constructor opens a socket or reads
 /// `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
-    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(10);
+    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(11);
 
     sources.push(Box::new(SoulseekSource::new(
         credentials.soulseek.clone().unwrap_or_default(),
@@ -283,6 +284,12 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
         Arc::new(torrent::RqbitEngine::new()),
         config.download.clone(),
     )));
+    sources.push(Box::new(telegram::TelegramSource::new(
+        config.telegram.clone(),
+        credentials.telegram.clone(),
+        crate::config::config_dir().join("telegram.session"),
+        config.download.timeout_sec,
+    )));
 
     sources
 }
@@ -319,6 +326,9 @@ fn credential_hint(id: SourceId, auth: AuthState) -> Option<String> {
         SourceId::Spotify => Some(
             "нет client_id/client_secret Spotify: секция [spotify] в credentials.toml".to_string(),
         ),
+        SourceId::Telegram => {
+            Some("нет авторизации Telegram: выполните maxfetch auth login telegram".to_string())
+        }
         _ => None,
     }
 }

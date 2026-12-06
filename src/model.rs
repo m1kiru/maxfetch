@@ -13,11 +13,12 @@ pub enum SourceId {
     Deezer,
     Beatport,
     Torrent,
+    Telegram,
 }
 
 impl SourceId {
     /// Every source this build knows, in the order of [`SourceId::as_str`].
-    pub const ALL: [SourceId; 10] = [
+    pub const ALL: [SourceId; 11] = [
         SourceId::Soulseek,
         SourceId::Bandcamp,
         SourceId::Youtube,
@@ -28,6 +29,7 @@ impl SourceId {
         SourceId::Deezer,
         SourceId::Beatport,
         SourceId::Torrent,
+        SourceId::Telegram,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -42,6 +44,7 @@ impl SourceId {
             SourceId::Deezer => "deezer",
             SourceId::Beatport => "beatport",
             SourceId::Torrent => "torrent",
+            SourceId::Telegram => "telegram",
         }
     }
 
@@ -57,6 +60,7 @@ impl SourceId {
             "deezer" => Some(SourceId::Deezer),
             "beatport" => Some(SourceId::Beatport),
             "torrent" => Some(SourceId::Torrent),
+            "telegram" => Some(SourceId::Telegram),
             _ => None,
         }
     }
@@ -179,6 +183,11 @@ pub enum Locator {
     },
     Beatport {
         track_id: String,
+    },
+    Telegram {
+        channel: String,
+        message_id: i32,
+        filename: String,
     },
     Prowlarr {
         info_hash: String,

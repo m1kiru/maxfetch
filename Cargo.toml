@@ -1,6 +1,6 @@
 [package]
 name = "maxfetch"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Download a track in the best available quality from several sources into one library"
@@ -17,6 +17,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 csv = "1"
 dirs = "7.0.0"
+grammers-client = "=0.12.0"
+grammers-session = { version = "=0.12.0", default-features = false, features = ["serde"] }
 futures-util = "0.3.34"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 lofty = "0.25.5"

@@ -16,7 +16,7 @@ use anyhow::Result;
 
 use crate::config::{
     self, BandcampCredentials, BeatportCredentials, Credentials, DeezerCredentials,
-    SoulseekCredentials, TidalCredentials,
+    SoulseekCredentials, TelegramCredentials, TidalCredentials,
 };
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
@@ -172,8 +172,11 @@ pub const TORRENT_LOGIN_HINT: &str =
 pub const SOULSEEK_LOGIN_HINT: &str =
     "нужны логин и пароль Soulseek: пароль набирается видимо, экран не скрывает ввод";
 
+/// What a Telegram login needs: the developer API pair and an account phone.
+pub const TELEGRAM_LOGIN_HINT: &str = "нужны API ID и API hash с my.telegram.org, затем телефон, код Telegram и пароль 2FA при его наличии";
+
 /// Every source this build knows, in the order of [`SourceId::as_str`].
-const ALL: [SourceId; 10] = SourceId::ALL;
+const ALL: [SourceId; 11] = SourceId::ALL;
 
 /// Static capabilities of `id`, until the registry starts returning sources.
 ///
@@ -242,6 +245,12 @@ const fn capabilities(id: SourceId) -> Capabilities {
             lossless: true,
             needs_auth: true,
         },
+        SourceId::Telegram => Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: false,
+            needs_auth: true,
+        },
     }
 }
 
@@ -303,6 +312,9 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
             .prowlarr
             .as_ref()
             .is_some_and(|prowlarr| !prowlarr.url.is_empty() && !prowlarr.api_key.is_empty()),
+        SourceId::Telegram => credentials.telegram.as_ref().is_some_and(|telegram| {
+            telegram.authorized && telegram.api_id > 0 && !telegram.api_hash.is_empty()
+        }),
         // YouTube needs no account (spec section 6.6, stage 1); Bandcamp and
         // SoundCloud need none in Stage 1b either (spec sections 8.2 and 8.9).
         SourceId::Youtube | SourceId::Bandcamp | SourceId::SoundCloud => {
@@ -333,6 +345,7 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
         "beatport" => Some(BEATPORT_LOGIN_HINT),
         "torrent" => Some(TORRENT_LOGIN_HINT),
         "soulseek" => Some(SOULSEEK_LOGIN_HINT),
+        "telegram" => Some(TELEGRAM_LOGIN_HINT),
         _ => None,
     }
 }
@@ -445,6 +458,32 @@ pub async fn login_with(
             Ok(())
         }
         "torrent" => anyhow::bail!(TORRENT_LOGIN_HINT),
+        "telegram" => {
+            let api_id = next_line(&mut options.input, "Telegram API ID: ")?
+                .parse::<i32>()
+                .map_err(|_| {
+                    anyhow::anyhow!("Telegram API ID должен быть положительным целым числом")
+                })?;
+            let api_hash = next_line(&mut options.input, "Telegram API hash: ")?;
+            if api_id <= 0
+                || api_hash.len() != 32
+                || !api_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                anyhow::bail!(TELEGRAM_LOGIN_HINT);
+            }
+            let session_path = options.dir.join("telegram.session");
+            crate::sources::telegram::login_with(api_id, &api_hash, &session_path, |prompt| {
+                next_line(&mut options.input, prompt)
+            })
+            .await?;
+            credentials.telegram = Some(TelegramCredentials {
+                api_id,
+                api_hash,
+                authorized: true,
+            });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
         "soulseek" => login_soulseek_with(credentials, &mut options.input, &options.dir),
         _ => anyhow::bail!("login for {source} is not implemented in the core build"),
     }
