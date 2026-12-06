@@ -12,8 +12,8 @@
 странице [Releases](https://github.com/m1kiru/maxfetch/releases):
 
 ```sh
-tar -xzf maxfetch-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 maxfetch-v0.3.0-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
+tar -xzf maxfetch-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
+install -m 755 maxfetch-v0.3.1-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
 ```
 
 Рядом с архивом публикуется контрольная сумма `.sha256`. Сборка из исходников:
