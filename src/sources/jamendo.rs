@@ -69,9 +69,7 @@ pub struct JamendoSource {
 impl JamendoSource {
     /// Builds the source from the credentials and the configuration.
     ///
-    /// The constructor only prepares the HTTP client and reads the settings;
-    /// no request is made here, so the source can be listed offline. An
-    /// absent `client_id` leaves the source unauthorized instead of broken.
+    /// An absent `client_id` leaves the source unauthorized instead of broken.
     pub fn new(credentials: Option<JamendoCredentials>, config: &JamendoConfig) -> Self {
         let client_id = credentials
             .map(|credentials| credentials.client_id)
@@ -88,15 +86,13 @@ impl JamendoSource {
         }
     }
 
-    /// The client id, when the section carries one.
     fn client_id(&self) -> Option<&str> {
         self.client_id.as_deref()
     }
 
     /// Fetches a text answer and checks the status of the response.
     ///
-    /// A failing status becomes an error with a readable cause, never a
-    /// panic: the pipeline logs it and moves on to the next source.
+    /// A failing status becomes an error with a readable cause, never a panic.
     async fn get_text(&self, url: &str, what: &str) -> anyhow::Result<String> {
         let response = self.client.get(url).send().await.map_err(|error| {
             tracing::warn!(error = %error, url = %url, "jamendo: request failed");
@@ -113,7 +109,6 @@ impl JamendoSource {
         })
     }
 
-    /// The releases of one item of the catalogue.
     async fn item_releases(&self, item: &JamendoItem) -> anyhow::Result<Vec<Release>> {
         let url = self.item_url(item)?;
         let body = self.get_text(&url, "карточка каталога").await?;
@@ -121,7 +116,6 @@ impl JamendoSource {
         Ok(tracks.iter().map(release_from_track).collect())
     }
 
-    /// The catalogue URL of one item.
     fn item_url(&self, item: &JamendoItem) -> anyhow::Result<String> {
         let client_id = self
             .client_id()
@@ -133,7 +127,6 @@ impl JamendoSource {
     }
 }
 
-/// The catalogue URL of a text search.
 pub fn search_url(client_id: &str, text: &str, max_results: usize) -> String {
     format!(
         "{API_BASE}/tracks/?client_id={}&format=json&limit={}&search={}&include=musicinfo&audioformat=flac&audiodlformat=flac",
@@ -143,7 +136,6 @@ pub fn search_url(client_id: &str, text: &str, max_results: usize) -> String {
     )
 }
 
-/// The catalogue URL of one track.
 pub fn track_url(client_id: &str, id: &str) -> String {
     format!(
         "{API_BASE}/tracks/?client_id={}&format=json&id={}&include=musicinfo&audioformat=flac&audiodlformat=flac",
@@ -152,7 +144,6 @@ pub fn track_url(client_id: &str, id: &str) -> String {
     )
 }
 
-/// The catalogue URL of the tracks of one album.
 pub fn album_url(client_id: &str, id: &str) -> String {
     format!(
         "{API_BASE}/tracks/?client_id={}&format=json&album_id={}&include=musicinfo&audioformat=flac&audiodlformat=flac",
@@ -163,8 +154,8 @@ pub fn album_url(client_id: &str, id: &str) -> String {
 
 /// Reads the tracks of a catalogue answer.
 ///
-/// The answer carries a `results` array and, beside it, the paging headers.
-/// An answer without tracks is not an error: it is an empty catalogue.
+/// The answer carries a `results` array; an answer without tracks is an empty
+/// catalogue, not an error.
 pub fn parse_tracks(body: &str) -> anyhow::Result<Vec<JamendoTrack>> {
     let value: Value = serde_json::from_str(body).map_err(|error| {
         tracing::warn!(error = %error, "jamendo: malformed answer");
@@ -234,7 +225,6 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
     }
 }
 
-/// The release of one track.
 pub fn release_from_track(track: &JamendoTrack) -> Release {
     Release {
         title: track.name.clone(),
@@ -252,8 +242,7 @@ pub fn release_from_track(track: &JamendoTrack) -> Release {
 
 /// The candidate of one track, when the track may be downloaded.
 ///
-/// A track whose artist forbids the download carries an empty
-/// `audiodownload`, and such a track is no candidate at all.
+/// A track whose artist forbids the download is no candidate at all.
 pub fn candidate_from_track(track: &JamendoTrack) -> Option<Candidate> {
     if !track.audiodownload_allowed || track.audiodownload.is_empty() {
         return None;
@@ -273,8 +262,7 @@ pub fn candidate_from_track(track: &JamendoTrack) -> Option<Candidate> {
 
 /// The format of a download URL.
 ///
-/// Jamendo names the format in the query string, so the file name itself says
-/// nothing about it.
+/// Jamendo names the format in the query string, not in the file name.
 pub fn format_of_download(url: &str) -> Option<String> {
     let query = url.split_once('?').map(|(_, query)| query).unwrap_or("");
     query.split('&').find_map(|pair| {
@@ -289,8 +277,7 @@ pub fn format_of_download(url: &str) -> Option<String> {
 
 /// The quality of a file of the given format.
 ///
-/// Only FLAC is lossless. A format the catalogue did not name is reported as
-/// lossy, because claiming more than the answer proves would be a lie.
+/// Only FLAC is lossless; a format the catalogue did not name is lossy.
 pub fn quality_for_format(format: Option<&str>) -> Quality {
     match format.map(str::to_ascii_lowercase).as_deref() {
         Some("flac") => Quality {

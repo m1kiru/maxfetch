@@ -29,10 +29,6 @@ const DEFAULT_HTTP_TIMEOUT_SEC: u64 = 60;
 const ORIGINAL_MARK: &str = "original";
 
 /// One file of an Internet Archive item.
-///
-/// The item metadata names the file and describes it in free text: `size` is
-/// a byte count, `length` a number of seconds, and `source` tells whether
-/// the file is the original of the item or a file derived from it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchiveFile {
     /// The name of the file, as it is stored in the item.
@@ -56,10 +52,7 @@ pub struct ArchiveSource {
 }
 
 impl ArchiveSource {
-    /// Builds the source from the configuration.
-    ///
-    /// The constructor only prepares the HTTP client and reads the settings;
-    /// no request is made here, so the source can be listed offline.
+    /// Builds the source from the configuration; no request is made here.
     pub fn new(config: &ArchiveConfig) -> Self {
         let client = crate::fetch::http_client(DEFAULT_HTTP_TIMEOUT_SEC).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "archive: http client fell back to defaults");
@@ -71,13 +64,11 @@ impl ArchiveSource {
         }
     }
 
-    /// The release of one item.
     async fn item_releases(&self, identifier: &str) -> anyhow::Result<Vec<Release>> {
         let metadata = self.item_metadata(identifier).await?;
         Ok(vec![release_from_item(&metadata, identifier)])
     }
 
-    /// The metadata answer of one item.
     async fn item_metadata(&self, identifier: &str) -> anyhow::Result<Value> {
         let url = metadata_url(identifier);
         let body = self.get_text(&url, "метаданные элемента").await?;
@@ -89,8 +80,7 @@ impl ArchiveSource {
 
     /// Fetches a text answer and checks the status of the response.
     ///
-    /// A failing status becomes an error with a readable cause, never a
-    /// panic: the pipeline logs it and moves on to the next source.
+    /// A failing status becomes an error with a readable cause, never a panic.
     async fn get_text(&self, url: &str, what: &str) -> anyhow::Result<String> {
         let response = self.client.get(url).send().await.map_err(|error| {
             tracing::warn!(error = %error, url = %url, "archive: request failed");
@@ -110,8 +100,7 @@ impl ArchiveSource {
 /// Turns a failing HTTP status into the error the source reports.
 ///
 /// The Internet Archive answers `429` when the caller asks too often and
-/// `503` while it is busy; both are errors with a readable cause, so one
-/// source never breaks the run.
+/// `503` while it is busy.
 pub fn status_error(status: u16, what: &str) -> anyhow::Error {
     let reason = match status {
         429 => "слишком много запросов (HTTP 429)".to_string(),
@@ -124,8 +113,7 @@ pub fn status_error(status: u16, what: &str) -> anyhow::Error {
 
 /// The advanced-search URL for a text query.
 ///
-/// The query is percent-encoded and the search is limited to the audio
-/// items; the answer carries the fields the release is built from.
+/// The query is percent-encoded and the search is limited to audio items.
 pub fn search_url(text: &str, max_results: usize) -> String {
     format!(
         "{API_BASE}/advancedsearch.php?q={}+AND+mediatype:audio\
@@ -135,12 +123,10 @@ pub fn search_url(text: &str, max_results: usize) -> String {
     )
 }
 
-/// The metadata URL of one item.
 pub fn metadata_url(identifier: &str) -> String {
     format!("{API_BASE}/metadata/{}", encode_segment(identifier))
 }
 
-/// The download URL of one file of an item.
 pub fn download_url(identifier: &str, file_name: &str) -> String {
     format!(
         "{API_BASE}/download/{}/{}",
@@ -151,11 +137,13 @@ pub fn download_url(identifier: &str, file_name: &str) -> String {
 
 /// The identifier of the item an Internet Archive URL addresses.
 ///
-/// The details page is the canonical address of an item; the download URL
-/// carries the identifier as well.
+/// The host has to be `archive.org` itself: a link of another service that
+/// carries the same word is not an item address.
 pub fn identifier_from_url(url: &str) -> Option<String> {
-    let rest = url.trim().split_once("archive.org")?.1;
-    let rest = rest.trim_start_matches('/');
+    let trimmed = url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let rest = without_scheme.strip_prefix("archive.org")?;
+    let rest = rest.strip_prefix('/')?;
     let rest = rest
         .strip_prefix("details/")
         .or_else(|| rest.strip_prefix("download/"))?;
@@ -169,9 +157,8 @@ pub fn identifier_from_url(url: &str) -> Option<String> {
 
 /// Percent-encodes one URL segment.
 ///
-/// The Internet Archive keeps the original file names, spaces and other
-/// special characters included, so every segment is encoded before it goes
-/// into the URL.
+/// The Internet Archive keeps the original file names, so every segment is
+/// encoded before it goes into the URL.
 fn encode_segment(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -187,8 +174,7 @@ fn encode_segment(value: &str) -> String {
 
 /// Reads the releases out of an advanced-search answer.
 ///
-/// The answer holds the found items under `response.docs`; every item
-/// becomes one release, and an item without an identifier is skipped.
+/// The answer holds the found items under `response.docs`.
 pub fn parse_search_response(body: &str) -> anyhow::Result<Vec<Release>> {
     let value: Value = serde_json::from_str(body).map_err(|error| {
         tracing::warn!(error = %error, "archive: malformed search answer");
@@ -213,9 +199,7 @@ pub fn parse_search_response(body: &str) -> anyhow::Result<Vec<Release>> {
 
 /// Builds the release of one item from its metadata.
 ///
-/// Accepts either the whole metadata answer or the `metadata` object inside
-/// it; the title, the creator and the date of the item become the title, the
-/// artist and the year of the release.
+/// Accepts either the whole answer or the `metadata` object inside it.
 pub fn release_from_item(metadata: &Value, identifier: &str) -> Release {
     let fields = metadata
         .get("metadata")
@@ -238,8 +222,7 @@ pub fn release_from_item(metadata: &Value, identifier: &str) -> Release {
 
 /// Reads the file list of an item.
 ///
-/// Accepts either the whole metadata answer or the `files` array itself; a
-/// file without a name is skipped, because it cannot be addressed.
+/// Accepts either the whole answer or the `files` array itself.
 pub fn parse_files(value: &Value) -> Vec<ArchiveFile> {
     let files: &[Value] = match value.get("files").and_then(Value::as_array) {
         Some(files) => files.as_slice(),
@@ -295,8 +278,7 @@ fn length_from_value(value: &Value) -> Option<f64> {
 
 /// The first non-empty string of a field.
 ///
-/// The Internet Archive puts either one string or a list of strings in the
-/// same field, so every caller has to accept both.
+/// The Internet Archive puts either one string or a list of strings there.
 fn first_string(value: Option<&Value>) -> Option<String> {
     match value {
         Some(Value::String(text)) => {
@@ -310,9 +292,7 @@ fn first_string(value: Option<&Value>) -> Option<String> {
 
 /// The year out of the date field of an item.
 ///
-/// The field holds a year, a year-month or a full date, sometimes as a list;
-/// only a plausible four-digit year is taken, and a value without one leaves
-/// the year unknown.
+/// The field holds a year, a year-month or a full date, sometimes as a list.
 fn year_from_value(value: Option<&Value>) -> Option<i32> {
     match value {
         Some(Value::String(text)) => year_from_text(text),
@@ -352,9 +332,7 @@ fn year_from_text(text: &str) -> Option<i32> {
 /// The best file of an item.
 ///
 /// The Internet Archive keeps the original next to the files it derived from
-/// it, so the original lossless file wins over the derived MP3. A file whose
-/// provenance is not stated is treated like an original, because only an
-/// explicit `derivative` marks a file as derived.
+/// it, so the original lossless file wins over the derived MP3.
 pub fn pick_best_file(files: &[ArchiveFile]) -> Option<ArchiveFile> {
     files
         .iter()
@@ -372,9 +350,8 @@ fn compare_files(left: &ArchiveFile, right: &ArchiveFile) -> Ordering {
 
 /// The order in which two files are compared.
 ///
-/// The higher tuple wins: a lossless container first, then the original file
-/// over a derived one, then the deeper and the longer file. A value the item
-/// does not state is never better than a stated one.
+/// The higher tuple wins: a lossless container first, then the original over
+/// a derived file, then the deeper and the longer file.
 type FileRank = (bool, bool, Option<u8>, Option<u64>, Option<u64>);
 
 impl ArchiveFile {
@@ -392,16 +369,14 @@ impl ArchiveFile {
 
 /// The length of a file in milliseconds, so the files can be ordered.
 ///
-/// The length is stated in seconds and may be missing; a length that is not
-/// a number cannot be ordered and is treated as unknown.
+/// The length is stated in seconds and may be missing.
 fn length_millis(file: &ArchiveFile) -> Option<u64> {
     file.length.map(|length| (length.max(0.0) * 1000.0) as u64)
 }
 
 /// Whether the file is the original of the item rather than a derived file.
 ///
-/// The Internet Archive marks the files it created itself; a file without the
-/// mark keeps an unknown provenance and is treated like an original.
+/// The Internet Archive marks the files it created itself.
 fn is_original(file: &ArchiveFile) -> bool {
     match file.source.as_deref() {
         None => true,
@@ -411,9 +386,7 @@ fn is_original(file: &ArchiveFile) -> bool {
 
 /// The bit depth the format label of the file mentions.
 ///
-/// The label is a free-text description, so the depth only orders the files
-/// of an item: the quality the source claims stays what the core model can
-/// back.
+/// The label is a free-text description, so the depth only orders the files.
 fn format_bit_depth(file: &ArchiveFile) -> Option<u8> {
     let label = file.format.to_ascii_lowercase();
     let index = label.find("-bit")?;
@@ -430,14 +403,12 @@ fn format_bit_depth(file: &ArchiveFile) -> Option<u8> {
 
 /// The container of a file, by its name and then by its format label.
 ///
-/// The Internet Archive names files with a normal extension, but a few items
-/// only carry a format label. A file in a container the core model cannot
-/// describe is not offered at all.
+/// A few items only carry a format label, and a container the core model
+/// cannot describe is not offered at all.
 fn container_for_file(file: &ArchiveFile) -> Option<Container> {
     extension_container(&file.name).or_else(|| format_container(&file.format))
 }
 
-/// The container of a file, by its extension.
 fn extension_container(name: &str) -> Option<Container> {
     let extension = name
         .rsplit_once('.')
@@ -453,7 +424,6 @@ fn extension_container(name: &str) -> Option<Container> {
     }
 }
 
-/// The container of a file, by its format label.
 fn format_container(format: &str) -> Option<Container> {
     let label = format.to_ascii_lowercase();
     if label.contains("flac") {
@@ -476,8 +446,7 @@ fn format_container(format: &str) -> Option<Container> {
 /// The quality a file is delivered with.
 ///
 /// The Internet Archive states no bit depth, no sample rate and no bitrate,
-/// so only the container is claimed; lossless is exactly what the container
-/// says.
+/// so only the container is claimed.
 pub fn quality_for_file(file: &ArchiveFile) -> Quality {
     let container = container_for_file(file).unwrap_or(Container::Mp3);
     Quality {
@@ -494,8 +463,7 @@ pub fn quality_for_file(file: &ArchiveFile) -> Quality {
 
 /// Builds the candidate of a release from the files of its item.
 ///
-/// Returns `None` when the item carries no audio file this source can
-/// offer, so an item without audio produces no candidate at all.
+/// Returns `None` when the item carries no audio file this source can offer.
 pub fn candidate_from_files(release: &Release, files: &[ArchiveFile]) -> Option<Candidate> {
     let file = pick_best_file(files)?;
     let mut release = release.clone();
@@ -550,7 +518,7 @@ impl Source for ArchiveSource {
     }
 
     fn detail(&self) -> Option<String> {
-        Some("без учётной записи: открытые архивы".to_string())
+        Some("без учётной записи: lossless, когда файл есть в оригинале".to_string())
     }
 
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {

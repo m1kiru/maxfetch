@@ -57,7 +57,7 @@ fn the_source_needs_no_account() {
     assert!(!capabilities.needs_auth);
     assert_eq!(
         source.detail().as_deref(),
-        Some("без учётной записи: открытые архивы")
+        Some("без учётной записи: lossless, когда файл есть в оригинале")
     );
 }
 
@@ -248,6 +248,11 @@ fn an_item_url_names_the_identifier() {
     assert_eq!(
         identifier_from_url("https://example.com/gd1977-05-08"),
         None
+    );
+    assert_eq!(
+        identifier_from_url("https://web.archive.org/details/gd1977-05-08"),
+        None,
+        "a link of another service is not an item address"
     );
 }
 
