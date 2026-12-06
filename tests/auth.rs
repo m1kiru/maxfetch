@@ -112,7 +112,7 @@ async fn soulseek_login_rejects_empty_fields() {
 #[test]
 fn status_covers_every_source_once() {
     let statuses = auth_status(&Credentials::default());
-    assert_eq!(statuses.len(), 11);
+    assert_eq!(statuses.len(), 13);
 
     let expected = [
         SourceId::Soulseek,
@@ -126,6 +126,8 @@ fn status_covers_every_source_once() {
         SourceId::Beatport,
         SourceId::Torrent,
         SourceId::Telegram,
+        SourceId::Archive,
+        SourceId::Jamendo,
     ];
     let ids: Vec<SourceId> = statuses.iter().map(|s| s.id).collect();
     assert_eq!(ids, expected, "one status per source, in as_str order");

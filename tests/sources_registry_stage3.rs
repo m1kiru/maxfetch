@@ -38,6 +38,8 @@ fn all_ids() -> Vec<SourceId> {
         SourceId::Beatport,
         SourceId::Torrent,
         SourceId::Telegram,
+        SourceId::Archive,
+        SourceId::Jamendo,
     ]
 }
 
