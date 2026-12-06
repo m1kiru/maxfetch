@@ -7,10 +7,12 @@
 //! single place where `config.sources.enabled` is turned into a list of
 //! ready-to-use ids.
 
+pub mod archive;
 pub mod bandcamp;
 pub mod beatport;
 pub mod deezer;
 pub mod deezer_crypto;
+pub mod jamendo;
 pub mod oauth;
 pub mod qobuz;
 pub mod soulseek;
@@ -31,7 +33,9 @@ use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, Quality, Release, SourceId};
 
+use archive::ArchiveSource;
 use bandcamp::BandcampSource;
+use jamendo::JamendoSource;
 use qobuz::HttpQobuzClient;
 use qobuz::QobuzSource;
 use soulseek::SoulseekSource;
@@ -224,11 +228,11 @@ pub trait Source: Send + Sync {
 /// not "what is enabled". Selection happens in [`enabled_in`], so a
 /// registered but disabled source stays visible and does not participate
 /// in a run. The order is fixed — Soulseek, YouTube, Spotify, Bandcamp,
-/// SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent — so the CLI and the
-/// TUI render a stable list. No constructor opens a socket or reads
-/// `credentials.toml`.
+/// SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent, Telegram, Archive,
+/// Jamendo — so the CLI and the TUI render a stable list. No constructor
+/// opens a socket or reads `credentials.toml`.
 pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Source>> {
-    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(11);
+    let mut sources: Vec<Box<dyn Source>> = Vec::with_capacity(13);
 
     sources.push(Box::new(SoulseekSource::new(
         credentials.soulseek.clone().unwrap_or_default(),
@@ -290,6 +294,13 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
         crate::config::config_dir().join("telegram.session"),
         config.download.timeout_sec,
     )));
+    // The legal sources go last: Archive needs nothing, Jamendo needs a
+    // client id, and both stay quiet until the user enables them.
+    sources.push(Box::new(ArchiveSource::new(&config.archive)));
+    sources.push(Box::new(JamendoSource::new(
+        credentials.jamendo.clone(),
+        &config.jamendo,
+    )));
 
     sources
 }
@@ -328,6 +339,9 @@ fn credential_hint(id: SourceId, auth: AuthState) -> Option<String> {
         ),
         SourceId::Telegram => {
             Some("нет авторизации Telegram: выполните maxfetch auth login telegram".to_string())
+        }
+        SourceId::Jamendo => {
+            Some("нет client_id Jamendo: секция [jamendo] в credentials.toml".to_string())
         }
         _ => None,
     }

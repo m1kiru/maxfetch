@@ -44,6 +44,14 @@ fn default_telegram_max_search_results() -> usize {
     30
 }
 
+fn default_archive_max_results() -> usize {
+    25
+}
+
+fn default_jamendo_max_results() -> usize {
+    30
+}
+
 fn default_yt_dlp_path() -> String {
     "yt-dlp".to_string()
 }
@@ -172,6 +180,36 @@ impl Default for TelegramConfig {
     }
 }
 
+/// How many Internet Archive items one search asks for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveConfig {
+    #[serde(default = "default_archive_max_results")]
+    pub max_results: usize,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self {
+            max_results: default_archive_max_results(),
+        }
+    }
+}
+
+/// How many Jamendo tracks one search asks for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JamendoConfig {
+    #[serde(default = "default_jamendo_max_results")]
+    pub max_results: usize,
+}
+
+impl Default for JamendoConfig {
+    fn default() -> Self {
+        Self {
+            max_results: default_jamendo_max_results(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -188,6 +226,10 @@ pub struct Config {
     pub media: MediaConfig,
     #[serde(default)]
     pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub archive: ArchiveConfig,
+    #[serde(default)]
+    pub jamendo: JamendoConfig,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -284,6 +326,15 @@ pub struct TelegramCredentials {
     pub authorized: bool,
 }
 
+/// The Jamendo developer pair: a public `client_id` and its secret.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JamendoCredentials {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
@@ -306,6 +357,8 @@ pub struct Credentials {
     pub prowlarr: Option<ProwlarrCredentials>,
     #[serde(default)]
     pub telegram: Option<TelegramCredentials>,
+    #[serde(default)]
+    pub jamendo: Option<JamendoCredentials>,
 }
 
 fn xdg_or_home(xdg: &str, home_fallback: PathBuf) -> PathBuf {

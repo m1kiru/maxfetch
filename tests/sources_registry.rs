@@ -22,7 +22,9 @@ fn the_registry_holds_every_implemented_source() {
             SourceId::Deezer,
             SourceId::Beatport,
             SourceId::Torrent,
-            SourceId::Telegram
+            SourceId::Telegram,
+            SourceId::Archive,
+            SourceId::Jamendo
         ]
     );
 }
@@ -32,7 +34,7 @@ fn a_disabled_source_is_still_registered_and_only_filtered_on_use() {
     let mut cfg = Config::default();
     cfg.sources.enabled = vec!["soulseek".into()];
     let sources = registry(&cfg, &Credentials::default());
-    assert_eq!(sources.len(), 11);
+    assert_eq!(sources.len(), 13);
     let ids: Vec<SourceId> = sources.iter().map(|s| s.id()).collect();
     assert_eq!(enabled_in(&ids, &cfg), vec![SourceId::Soulseek]);
     assert_eq!(enabled_in(&[], &cfg), Vec::<SourceId>::new());
@@ -46,7 +48,7 @@ fn a_disabled_source_is_still_registered_and_only_filtered_on_use() {
     // An empty enabled list means "everything enabled", in the input order.
     cfg.sources.enabled = Vec::new();
     assert_eq!(enabled_in(&ids, &cfg), ids);
-    assert_eq!(registry(&cfg, &Credentials::default()).len(), 11);
+    assert_eq!(registry(&cfg, &Credentials::default()).len(), 13);
 }
 
 #[test]

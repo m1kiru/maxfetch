@@ -16,7 +16,7 @@ use anyhow::Result;
 
 use crate::config::{
     self, BandcampCredentials, BeatportCredentials, Credentials, DeezerCredentials,
-    SoulseekCredentials, TelegramCredentials, TidalCredentials,
+    JamendoCredentials, SoulseekCredentials, TelegramCredentials, TidalCredentials,
 };
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
@@ -168,6 +168,10 @@ pub const BEATPORT_LOGIN_HINT: &str =
 pub const TORRENT_LOGIN_HINT: &str =
     "для torrent укажите [prowlarr] url и api_key в credentials.toml";
 
+/// What a Jamendo login asks for: the developer pair from the Jamendo portal.
+pub const JAMENDO_LOGIN_HINT: &str =
+    "нужен client_id Jamendo: это ваш ключ из devportal.jamendo.com";
+
 /// What a Soulseek login asks for; the password line is echoed by the terminal.
 pub const SOULSEEK_LOGIN_HINT: &str =
     "нужны логин и пароль Soulseek: пароль набирается видимо, экран не скрывает ввод";
@@ -176,7 +180,7 @@ pub const SOULSEEK_LOGIN_HINT: &str =
 pub const TELEGRAM_LOGIN_HINT: &str = "нужны API ID и API hash с my.telegram.org, затем телефон, код Telegram и пароль 2FA при его наличии";
 
 /// Every source this build knows, in the order of [`SourceId::as_str`].
-const ALL: [SourceId; 11] = SourceId::ALL;
+const ALL: [SourceId; 13] = SourceId::ALL;
 
 /// Static capabilities of `id`, until the registry starts returning sources.
 ///
@@ -251,6 +255,22 @@ const fn capabilities(id: SourceId) -> Capabilities {
             lossless: false,
             needs_auth: true,
         },
+        // The Internet Archive serves public-domain and CC audio without an
+        // account, so it needs no credentials and stays lossless-capable.
+        SourceId::Archive => Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: false,
+        },
+        // Jamendo hands out FLAC for Creative Commons tracks, but only to a
+        // developer key the user owns.
+        SourceId::Jamendo => Capabilities {
+            audio: true,
+            metadata_only: false,
+            lossless: true,
+            needs_auth: true,
+        },
     }
 }
 
@@ -315,9 +335,13 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
         SourceId::Telegram => credentials.telegram.as_ref().is_some_and(|telegram| {
             telegram.authorized && telegram.api_id > 0 && !telegram.api_hash.is_empty()
         }),
+        SourceId::Jamendo => credentials
+            .jamendo
+            .as_ref()
+            .is_some_and(|jamendo| !jamendo.client_id.is_empty()),
         // YouTube needs no account (spec section 6.6, stage 1); Bandcamp and
         // SoundCloud need none in Stage 1b either (spec sections 8.2 and 8.9).
-        SourceId::Youtube | SourceId::Bandcamp | SourceId::SoundCloud => {
+        SourceId::Youtube | SourceId::Bandcamp | SourceId::SoundCloud | SourceId::Archive => {
             return AuthState::NotNeeded;
         }
     };
@@ -346,6 +370,7 @@ pub fn stage1b_login_hint(source: &str) -> Option<&'static str> {
         "torrent" => Some(TORRENT_LOGIN_HINT),
         "soulseek" => Some(SOULSEEK_LOGIN_HINT),
         "telegram" => Some(TELEGRAM_LOGIN_HINT),
+        "jamendo" => Some(JAMENDO_LOGIN_HINT),
         _ => None,
     }
 }
@@ -453,6 +478,19 @@ pub async fn login_with(
                 client_secret,
                 username,
                 password,
+            });
+            credentials.save_to(&options.dir)?;
+            Ok(())
+        }
+        "jamendo" => {
+            let client_id = next_line(&mut options.input, JAMENDO_LOGIN_HINT)?;
+            let client_secret = next_line(&mut options.input, JAMENDO_LOGIN_HINT)?;
+            if client_id.is_empty() {
+                anyhow::bail!(JAMENDO_LOGIN_HINT);
+            }
+            credentials.jamendo = Some(JamendoCredentials {
+                client_id,
+                client_secret,
             });
             credentials.save_to(&options.dir)?;
             Ok(())
