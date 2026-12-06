@@ -15,7 +15,8 @@ use grammers_client::session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
 use grammers_client::session::{Session, SessionData};
-use grammers_client::{Client, SenderPool, SignInError};
+use grammers_client::tl;
+use grammers_client::{Client, InvocationError, SenderPool};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -674,6 +675,179 @@ async fn open_connection(
     })
 }
 
+/// Describes the delivery route returned by Telegram's auth.SentCode response.
+fn describe_code_delivery(code_type: &tl::enums::auth::SentCodeType) -> String {
+    use tl::enums::auth::SentCodeType;
+
+    match code_type {
+        SentCodeType::App(_) => "в другое авторизованное приложение Telegram".to_string(),
+        SentCodeType::Sms(_) => "по SMS".to_string(),
+        SentCodeType::Call(_) => "автоматическим телефонным звонком".to_string(),
+        SentCodeType::FlashCall(_) => "проверочным звонком (по входящему номеру)".to_string(),
+        SentCodeType::MissedCall(_) => "пропущенным звонком".to_string(),
+        SentCodeType::EmailCode(details) => {
+            format!("на электронную почту {}", details.email_pattern)
+        }
+        SentCodeType::SetUpEmailRequired(_) => "после настройки электронной почты".to_string(),
+        SentCodeType::FragmentSms(_) => "по SMS через Fragment".to_string(),
+        SentCodeType::FirebaseSms(_) => "по SMS через Firebase".to_string(),
+        SentCodeType::SmsWord(_) => "по SMS (код в виде слова)".to_string(),
+        SentCodeType::SmsPhrase(_) => "по SMS (код в виде фразы)".to_string(),
+    }
+}
+
+fn describe_next_code_delivery(code_type: &tl::enums::auth::CodeType) -> &'static str {
+    use tl::enums::auth::CodeType;
+
+    match code_type {
+        CodeType::Sms => "SMS",
+        CodeType::Call => "телефонный звонок",
+        CodeType::FlashCall => "проверочный звонок",
+        CodeType::MissedCall => "пропущенный звонок",
+        CodeType::FragmentSms => "SMS через Fragment",
+    }
+}
+
+/// Requests a single login code and preserves Telegram's delivery metadata.
+/// The high-level request_login_code API discards this metadata.
+async fn request_login_code_with_details(
+    client: &Client,
+    session: &PersistedSession,
+    api_id: i32,
+    api_hash: &str,
+    phone: &str,
+) -> anyhow::Result<tl::types::auth::SentCode> {
+    let request = tl::functions::auth::SendCode {
+        phone_number: phone.to_string(),
+        api_id,
+        api_hash: api_hash.to_string(),
+        settings: tl::types::CodeSettings {
+            allow_flashcall: false,
+            current_number: false,
+            allow_app_hash: false,
+            allow_missed_call: false,
+            allow_firebase: false,
+            logout_tokens: None,
+            token: None,
+            app_sandbox: None,
+            unknown_number: false,
+        }
+        .into(),
+    };
+
+    use tl::enums::auth::SentCode as SentCodeResponse;
+
+    let response = match client.invoke(&request).await {
+        Ok(response) => response,
+        Err(InvocationError::Rpc(error)) if error.code == 303 => {
+            let new_dc_id = error
+                .value
+                .ok_or_else(|| anyhow::anyhow!("Telegram не указал целевой дата-центр"))?
+                as i32;
+            session
+                .set_home_dc_id(new_dc_id)
+                .await
+                .context("не удалось переключить дата-центр Telegram")?;
+            client
+                .invoke(&request)
+                .await
+                .context("Telegram не смог запросить код после переключения дата-центра")?
+        }
+        Err(error) if error.is("FLOOD_WAIT_*") || error.is("PHONE_NUMBER_FLOOD") => {
+            bail!(
+                "Telegram ограничил новые запросы кода: {error}. Не запрашивайте код повторно, дождитесь окончания ограничения"
+            );
+        }
+        Err(error) => {
+            return Err(error).context("Telegram не смог запросить код подтверждения");
+        }
+    };
+
+    match response {
+        SentCodeResponse::Code(code) => Ok(code),
+        SentCodeResponse::Success(_) => {
+            bail!("Telegram сообщил об успешной авторизации без запроса кода")
+        }
+        SentCodeResponse::PaymentRequired(_) => {
+            bail!("Telegram требует оплату за отправку кода; этот способ пока не поддерживается")
+        }
+    }
+}
+
+/// Persists the update cursor after the raw auth.signIn call succeeds.
+async fn persist_login_update_state(
+    client: &Client,
+    session: &PersistedSession,
+) -> anyhow::Result<()> {
+    if let Ok(tl::enums::updates::State::State(state)) =
+        client.invoke(&tl::functions::updates::GetState {}).await
+    {
+        session
+            .set_update_state(UpdateState::All(UpdatesState {
+                pts: state.pts,
+                qts: state.qts,
+                date: state.date,
+                seq: state.seq,
+                channels: Vec::new(),
+            }))
+            .await
+            .context("не удалось сохранить состояние обновлений Telegram")?;
+    }
+
+    Ok(())
+}
+
+/// Completes login with the hash returned by auth.sendCode.
+async fn sign_in_with_code(
+    client: &Client,
+    session: &PersistedSession,
+    phone: &str,
+    phone_code_hash: &str,
+    code: &str,
+    prompt: &mut impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    let request = tl::functions::auth::SignIn {
+        phone_number: phone.to_string(),
+        phone_code_hash: phone_code_hash.to_string(),
+        phone_code: Some(code.to_string()),
+        email_verification: None,
+    };
+
+    match client.invoke(&request).await {
+        Ok(tl::enums::auth::Authorization::Authorization(_)) => {
+            persist_login_update_state(client, session).await
+        }
+        Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => {
+            bail!("этот номер Telegram требует регистрации; maxfetch не создаёт новые аккаунты")
+        }
+        Err(error) if error.is("SESSION_PASSWORD_NEEDED") => {
+            let password: tl::types::account::Password = client
+                .invoke(&tl::functions::account::GetPassword {})
+                .await
+                .context("не удалось получить параметры двухэтапной проверки Telegram")?
+                .into();
+            let password_token = grammers_client::client::PasswordToken::new(password);
+            let password = prompt("Пароль двухэтапной проверки Telegram: ")?
+                .trim()
+                .to_string();
+            if password.is_empty() {
+                bail!("пароль двухэтапной проверки Telegram не может быть пустым");
+            }
+            client
+                .check_password(password_token, password)
+                .await
+                .context("Telegram отклонил пароль двухэтапной проверки")?;
+            Ok(())
+        }
+        Err(error) if error.is("PHONE_CODE_*") => {
+            bail!(
+                "Telegram отклонил код: {error}. Проверьте, что введён код именно от последнего запроса"
+            )
+        }
+        Err(error) => Err(error).context("не удалось войти в Telegram"),
+    }
+}
+
 /// Interactive user authorization. The prompt callback keeps terminal input testable.
 pub async fn login_with<F>(
     api_id: i32,
@@ -688,7 +862,8 @@ where
         bail!("Telegram API ID/API hash имеют неверный формат");
     }
 
-    let connection = open_connection(api_id, open_persisted_session(session_path)?).await?;
+    let session = open_persisted_session(session_path)?;
+    let connection = open_connection(api_id, Arc::clone(&session)).await?;
     if connection
         .client
         .is_authorized()
@@ -698,41 +873,49 @@ where
         return Ok(());
     }
 
-    let phone = prompt("Телефон Telegram в международном формате: ")?;
+    let phone = prompt("Телефон Telegram в международном формате: ")?
+        .trim()
+        .to_string();
     if phone.is_empty() {
         bail!("номер телефона Telegram не может быть пустым");
     }
-    let token = connection
-        .client
-        .request_login_code(&phone, api_hash)
-        .await
-        .context("Telegram не смог отправить код подтверждения")?;
-    let code = prompt("Код подтверждения Telegram: ")?;
+
+    let sent_code =
+        request_login_code_with_details(&connection.client, &session, api_id, api_hash, &phone)
+            .await?;
+
+    println!(
+        "Telegram сообщил способ доставки кода: {}.",
+        describe_code_delivery(&sent_code.r#type)
+    );
+    if let Some(next_type) = sent_code.next_type.as_ref() {
+        println!(
+            "Следующий способ, доступный по ответу Telegram: {}.",
+            describe_next_code_delivery(next_type)
+        );
+    }
+    if let Some(timeout) = sent_code.timeout.filter(|seconds| *seconds > 0) {
+        println!("До возможности запросить следующий способ: {timeout} сек.");
+    }
+    println!(
+        "Это способ, указанный Telegram API, а не подтверждение фактической доставки. Не запрашивайте новые коды подряд."
+    );
+
+    let code = prompt("Код подтверждения Telegram: ")?.trim().to_string();
     if code.is_empty() {
         bail!("код подтверждения Telegram не может быть пустым");
     }
 
-    match connection.client.sign_in(&token, &code).await {
-        Ok(_) => Ok(()),
-        Err(SignInError::PasswordRequired(password_token)) => {
-            let password = prompt("Пароль двухэтапной проверки Telegram: ")?;
-            if password.is_empty() {
-                bail!("пароль двухэтапной проверки Telegram не может быть пустым");
-            }
-            connection
-                .client
-                .check_password(password_token, password)
-                .await
-                .context("Telegram отклонил пароль двухэтапной проверки")?;
-            Ok(())
-        }
-        Err(SignInError::SignUpRequired) => {
-            bail!("этот номер Telegram требует регистрации; maxfetch не создаёт новые аккаунты")
-        }
-        Err(error) => Err(error).context("не удалось войти в Telegram"),
-    }
+    sign_in_with_code(
+        &connection.client,
+        &session,
+        &phone,
+        &sent_code.phone_code_hash,
+        &code,
+        &mut prompt,
+    )
+    .await
 }
-
 async fn get_public_message(
     client: &Client,
     username: &str,
@@ -988,7 +1171,10 @@ fn channel_is_allowed(username: &str, allowed_channels: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PersistedSession, normalize_channel, parse_message_url, parse_source_item_id};
+    use super::{
+        PersistedSession, describe_code_delivery, describe_next_code_delivery, normalize_channel,
+        parse_message_url, parse_source_item_id, tl,
+    };
     use grammers_client::session::Session;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
@@ -1018,6 +1204,21 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "Telegram authorization keys must stay private");
         }
+    }
+
+    #[test]
+    fn describes_telegram_code_delivery_methods() {
+        let sms =
+            tl::enums::auth::SentCodeType::Sms(tl::types::auth::SentCodeTypeSms { length: 5 });
+        assert_eq!(describe_code_delivery(&sms), "по SMS");
+        assert_eq!(
+            describe_next_code_delivery(&tl::enums::auth::CodeType::FragmentSms),
+            "SMS через Fragment"
+        );
+        assert_eq!(
+            describe_next_code_delivery(&tl::enums::auth::CodeType::Call),
+            "телефонный звонок"
+        );
     }
 
     #[test]
