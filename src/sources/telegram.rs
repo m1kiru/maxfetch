@@ -15,7 +15,7 @@ use grammers_client::session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
 use grammers_client::session::{Session, SessionData};
-use grammers_client::{Client, SenderPool, SignInError};
+use grammers_client::{Client, SenderPool};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
@@ -25,6 +25,9 @@ use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::probe::probe;
 use crate::sources::{AuthState, Capabilities, Query, Source};
+
+#[path = "telegram_login.rs"]
+mod telegram_login;
 
 const MAX_SEARCH_RESULTS: usize = 100;
 const MAX_CANDIDATES: usize = 10;
@@ -197,8 +200,7 @@ impl Session for PersistedSession {
         })
     }
 
-    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {
-        Ok(self.lock()?.dc_options.get(&dc_id).cloned())
+    fn dc_option(&self, dc_id: i32) -> Result<Option<DcOption>, Self::Error> {        Ok(self.lock()?.dc_options.get(&dc_id).cloned())
     }
 
     fn set_dc_option(
@@ -397,8 +399,7 @@ impl TelegramSource {
             let Some(username) = channel.username() else {
                 continue;
             };
-            if !self.channel_allowed(username) {
-                continue;
+            if !self.channel_allowed(username) {                continue;
             }
             let Some(document) = message_document(&message) else {
                 continue;
@@ -597,8 +598,7 @@ impl Source for TelegramSource {
                     break;
                 };
                 file.write_all(&chunk)
-                    .await
-                    .with_context(|| format!("ошибка записи {}", part.display()))?;
+                    .await                    .with_context(|| format!("ошибка записи {}", part.display()))?;
                 transferred += chunk.len() as u64;
                 sink.on_progress(transferred, None);
             }
@@ -674,63 +674,17 @@ async fn open_connection(
     })
 }
 
-/// Interactive user authorization. The prompt callback keeps terminal input testable.
+/// Interactive Telegram user authorization with delivery feedback and bounded resends.
 pub async fn login_with<F>(
     api_id: i32,
     api_hash: &str,
     session_path: &Path,
-    mut prompt: F,
+    prompt: F,
 ) -> anyhow::Result<()>
 where
     F: FnMut(&str) -> anyhow::Result<String>,
 {
-    if api_id <= 0 || api_hash.len() != 32 || !api_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Telegram API ID/API hash имеют неверный формат");
-    }
-
-    let connection = open_connection(api_id, open_persisted_session(session_path)?).await?;
-    if connection
-        .client
-        .is_authorized()
-        .await
-        .context("не удалось проверить авторизацию Telegram")?
-    {
-        return Ok(());
-    }
-
-    let phone = prompt("Телефон Telegram в международном формате: ")?;
-    if phone.is_empty() {
-        bail!("номер телефона Telegram не может быть пустым");
-    }
-    let token = connection
-        .client
-        .request_login_code(&phone, api_hash)
-        .await
-        .context("Telegram не смог отправить код подтверждения")?;
-    let code = prompt("Код подтверждения Telegram: ")?;
-    if code.is_empty() {
-        bail!("код подтверждения Telegram не может быть пустым");
-    }
-
-    match connection.client.sign_in(&token, &code).await {
-        Ok(_) => Ok(()),
-        Err(SignInError::PasswordRequired(password_token)) => {
-            let password = prompt("Пароль двухэтапной проверки Telegram: ")?;
-            if password.is_empty() {
-                bail!("пароль двухэтапной проверки Telegram не может быть пустым");
-            }
-            connection
-                .client
-                .check_password(password_token, password)
-                .await
-                .context("Telegram отклонил пароль двухэтапной проверки")?;
-            Ok(())
-        }
-        Err(SignInError::SignUpRequired) => {
-            bail!("этот номер Telegram требует регистрации; maxfetch не создаёт новые аккаунты")
-        }
-        Err(error) => Err(error).context("не удалось войти в Telegram"),
-    }
+    telegram_login::login_with(api_id, api_hash, session_path, prompt).await
 }
 
 async fn get_public_message(
@@ -798,273 +752,3 @@ fn candidate_from_message(
     let quality = quality_from_document(&document, &filename);
 
     Some(Candidate {
-        source: SourceId::Telegram,
-        release,
-        quality,
-        size_bytes: None,
-        locator: Locator::Telegram {
-            channel: username.to_string(),
-            message_id: message.id(),
-            filename,
-        },
-    })
-}
-
-fn release_from_document(
-    message: &grammers_client::message::Message,
-    channel: &Channel,
-    document: &Document,
-) -> Option<Release> {
-    let filename = document_filename(document);
-    if !is_audio_document(document, &filename) {
-        return None;
-    }
-
-    let stem = Path::new(&filename)
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("Unknown Track")
-        .trim()
-        .to_string();
-    let parsed = crate::sources::youtube::split_artist_title(&stem);
-    let title = document
-        .audio_title()
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| parsed.as_ref().map(|(_, title)| title.clone()))
-        .or_else(|| {
-            let caption = message.text().trim();
-            (!caption.is_empty()).then(|| caption.to_string())
-        })
-        .unwrap_or_else(|| stem.clone());
-    let artist = document
-        .performer()
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| parsed.as_ref().map(|(artist, _)| artist.clone()))
-        .unwrap_or_else(|| channel.title().to_string());
-    let username = channel.username()?.to_string();
-
-    Some(Release {
-        title,
-        artist,
-        album: None,
-        track_no: None,
-        duration_sec: None,
-        isrc: None,
-        year: None,
-        source: SourceId::Telegram,
-        source_item_id: format!("{username}:{}", message.id()),
-    })
-}
-
-fn document_filename(document: &Document) -> String {
-    document
-        .name()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or("telegram-audio")
-        .to_string()
-}
-
-fn is_audio_document(document: &Document, filename: &str) -> bool {
-    document.audio_title().is_some()
-        || document.performer().is_some()
-        || document
-            .mime_type()
-            .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("audio/"))
-        || Path::new(filename)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .and_then(Container::from_ext)
-            .is_some()
-}
-
-fn quality_from_document(document: &Document, filename: &str) -> Quality {
-    let by_extension = Path::new(filename)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .and_then(Container::from_ext);
-    let by_mime = document.mime_type().and_then(container_from_mime);
-    let container = by_extension.or(by_mime).unwrap_or(Container::Opus);
-    Quality {
-        lossless: container.is_lossless(),
-        container,
-        bit_depth: None,
-        sample_rate: None,
-        bitrate_kbps: None,
-    }
-}
-
-fn container_from_mime(mime: &str) -> Option<Container> {
-    match mime.to_ascii_lowercase().as_str() {
-        "audio/flac" | "audio/x-flac" => Some(Container::Flac),
-        "audio/mpeg" | "audio/mp3" => Some(Container::Mp3),
-        "audio/mp4" | "audio/x-m4a" => Some(Container::M4aAac),
-        "audio/aiff" | "audio/x-aiff" => Some(Container::Aiff),
-        "audio/wav" | "audio/x-wav" => Some(Container::Wav),
-        "audio/opus" => Some(Container::Opus),
-        _ => None,
-    }
-}
-
-/// Parses public Telegram message URLs, including the mobile-preview /s/ path.
-pub fn parse_message_url(url: &str) -> Option<(String, i32)> {
-    let trimmed = url.trim().split(['?', '#']).next()?.trim_end_matches('/');
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_path = without_scheme
-        .strip_prefix("www.")
-        .unwrap_or(without_scheme);
-    let path = host_path
-        .strip_prefix("t.me/")
-        .or_else(|| host_path.strip_prefix("telegram.me/"))?;
-    let mut parts = path.split('/');
-    let first = parts.next()?;
-    let (channel, id) = if first == "s" {
-        (parts.next()?, parts.next()?)
-    } else {
-        (first, parts.next()?)
-    };
-    if channel.is_empty() || channel == "c" || channel.starts_with('+') {
-        return None;
-    }
-    let message_id = id.parse::<i32>().ok()?;
-    (message_id > 0).then(|| (channel.to_ascii_lowercase(), message_id))
-}
-
-fn parse_source_item_id(value: &str) -> Option<(String, i32)> {
-    let (channel, message_id) = value.rsplit_once(':')?;
-    let message_id = message_id.parse::<i32>().ok()?;
-    if channel.is_empty() || message_id <= 0 {
-        return None;
-    }
-    Some((channel.to_string(), message_id))
-}
-
-/// Normalizes @username, bare usernames and public t.me channel URLs.
-pub fn normalize_channel(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let value = if let Some((channel, _)) = parse_message_url(&format!("{}/1", trimmed)) {
-        channel
-    } else {
-        let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
-        let without_scheme = without_at
-            .strip_prefix("https://")
-            .or_else(|| without_at.strip_prefix("http://"))
-            .unwrap_or(without_at);
-        let host_path = without_scheme
-            .strip_prefix("www.")
-            .unwrap_or(without_scheme);
-        let path = host_path
-            .strip_prefix("t.me/")
-            .or_else(|| host_path.strip_prefix("telegram.me/"))
-            .unwrap_or(host_path);
-        let channel = path
-            .trim_matches('/')
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if channel.is_empty() || channel == "s" || channel == "c" || channel.starts_with('+') {
-            return None;
-        }
-        channel.to_string()
-    };
-    Some(value.to_ascii_lowercase())
-}
-
-fn channel_is_allowed(username: &str, allowed_channels: &[String]) -> bool {
-    allowed_channels.is_empty()
-        || allowed_channels
-            .iter()
-            .filter_map(|channel| normalize_channel(channel))
-            .any(|channel| channel == username.to_ascii_lowercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{PersistedSession, normalize_channel, parse_message_url, parse_source_item_id};
-    use grammers_client::session::Session;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
-
-    #[tokio::test]
-    async fn persistent_session_restores_dc_keys_and_permissions() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("telegram.session");
-        let option = super::DcOption {
-            id: 5,
-            ipv4: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 443),
-            ipv6: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0),
-            auth_key: Some([0x5a; 256]),
-        };
-
-        let session = PersistedSession::open(&path).unwrap();
-        session.set_home_dc_id(5).await.unwrap();
-        session.set_dc_option(&option).await.unwrap();
-        drop(session);
-
-        let restored = PersistedSession::open(&path).unwrap();
-        assert_eq!(restored.home_dc_id().unwrap(), 5);
-        assert_eq!(restored.dc_option(5).unwrap(), Some(option));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "Telegram authorization keys must stay private");
-        }
-    }
-
-    #[test]
-    fn parses_public_message_urls() {
-        assert_eq!(
-            parse_message_url("https://t.me/artist_channel/12345"),
-            Some(("artist_channel".to_string(), 12345))
-        );
-        assert_eq!(
-            parse_message_url("https://t.me/s/artist_channel/12345?single"),
-            Some(("artist_channel".to_string(), 12345))
-        );
-        assert_eq!(
-            parse_message_url("http://telegram.me/artist_channel/7/"),
-            Some(("artist_channel".to_string(), 7))
-        );
-    }
-
-    #[test]
-    fn rejects_private_and_malformed_message_urls() {
-        assert_eq!(parse_message_url("https://t.me/c/123456/77"), None);
-        assert_eq!(parse_message_url("https://t.me/+invitehash"), None);
-        assert_eq!(parse_message_url("https://t.me/channel/not-a-number"), None);
-        assert_eq!(parse_message_url("https://example.com/channel/1"), None);
-    }
-
-    #[test]
-    fn normalizes_configured_channel_names() {
-        assert_eq!(
-            normalize_channel("@Artist_Channel"),
-            Some("artist_channel".into())
-        );
-        assert_eq!(
-            normalize_channel("https://t.me/Artist_Channel"),
-            Some("artist_channel".into())
-        );
-        assert_eq!(normalize_channel(""), None);
-        assert_eq!(normalize_channel("https://t.me/+invite"), None);
-    }
-
-    #[test]
-    fn parses_internal_message_identifiers() {
-        assert_eq!(
-            parse_source_item_id("artist_channel:42"),
-            Some(("artist_channel".into(), 42))
-        );
-        assert_eq!(parse_source_item_id("artist_channel:0"), None);
-        assert_eq!(parse_source_item_id("broken"), None);
-    }
-}
