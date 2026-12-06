@@ -45,10 +45,13 @@ jobs:
           cargo.write_text(text.replace(old, 'version = "0.3.1"', 1))
 
           lock = Path("Cargo.lock")
-          text = lock.read_text()
-          old = 'name = "maxfetch"\\nversion = "0.3.0"'
-          assert text.count(old) == 1, "Cargo.lock maxfetch package anchor mismatch"
-          lock.write_text(text.replace(old, 'name = "maxfetch"\\nversion = "0.3.1"', 1))
+          lines = lock.read_text().splitlines()
+          matches = [i for i, line in enumerate(lines) if line == 'name = "maxfetch"']
+          assert len(matches) == 1, "Cargo.lock maxfetch package anchor mismatch"
+          index = matches[0]
+          assert lines[index + 1] == 'version = "0.3.0"', "Cargo.lock maxfetch version mismatch"
+          lines[index + 1] = 'version = "0.3.1"'
+          lock.write_text("\\n".join(lines) + "\\n")
 
           readme = Path("README.md")
           text = readme.read_text()
