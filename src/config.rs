@@ -326,13 +326,11 @@ pub struct TelegramCredentials {
     pub authorized: bool,
 }
 
-/// The Jamendo developer pair: a public `client_id` and its secret.
+/// The Jamendo developer id.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JamendoCredentials {
     #[serde(default)]
     pub client_id: String,
-    #[serde(default)]
-    pub client_secret: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

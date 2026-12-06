@@ -4,11 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::sources::{AuthState, SourceStatus};
 use crate::tui::App;
-use crate::tui::views::hint_style;
+use crate::tui::views::{hint_style, render_scrollbar};
 
 /// Draws `app.status`; the screen itself loads nothing.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -31,12 +31,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .status
         .iter()
         .zip(rows)
-        .map(|(status, row)| item(status, row))
+        .enumerate()
+        .map(|(index, (status, row))| item(status, row, index == app.sources_selected))
         .collect();
-    frame.render_widget(List::new(items), inner);
+    // No explicit offset: `List` derives the first visible row from `selected`,
+    // so the highlight keeps the lower sources reachable on a short terminal.
+    let mut state = ListState::default().with_selected(Some(
+        app.sources_selected.min(app.status.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(List::new(items), inner, &mut state);
+    render_scrollbar(frame, inner, app.status.len(), state.offset() as u16, 2);
 }
 
-fn item(status: &SourceStatus, headline: String) -> ListItem<'static> {
+fn item(status: &SourceStatus, headline: String, selected: bool) -> ListItem<'static> {
+    // The selected row carries a marker and not only a colour: the row of a
+    // source without credentials already uses the reversed style for itself.
+    let headline = if selected {
+        format!("› {headline}")
+    } else {
+        headline
+    };
     let headline = if emphasises_auth(status) {
         Line::styled(headline, Style::new().add_modifier(Modifier::REVERSED))
     } else {

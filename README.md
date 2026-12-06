@@ -47,13 +47,13 @@ cargo install --path .
   режимом `0600`; если существующий файл доступен более широко, права сужаются
   при старте с предупреждением. Секции: `soulseek`, `bandcamp`, `spotify`,
   `soundcloud`, `qobuz`, `tidal`, `deezer`, `beatport`, `prowlarr`, `telegram`,
-  `jamendo`. Для Jamendo нужен `client_id` из devportal.jamendo.com: `maxfetch auth login jamendo`
-  спрашивает `client_id` и `client_secret` и пишет секцию `[jamendo]`.
-  Для Telegram нужны `api_id` и `api_hash`; используйте `maxfetch auth login telegram`,
-  чтобы создать пользовательскую MTProto-сессию в `telegram.session` (права 0600).
-  YouTube
-  учётной записи не требует. Торренту аккаунт тоже не нужен: только `url` и
-  `api_key` Prowlarr в секции `[prowlarr]`.
+  `jamendo`. Для Jamendo нужен `client_id` из devportal.jamendo.com:
+  `maxfetch auth login jamendo` спрашивает `client_id` и пишет секцию
+  `[jamendo]`. Для Telegram нужны `api_id` и `api_hash`; используйте
+  `maxfetch auth login telegram`, чтобы создать пользовательскую MTProto-сессию
+  в `telegram.session` (права 0600). YouTube и Torrent учётной записи не
+  требуют: для Torrent нужны только `url` и `api_key` Prowlarr в секции
+  `[prowlarr]`.
 - `$XDG_DATA_HOME/maxfetch/state.db` - база SQLite в режиме WAL: треки, релизы,
   журнал загрузок, пометки дублей.
 
@@ -88,18 +88,17 @@ maxfetch config set library <path>
 `--ndjson-progress`, `--no-tui`.
 
 Реестр источников собирает 13 источников: Soulseek, YouTube, Spotify, Bandcamp,
-SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent, Telegram, Archive и Jamendo;
-`search` и `fetch`
-работают, а интерактивный `auth login` есть для источников, которым нужен вход.
-Soulseek и YouTube по-прежнему требуют собственной настройки: учётной записи
-Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torrent зарегистрирован
-всегда, но НЕ входит в `sources.enabled` по умолчанию: включите его в
-`config.toml` или укажите разово `--source torrent`. Archive и Jamendo
+SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent, Telegram, Archive и Jamendo.
+`search` и `fetch` работают, а интерактивный `auth login` есть для источников,
+которым нужен вход. Soulseek и YouTube по-прежнему требуют собственной настройки:
+учётной записи Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torrent
+зарегистрирован всегда, но НЕ входит в `sources.enabled` по умолчанию: включите
+его в `config.toml` или укажите разово `--source torrent`. Archive и Jamendo
 зарегистрированы так же и по умолчанию выключены: `--source archive` или
-`--source jamendo`. Запуск без подкоманды
-открывает интерактивный шелл (`maxfetch::tui`). `--no-tui` отключает шелл: с
-подкомандой команда работает как обычно, а без подкоманды завершается ошибкой с
-подсказкой указать подкоманду или убрать флаг.
+`--source jamendo`. Запуск без подкоманды открывает интерактивный шелл
+(`maxfetch::tui`). `--no-tui` отключает шелл: с подкомандой команда работает как
+обычно, а без подкоманды завершается ошибкой с подсказкой указать подкоманду или
+убрать флаг.
 
 ## Клавиши TUI
 
@@ -111,7 +110,7 @@ Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torr
 - `a` - скачать лучшее, `c` - проверить источники.
 - `e` - правка пути библиотеки, `s` - настройки.
 - `↑` / `↓`, `PageUp` / `PageDown`, `Home` / `End` - навигация по спискам и
-  прокрутка (результаты, кандидаты, загрузки).
+  прокрутка (результаты, кандидаты, загрузки, источники).
 - `Esc` - отмена ввода и возврат из раскрытого релиза.
 - `Backspace` - удаление последнего символа при вводе запроса.
 - `Space` в настройках - переключение выбранного источника.
@@ -147,7 +146,7 @@ Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torr
 | 2 | Qobuz, Spotify (user-auth), Bandcamp (купленное) | Qobuz FLAC 16/44.1 без подписки, пользовательские плейлисты Spotify, lossless с купленных на Bandcamp альбомов | Аккаунт Qobuz, аккаунт Spotify, cookie `identity` от Bandcamp |
 | 3 | Tidal, Deezer, Beatport | Tidal и Deezer без подписки дают lossy и ISRC; Beatport - каталог, ISRC и скачивание купленного | Аккаунты Tidal и Deezer; аккаунт Beatport и владение треками |
 | 4 | Torrent (Prowlarr + librqbit) | Поиск релизов через Prowlarr, скачивание одного аудиофайла из раздачи in-process | Работающий Prowlarr, секция `[prowlarr]` с `url` и `api_key`; включается вручную |
-| 5 | Archive (Internet Archive), Jamendo (CC) | Открытые архивы: живые записи, public domain и CC-аудио, FLAC-оригиналы без учётной записи; Jamendo — CC-каталог с FLAC по `client_id` | Ничего для Archive; `client_id` Jamendo из devportal.jamendo.com; оба включаются вручную |
+| 5 | Archive (Internet Archive), Jamendo (CC) | Открытые архивы: живые записи, public domain и CC-аудио; lossless там, где платформа его держит, иначе lossy; Jamendo: CC-каталог с тем же правилом | Ничего для Archive; `client_id` Jamendo из devportal.jamendo.com; оба включаются вручную |
 
 ## Telegram
 
@@ -170,4 +169,4 @@ Soulseek и `yt-dlp` вместе с `ffmpeg` соответственно. Torr
 
 ## Правовая оговорка
 
-> Скачивание с Qobuz, Tidal и Deezer нарушает их условия использования. Bandcamp и Beatport легальны для уже купленного контента. Soulseek находится в серой зоне. Скачивание через торренты может нарушать правила трекеров и авторское право: ответственность за использование несёт пользователь. Archive и Jamendo легальны: Internet Archive отдаёт общественное достояние и CC-материалы, Jamendo — треки под лицензией Creative Commons, которые автор разрешил отдавать. Соблюдение лицензий (например, указание автора в метаданных) остаётся на пользователе.
+> Скачивание с Qobuz, Tidal и Deezer нарушает их условия использования. Bandcamp и Beatport легальны для уже купленного контента. Soulseek находится в серой зоне. Скачивание через торренты может нарушать правила трекеров и авторское право: ответственность за использование несёт пользователь. Internet Archive публикует материалы под разными лицензиями, включая общественное достояние и CC; Jamendo публикует треки, если автор разрешил загрузку. Соблюдение лицензий (например, указание автора в метаданных) остаётся на пользователе.

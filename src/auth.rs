@@ -168,7 +168,7 @@ pub const BEATPORT_LOGIN_HINT: &str =
 pub const TORRENT_LOGIN_HINT: &str =
     "для torrent укажите [prowlarr] url и api_key в credentials.toml";
 
-/// What a Jamendo login asks for: the developer pair from the Jamendo portal.
+/// What a Jamendo login asks for: the developer id from the Jamendo portal.
 pub const JAMENDO_LOGIN_HINT: &str =
     "нужен client_id Jamendo: это ваш ключ из devportal.jamendo.com";
 
@@ -484,14 +484,10 @@ pub async fn login_with(
         }
         "jamendo" => {
             let client_id = next_line(&mut options.input, JAMENDO_LOGIN_HINT)?;
-            let client_secret = next_line(&mut options.input, JAMENDO_LOGIN_HINT)?;
             if client_id.is_empty() {
                 anyhow::bail!(JAMENDO_LOGIN_HINT);
             }
-            credentials.jamendo = Some(JamendoCredentials {
-                client_id,
-                client_secret,
-            });
+            credentials.jamendo = Some(JamendoCredentials { client_id });
             credentials.save_to(&options.dir)?;
             Ok(())
         }

@@ -294,8 +294,8 @@ pub fn registry(config: &Config, credentials: &Credentials) -> Vec<Box<dyn Sourc
         crate::config::config_dir().join("telegram.session"),
         config.download.timeout_sec,
     )));
-    // The legal sources go last: Archive needs nothing, Jamendo needs a
-    // client id, and both stay quiet until the user enables them.
+    // The openly published sources go last: Archive needs nothing, Jamendo
+    // needs a client id, and both stay quiet until the user enables them.
     sources.push(Box::new(ArchiveSource::new(&config.archive)));
     sources.push(Box::new(JamendoSource::new(
         credentials.jamendo.clone(),
