@@ -1,0 +1,76 @@
+name: Prepare v0.3.1 release
+
+on:
+  push:
+    branches:
+      - release/v0.3.1
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: release/v0.3.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Bump release version
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          cargo = Path("Cargo.toml")
+          text = cargo.read_text()
+          old = 'version = "0.3.0"'
+          assert text.count(old) == 1, "Cargo.toml version anchor mismatch"
+          cargo.write_text(text.replace(old, 'version = "0.3.1"', 1))
+
+          lock = Path("Cargo.lock")
+          text = lock.read_text()
+          old = 'name = "maxfetch"\\nversion = "0.3.0"'
+          assert text.count(old) == 1, "Cargo.lock maxfetch package anchor mismatch"
+          lock.write_text(text.replace(old, 'name = "maxfetch"\\nversion = "0.3.1"', 1))
+
+          readme = Path("README.md")
+          text = readme.read_text()
+          old = "maxfetch-v0.3.0-x86_64-unknown-linux-gnu"
+          assert text.count(old) == 2, "README release archive references mismatch"
+          readme.write_text(text.replace(old, "maxfetch-v0.3.1-x86_64-unknown-linux-gnu"))
+          PY
+
+      - name: Verify release
+        run: |
+          cargo fmt --all -- --check
+          cargo build --locked
+          RUST_TEST_THREADS=1 cargo test --locked
+          cargo clippy --locked --all-targets
+
+      - name: Commit release version and update master
+        run: |
+          set -euo pipefail
+          git rm -f .github/workflows/prepare-v031-release.yml
+          git fetch origin master
+          git reset --soft origin/master
+          git config user.name "m1kiru"
+          git config user.email "m1kiru@github.com"
+          GIT_AUTHOR_NAME="m1kiru" GIT_AUTHOR_EMAIL="m1kiru@github.com" GIT_COMMITTER_NAME="m1kiru" GIT_COMMITTER_EMAIL="m1kiru@github.com" git commit -m "chore: release v0.3.1"
+          git push origin HEAD:master HEAD:release/v0.3.1
