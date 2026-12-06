@@ -99,7 +99,7 @@ impl Screen {
             Screen::Downloads => {
                 "↑↓ выбор · PgUp/PgDn страница · Home/End край · Tab экраны · q выход"
             }
-            Screen::Sources => "c проверить · Tab экраны · ? справка · q выход",
+            Screen::Sources => "↑↓ выбор · c проверить · Tab экраны · ? справка · q выход",
             Screen::Settings => {
                 "↑↓ выбор · Space источник · e путь · Tab выйти и сохранить · q выход"
             }
@@ -291,6 +291,8 @@ pub struct App {
     pub downloads_scroll: ScrollState,
     /// Highlighted Downloads row; `None` until the list has an item to show.
     pub downloads_selected: Option<usize>,
+    /// Highlighted Sources row; the list is taller than a short terminal.
+    pub sources_selected: usize,
     pub should_quit: bool,
     pub(crate) marked: BTreeSet<usize>,
     pub(crate) pending: Vec<Action>,
@@ -341,6 +343,7 @@ impl App {
             results_scroll: ScrollState::new(),
             downloads_scroll: ScrollState::new(),
             downloads_selected: None,
+            sources_selected: 0,
             should_quit: false,
             marked: BTreeSet::new(),
             pending: Vec::new(),
@@ -602,11 +605,30 @@ impl App {
                 }
                 _ => {}
             },
-            Screen::Sources => {
-                if key.code == KeyCode::Char('c') {
+            Screen::Sources => match key.code {
+                KeyCode::Up => self.scroll_sources(-1),
+                KeyCode::Down => self.scroll_sources(1),
+                KeyCode::PageUp => {
+                    let step = self.source_page_step();
+                    self.scroll_sources(-step);
+                }
+                KeyCode::PageDown => {
+                    let step = self.source_page_step();
+                    self.scroll_sources(step);
+                }
+                KeyCode::Home => {
+                    let len = self.status.len() as isize;
+                    self.scroll_sources(-len);
+                }
+                KeyCode::End => {
+                    let len = self.status.len() as isize;
+                    self.scroll_sources(len);
+                }
+                KeyCode::Char('c') => {
                     self.pending.push(Action::CheckSources);
                 }
-            }
+                _ => {}
+            },
             Screen::Settings => match key.code {
                 KeyCode::Char('e') => {
                     self.query = self.config.library.path.display().to_string();
@@ -887,6 +909,35 @@ impl App {
         }
     }
 
+    /// `Up`/`Down` on the Sources screen: move the highlight over the sources.
+    ///
+    /// The list of sources is taller than a short terminal, so the highlight is
+    /// what keeps the lower sources reachable.
+    pub fn scroll_sources(&mut self, delta: isize) {
+        let len = self.status.len();
+        if len == 0 {
+            self.sources_selected = 0;
+            return;
+        }
+        let current = self.sources_selected;
+        let next = if delta.is_negative() {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta as usize)
+        };
+        self.sources_selected = next.min(len - 1);
+    }
+
+    /// Sources per `PageUp`/`PageDown`: a source row takes two lines.
+    ///
+    /// The viewport is the height the event loop measured for the body.
+    fn source_page_step(&self) -> isize {
+        match self.results_scroll.viewport {
+            viewport if viewport > 2 => (viewport / 2) as isize,
+            _ => 5,
+        }
+    }
+
     /// Moves the Settings selection over the source toggles.
     fn move_settings_selection(&mut self, delta: isize) {
         let len = source_names(&self.config).len();
@@ -1051,6 +1102,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("Space — отметить релиз, d — скачать отмеченное"),
         Line::from("a — скачать лучшее, c — проверить источники"),
         Line::from("e — правка пути библиотеки, s — настройки"),
+        Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
         Line::from("? — эта справка, q — выход"),
     ];
     frame.render_widget(Clear, card);

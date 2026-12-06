@@ -260,6 +260,40 @@ fn sources_screen_shows_the_russian_auth_state() {
 }
 
 #[test]
+fn the_sources_screen_scrolls_to_the_last_source() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Sources;
+    app.status = SourceId::ALL
+        .iter()
+        .map(|id| SourceStatus {
+            id: *id,
+            capabilities: Capabilities {
+                audio: true,
+                metadata_only: false,
+                lossless: true,
+                needs_auth: false,
+            },
+            auth: AuthState::NotNeeded,
+            detail: None,
+        })
+        .collect();
+
+    let before = draw_text(&app, 80, 24);
+    assert!(
+        !before.contains("jamendo"),
+        "the last source must not fit the short screen, buffer was: {before:?}"
+    );
+
+    app.on_key(key(KeyCode::End)).unwrap();
+
+    let after = draw_text(&app, 80, 24);
+    assert!(
+        after.contains("jamendo"),
+        "the last source must be reachable by scrolling, buffer was: {after:?}"
+    );
+}
+
+#[test]
 fn set_library_path_rejects_an_empty_path() {
     let mut app = App::new(Config::default());
     let before = app.config.library.path.clone();
