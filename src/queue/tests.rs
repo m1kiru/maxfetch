@@ -91,3 +91,34 @@ fn closing_the_session_fences_off_late_transfer_results() {
     let result: Result<()> = transfer.write(|| panic!("late write"));
     assert!(result.is_err());
 }
+
+#[test]
+fn pausing_preserves_the_retry_budget_deadline_and_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut config = Config::default();
+    config.library.path = dir.path().into();
+    let db = Db::open(&path).unwrap();
+    let id = enqueue(&db, dir.path(), [(&release(), QualityPolicy::Ask)]).unwrap()[0];
+    let ticket = begin(&db, id).unwrap();
+    let schedule = Schedule {
+        retries: 2,
+        retry_at: 123456789,
+        priority: 10,
+        approved: true,
+    };
+    schedule.save(&db, id, "pending", None).unwrap();
+    set_paused(&db, true).unwrap();
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    assert!(paused(&db).unwrap());
+    assert!(begin(&db, id).is_err());
+    assert_eq!(restore(&db, &config).unwrap()[0].schedule, schedule);
+    set_paused(&db, false).unwrap();
+    schedule.save(&db, id, "cancelled", None).unwrap();
+    assert!(ticket.fail(&db, false).is_err());
+    assert!(schedule.save(&db, id, "pending", None).is_err());
+    assert_eq!(restore(&db, &config).unwrap()[0].state, "cancelled");
+    config.download.max_concurrency = 0;
+    assert!(restore(&db, &config).is_err());
+}

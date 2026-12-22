@@ -1,5 +1,4 @@
-//! Downloads screen: one row per download plus a progress gauge for the first
-//! visible one.
+//! Two lines per track, with a gauge for the selected row.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -9,11 +8,19 @@ use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
 
 use crate::sources::soulseek::PeerCandidate;
 use crate::tui::views::{hint_style, human_size, human_speed, render_scrollbar};
-use crate::tui::{App, CANCELLED, DownloadItem};
+use crate::tui::{App, DownloadItem, DownloadRow, worker};
 
 /// Draws the download queue.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::bordered().title(format!("Загрузки ({})", app.downloads.len()));
+    let count = app.downloads.len();
+    let active = app.downloads.iter().filter(|item| matches!(item.state.as_str(), "подбор" | "загрузка" | "проверка")).count();
+    let limit = app.config.download.max_concurrency;
+    let title = if app.queue_paused {
+        format!("Загрузки ({count}) · пауза · P продолжить")
+    } else {
+        format!("Загрузки ({count}) · занято {active}/{limit}")
+    };
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -26,8 +33,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let height = if inner.height < 10 { 0 } else { 1 };
     let [gauge_area, list_area] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(inner);
+        Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(inner);
 
     // The gauge tracks the highlighted row, not a separate offset.
     let selected = app
@@ -42,10 +50,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         gauge_area,
     );
 
+    let mut rows = app.download_rows.iter().peekable();
     let items: Vec<ListItem> = app
         .downloads
         .iter()
-        .map(|item| ListItem::new(vec![headline(item), details(item)]))
+        .enumerate()
+        .map(|(index, item)| {
+            let row = rows.next_if(|r| r.index == index);
+            let main = headline(item, row, usize::from(list_area.width.saturating_sub(1)));
+            ListItem::new(vec![main, details(item, row)])
+        })
         .collect();
     let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     let mut state = ListState::default().with_selected(Some(selected));
@@ -75,34 +89,45 @@ pub fn transfer_line(peer: &PeerCandidate, title: &str) -> String {
     }
 }
 
-fn headline(item: &DownloadItem) -> Line<'static> {
-    Line::from(format!(
-        "{} · {} · {}",
-        item.title,
-        item.source.as_str(),
-        item.state
-    ))
+fn headline(item: &DownloadItem, row: Option<&DownloadRow>, width: usize) -> Line<'static> {
+    let mut status = item.state.clone();
+    if let Some(row) = row && !row.done {
+        if row.schedule.retry_at > 0 && status == "повтор" {
+            let left = (row.schedule.retry_at - worker::now_ms()).max(0);
+            status = format!("повтор {} через {} с", row.schedule.retries, (left + 999) / 1000);
+        } else if row.schedule.priority > 0 && status == "ожидание" {
+            status = "приоритет".into();
+        }
+    }
+    let source = item.source.as_str();
+    let label = if width < 50 {
+        format!("{status} · {}", item.title)
+    } else {
+        format!("{status} · {source} · {}", item.title)
+    };
+    Line::from(super::truncate(&label, width))
 }
 
-fn details(item: &DownloadItem) -> Line<'static> {
+fn details(item: &DownloadItem, row: Option<&DownloadRow>) -> Line<'static> {
     let mut parts: Vec<String> = Vec::new();
-    parts.push(match item.total {
-        Some(total) if total > 0 => {
-            format!("{} из {}", human_size(item.transferred), human_size(total))
-        }
-        // An unknown size is never rendered as a zero fraction.
-        _ => human_size(item.transferred),
-    });
+    if matches!(item.state.as_str(), "загрузка" | "проверка") {
+        parts.push(progress_label(item));
+    } else if item.state == "готово" && item.transferred > 0 {
+        parts.push(human_size(item.transferred));
+    }
     if let Some(speed) = item.speed.filter(|speed| *speed > 0) {
         parts.push(human_speed(speed));
     }
     if let Some(eta) = eta_secs(item) {
         parts.push(format!("~{eta} с"));
     }
+    if let Some(row) = row && row.attempt > 0 && !row.done {
+        parts.push(format!("попытка {}", row.attempt));
+    }
     if let Some(detail) = &item.detail {
         parts.push(detail.clone());
     }
-    Line::styled(format!("    {}", parts.join(" · ")), hint_style())
+    Line::from(format!("  {}", parts.join(" · ")))
 }
 
 /// Seconds left at the current speed, when both size and speed are known.
@@ -131,7 +156,7 @@ fn progress_ratio(item: &DownloadItem) -> f64 {
 /// outcome instead of a fraction, because the final file size is not the
 /// transferred size.
 fn progress_label(item: &DownloadItem) -> String {
-    if is_terminal(item) {
+    if !matches!(item.state.as_str(), "загрузка" | "проверка") {
         return item.state.clone();
     }
     match item.total {
@@ -147,12 +172,4 @@ fn progress_label(item: &DownloadItem) -> String {
         ),
         _ => format!("… · {}", human_size(item.transferred)),
     }
-}
-
-/// True once the row reached a terminal outcome and no transfer is running.
-fn is_terminal(item: &DownloadItem) -> bool {
-    matches!(
-        item.state.as_str(),
-        "готово" | "не добыто" | "ошибка" | "конфликт" | "пауза" | CANCELLED
-    )
 }

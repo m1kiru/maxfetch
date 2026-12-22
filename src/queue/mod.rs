@@ -51,7 +51,65 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Schedule {
+    pub priority: i64,
+    pub retries: u32,
+    /// Unix milliseconds. A zero deadline means ready now.
+    pub retry_at: i64,
+    pub approved: bool,
+}
+
+pub(crate) fn paused(db: &Db) -> Result<bool> {
+    Ok(db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'queue.paused' AND value = '1')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn set_paused(db: &Db, paused: bool) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('queue.paused', ?1)",
+        [if paused { "1" } else { "0" }],
+    )?;
+    if paused {
+        tx.execute(
+            "UPDATE download_queue SET state = 'pending' WHERE state = 'running'",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+impl Schedule {
+    /// Publication and cancellation compete for the running row. Once an
+    /// intent exists, only publication recovery may decide its outcome.
+    pub fn save(&self, db: &Db, id: i64, state: &str, reason: Option<&str>) -> Result<()> {
+        let changed = db.conn().execute(
+            "UPDATE download_queue SET state = ?2, priority = ?3, retries = ?4,
+             retry_at = ?5, approved = ?6, reason = ?7
+             WHERE id = ?1 AND state IN ('pending','running','paused','waiting','failed','skipped')",
+            params![
+                id,
+                state,
+                self.priority,
+                self.retries,
+                self.retry_at,
+                self.approved,
+                reason,
+            ],
+        )?;
+        ensure!(changed == 1, "сохранение файла уже началось");
+        Ok(())
+    }
+}
+
 pub(crate) struct Job {
+    pub schedule: Schedule,
+    pub available: bool,
     pub id: i64,
     pub release: Release,
     pub policy: QualityPolicy,
@@ -132,7 +190,9 @@ pub(crate) struct Ticket {
 pub(crate) fn begin(db: &Db, id: i64) -> Result<Ticket> {
     let run = db.conn().query_row(
         "UPDATE download_queue SET state = 'running', run = run + 1, reason = NULL
-         WHERE id = ?1 AND state = 'pending' RETURNING run",
+         WHERE id = ?1 AND state = 'pending'
+         AND NOT EXISTS(SELECT 1 FROM settings WHERE key = 'queue.paused' AND value = '1')
+         RETURNING run",
         [id],
         |row| row.get(0),
     )?;
@@ -169,6 +229,10 @@ impl Ticket {
 }
 
 pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
+    ensure!(
+        config.download.max_concurrency > 0,
+        "download.max_concurrency должен быть больше нуля"
+    );
     let root = fs::canonicalize(&config.library.path).ok();
     // A pending publication must be reconciled before the network queue is built.
     if let Some(root) = &root {
@@ -176,12 +240,12 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
     }
     db.conn().execute(
         "UPDATE download_queue SET state = 'pending', reason = 'передача начнётся заново'
-         WHERE state = 'running'",
+         WHERE state IN ('running','waiting')",
         [],
     )?;
     let mut stmt = db.conn().prepare(
         "SELECT q.id, q.release, q.library, q.policy, q.state, q.reason,
-                t.path, t.source_id, t.size_bytes
+                t.path, t.source_id, t.size_bytes, q.priority, q.retries, q.retry_at, q.approved
          FROM download_queue q LEFT JOIN tracks t ON q.track_id = t.id
          WHERE q.state IN ('pending','paused','publishing','conflict') OR q.id IN (
             SELECT id FROM download_queue ORDER BY id DESC LIMIT 100
@@ -200,13 +264,13 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
         };
         let mut state: String = row.get(4)?;
         let mut detail = row.get(5)?;
+        let available = root.as_deref() == Some(Path::new(&library));
         if state == "completed" {
             detail = row.get(6)?;
             if let Some(source) = row.get::<_, Option<String>>(7)? {
                 release.source = SourceId::from_str(&source).unwrap_or(release.source);
             }
-        } else if matches!(state.as_str(), "pending" | "publishing")
-            && root.as_deref() != Some(Path::new(&library))
+        } else if matches!(state.as_str(), "pending" | "paused" | "publishing") && !available
         {
             state = "paused".into();
             detail = Some(format!("нужна исходная библиотека: {library}"));
@@ -215,6 +279,13 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
         }
         let size: Option<i64> = row.get(8)?;
         jobs.push(Job {
+            schedule: Schedule {
+                priority: row.get(9)?,
+                retries: row.get(10)?,
+                retry_at: row.get(11)?,
+                approved: row.get(12)?,
+            },
+            available,
             id: row.get(0)?,
             release,
             policy,

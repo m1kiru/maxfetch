@@ -5,12 +5,13 @@
 //! needs the pipeline is expressed as an [`Action`] and performed by the
 //! [`run`] event loop, which dispatches to an isolated pipeline worker.
 
+mod queue_ui;
 mod views;
 mod worker;
 
 pub use views::downloads::transfer_line;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use crate::matching::{GroupKind, ReleaseGroup};
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::DownloadResult;
 use crate::sources::{AuthState, Query, SourceStatus, spotify};
-use worker::{DownloadLive, DownloadRequest, JobId, Phase, Work, WorkerEvent, WorkerHandle};
+use worker::{DownloadLive, DownloadRequest, JobId, Operation, Phase, Stage, Work, WorkerEvent, WorkerHandle};
 
 /// How many log lines the in-memory journal keeps.
 const LOG_LIMIT: usize = 500;
@@ -97,7 +98,7 @@ impl Screen {
                 "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
             }
             Screen::Downloads => {
-                "↑↓ выбор · PgUp/PgDn страница · Home/End край · Tab экраны · q выход"
+                "↑↓ трек · p пауза · P все · ! первым · x отмена · r повтор · ? помощь · q выход"
             }
             Screen::Sources => "↑↓ выбор · c проверить · Tab экраны · ? справка · q выход",
             Screen::Settings => {
@@ -200,6 +201,7 @@ pub(crate) enum Action {
         index: usize,
         candidates: Vec<Candidate>,
     },
+    Manage(Operation),
     SaveConfig,
 }
 
@@ -221,6 +223,11 @@ pub enum EnterPlan {
 /// Where a Downloads row came from: which job owns it and which item it maps to.
 #[derive(Clone, Debug)]
 struct DownloadRow {
+    primary: crate::model::Release,
+    policy: QualityPolicy,
+    library: PathBuf,
+    stage: Stage,
+    schedule: crate::queue::Schedule,
     job: JobId,
     row: u64,
     index: usize,
@@ -314,8 +321,8 @@ pub struct App {
     /// the footer counter reads it.
     expand_found: Option<usize>,
     results_generation: JobId,
-    download_job: Option<JobId>,
-    lossy_prompt: Option<worker::LossyPrompt>,
+    queue_paused: bool,
+    prompts: VecDeque<worker::LossyPrompt>,
     download_rows: Vec<DownloadRow>,
     sources_job: Option<JobId>,
     activity: String,
@@ -359,8 +366,8 @@ impl App {
             container_job: None,
             expand_found: None,
             results_generation: 0,
-            download_job: None,
-            lossy_prompt: None,
+            queue_paused: false,
+            prompts: VecDeque::new(),
             download_rows: Vec::new(),
             sources_job: None,
             activity: String::new(),
@@ -443,7 +450,7 @@ impl App {
             return Ok(());
         }
 
-        if let Some(prompt) = &self.lossy_prompt {
+        if let Some(prompt) = self.prompts.front() {
             let allow = match key.code {
                 KeyCode::Char('y' | 'Y' | 'д' | 'Д') => true,
                 KeyCode::Char('n' | 'N' | 'н' | 'Н') | KeyCode::Esc | KeyCode::Enter => false,
@@ -453,8 +460,9 @@ impl App {
                 }
                 _ => return Ok(()),
             };
-            let _ = prompt.reply.try_send(allow);
-            self.lossy_prompt = None;
+            self.pending.push(Action::Manage(Operation::Answer(
+                prompt.row, prompt.generation, allow,
+            )));
             return Ok(());
         }
 
@@ -606,6 +614,7 @@ impl App {
                 _ => {}
             },
             Screen::Downloads => match key.code {
+                KeyCode::Char(c) => self.queue_key(c),
                 KeyCode::Up => self.scroll_downloads(-1),
                 KeyCode::Down => self.scroll_downloads(1),
                 KeyCode::PageUp => {
@@ -1112,7 +1121,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.help {
         render_help(frame, area);
     }
-    if let Some(prompt) = &app.lossy_prompt {
+    if let Some(prompt) = app.prompts.front() {
         let width = area.width.min(76);
         let height = area.height.min(6);
         let card = Rect {
@@ -1156,6 +1165,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("a — скачать лучшее, c — проверить источники"),
         Line::from("e — правка пути библиотеки, s — настройки"),
         Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
+        Line::from("Загрузки: p пауза/пуск, P вся очередь"),
+        Line::from("! первым в очереди, x отмена, r повтор"),
         Line::from("? — эта справка, q — выход"),
     ];
     frame.render_widget(Clear, card);
@@ -1199,7 +1210,7 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
     let mut pending = Vec::new();
     for saved in jobs {
         let source = saved.release.source;
-        if saved.state == "pending" {
+        if saved.available && matches!(saved.state.as_str(), "pending" | "paused" | "failed" | "skipped") {
             let group = ReleaseGroup {
                 primary: saved.release,
                 members: Vec::new(),
@@ -1207,8 +1218,28 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
                 kind: GroupKind::Release,
             };
             let (row, title, source) = stage_row(app, job, &group);
-            app.downloads[row as usize].detail = saved.detail;
+            let stage = match saved.state.as_str() {
+                "paused" => Stage::Paused,
+                "failed" | "skipped" => Stage::Failed,
+                _ => Stage::Pending,
+            };
+            let entry = app.download_rows.last_mut().unwrap();
+            entry.policy = saved.policy;
+            entry.stage = stage;
+            entry.schedule = saved.schedule;
+            entry.done = stage == Stage::Failed;
+            let item = &mut app.downloads[row as usize];
+            item.detail = saved.detail;
+            item.state = match saved.state.as_str() {
+                "paused" => "пауза",
+                "skipped" if item.detail.as_deref() == Some("отказ от lossy") => "пропущено",
+                "skipped" => "не добыто",
+                "failed" => "ошибка",
+                _ => "ожидание",
+            }.into();
             pending.push(DownloadRequest {
+                schedule: saved.schedule,
+                stage,
                 queue_id: Some(saved.id),
                 restored: true,
                 policy: saved.policy,
@@ -1222,6 +1253,7 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
         }
         let state = match saved.state.as_str() {
             "completed" => "готово",
+            "cancelled" => CANCELLED,
             "skipped" => "не добыто",
             "paused" => "пауза",
             "conflict" => "конфликт",
@@ -1237,10 +1269,9 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
             detail: saved.detail,
         });
     }
-    if let Some(first) = pending.first() {
+    if let Some(first) = pending.iter().find(|r| r.stage == Stage::Pending).or_else(|| pending.first()) {
         app.downloads_selected = Some(first.row as usize);
         app.downloads_scroll.offset = first.row as usize;
-        app.download_job = Some(job);
         app.log_line(
             "загрузка",
             format!("восстановлено заданий: {}", pending.len()),
@@ -1285,9 +1316,9 @@ fn step(app: &mut App, worker: &WorkerHandle, event: UiEvent) -> Result<()> {
         UiEvent::Worker(Some(event)) => app.apply_worker_event(event),
         UiEvent::Worker(None) => app.worker_failed("исполнитель отключился".into()),
     }
-    // Live transfer state rides a single-slot channel rather than the event
-    // queue, so it is drained on every step and never delays a terminal event.
-    app.apply_live(*worker.live.borrow());
+    for snapshot in worker.live.borrow().values() {
+        app.apply_live(Some(*snapshot));
+    }
     if !app.should_quit {
         for action in std::mem::take(&mut app.pending) {
             apply_action(app, worker, action);
@@ -1325,7 +1356,7 @@ async fn event_loop(
                 },
             ) => event,
             // A fresh transfer snapshot wakes the loop without a terminal event.
-            _ = live.changed() => {
+            Ok(()) = live.changed(), if connected => {
                 // Mark the change seen on this receiver, or `changed()` would
                 // resolve again forever; `step` reads the value itself.
                 let _ = live.borrow_and_update();
@@ -1386,10 +1417,6 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
         Action::DownloadBest if app.screen == Screen::Results => {
             // The intent was armed in `on_key`; the Expand it starts is consumed
             // by the download. Any bail-out here disarms it again.
-            if app.download_job.is_some() {
-                app.pending_download = None;
-                return;
-            }
             // A container has no single "best" track: never arm a download for
             // it, whatever key got here.
             match app.enter_plan() {
@@ -1415,9 +1442,6 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             work
         }
         Action::DownloadMarked | Action::DownloadBest => {
-            if app.download_job.is_some() {
-                return;
-            }
             let candidates_screen = app.screen == Screen::Candidates;
             let indices = if candidates_screen {
                 app.expanded.into_iter().collect::<Vec<_>>()
@@ -1427,7 +1451,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 app.marked.iter().copied().collect()
             };
             let mut requests = Vec::new();
-            let mut seen = std::collections::HashMap::new();
+            let mut duplicate = false;
             let mut saw_container = false;
             for index in indices {
                 let Some(group) = app.groups.get(index).cloned() else {
@@ -1440,22 +1464,15 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                     saw_container = true;
                     continue;
                 }
-                let release = &group.primary;
-                if !release.source_item_id.is_empty() || release.isrc.is_some() {
-                    let key = (
-                        release.source,
-                        release.source_item_id.clone(),
-                        release.isrc.clone(),
-                    );
-                    let versions: &mut Vec<_> = seen.entry(key).or_default();
-                    if versions.contains(release) {
-                        continue;
-                    }
-                    versions.push(release.clone());
+                if app.select_duplicate(&group) {
+                    duplicate = true;
+                    continue;
                 }
                 let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
-                    queue_id: None,
+                    schedule: crate::queue::Schedule::default(),
+                stage: Stage::Pending,
+                queue_id: None,
                     restored: false,
                     policy: app.config.download.quality_policy,
                     row,
@@ -1466,6 +1483,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 });
             }
             if requests.is_empty() {
+                if duplicate { return; }
                 if saw_container {
                     app.log_line(
                         "заметка",
@@ -1476,20 +1494,20 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 }
                 return;
             }
-            app.download_job = Some(id);
             Some(Work::Downloads(requests, app.config.library.path.clone()))
         }
         Action::DownloadRanked { index, candidates } => {
             app.pending_download = None;
-            if app.download_job.is_some() {
-                return;
-            }
             let Some(group) = app.groups.get(index).cloned() else {
                 return;
             };
+            if app.select_duplicate(&group) {
+                return;
+            }
             let (row, title, source) = stage_row(app, id, &group);
-            app.download_job = Some(id);
             let request = DownloadRequest {
+                schedule: crate::queue::Schedule::default(),
+                stage: Stage::Pending,
                 queue_id: None,
                 restored: false,
                 policy: app.config.download.quality_policy,
@@ -1511,6 +1529,16 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             }
             app.sources_job = Some(id);
             Some(Work::CheckSources)
+        }
+        Action::Manage(op) => {
+            match worker.manage(op) {
+                Ok(()) if matches!(op, Operation::Answer(..)) => {
+                    app.prompts.pop_front();
+                }
+                Ok(()) => {}
+                Err(error) => app.apply_worker_event(WorkerEvent::Notice(error.to_string())),
+            }
+            return;
         }
         Action::SaveConfig => {
             match app.config.save_to(&config::config_dir()) {
@@ -1595,6 +1623,11 @@ fn stage_row(app: &mut App, job: JobId, group: &ReleaseGroup) -> (u64, String, S
         detail: None,
     });
     app.download_rows.push(DownloadRow {
+        primary: group.primary.clone(),
+        library: app.config.library.path.clone(),
+        policy: app.config.download.quality_policy,
+        stage: Stage::Pending,
+        schedule: crate::queue::Schedule::default(),
         job,
         row,
         index: row as usize,
@@ -1628,7 +1661,9 @@ impl App {
             };
             phases.push(label.to_string());
         }
-        if self.download_job.is_some() {
+        if self.queue_paused {
+            phases.push("очередь на паузе".to_string());
+        } else if self.active_download().is_some() {
             phases.push("загрузка…".to_string());
         }
         if self.sources_job.is_some() {
@@ -1725,7 +1760,7 @@ impl App {
     /// Applies the latest transfer snapshot; stale attempts change nothing.
     fn apply_live(&mut self, snapshot: Option<DownloadLive>) {
         let Some(live) = snapshot else { return };
-        if self.should_quit || self.download_job != Some(live.job) {
+        if self.should_quit || self.queue_paused {
             return;
         }
         let Some(row) = self
@@ -1735,7 +1770,7 @@ impl App {
         else {
             return;
         };
-        if row.done {
+        if row.done || matches!(row.stage, Stage::Paused | Stage::Waiting) {
             return;
         }
         // A late snapshot of a superseded attempt belongs to a transfer that was
@@ -1744,7 +1779,9 @@ impl App {
             return;
         }
         row.attempt = live.attempt;
+        row.stage = Stage::Running;
         let item = &mut self.downloads[row.index];
+        item.detail = None;
         item.source = live.source;
         item.transferred = live.transferred;
         item.total = live.total;
@@ -1778,9 +1815,7 @@ impl App {
             self.sources_job = None;
             matched = true;
         }
-        if self.download_job == Some(id) {
-            self.download_job = None;
-            self.lossy_prompt = None;
+        if self.download_rows.iter().any(|r| r.job == id) {
             matched = true;
             let state = match &terminal {
                 Terminal::Cancelled => CANCELLED,
@@ -1841,11 +1876,15 @@ impl App {
 
     fn worker_failed(&mut self, error: String) {
         self.pending_download = None;
+        self.prompts.clear();
+        let downloads: BTreeSet<_> = self.download_rows.iter().filter(|r| !r.done).map(|r| r.job).collect();
+        for id in downloads {
+            self.finish_job(id, Terminal::Failed(error.clone()));
+        }
         let jobs = [
             self.search_job,
             self.expand_job.as_ref().map(|job| job.0),
             self.container_job.as_ref().map(|job| job.0),
-            self.download_job,
             self.sources_job,
         ];
         for id in jobs.into_iter().flatten() {
@@ -1864,7 +1903,7 @@ impl App {
         source: SourceId,
         result: std::result::Result<DownloadResult, String>,
     ) {
-        if self.should_quit || self.download_job != Some(job) {
+        if self.should_quit {
             return;
         }
         let Some(entry) = self
@@ -1918,6 +1957,7 @@ impl App {
             item.state,
             item.detail.as_deref().unwrap_or("")
         );
+        self.note = message.clone();
         self.log_line("загрузка", message);
         self.refresh_activity();
     }
@@ -2041,8 +2081,23 @@ impl App {
                     }
                 }
             }
-            WorkerEvent::ConfirmLossy(job, prompt) if self.download_job == Some(job) => {
-                self.lossy_prompt = Some(prompt);
+            WorkerEvent::Queue(job, row, stage, schedule) => {
+                self.queue_status(job, row, stage, schedule);
+            }
+            WorkerEvent::Paused(paused) => {
+                self.queue_paused = paused;
+                self.refresh_activity();
+            }
+            WorkerEvent::Notice(message) => {
+                self.log_line("очередь", message.clone());
+                self.activity = message;
+            }
+            WorkerEvent::Last(snapshot) => self.apply_live(Some(snapshot)),
+            WorkerEvent::ConfirmLossy(job, prompt) => {
+                if let Some(entry) = self.download_rows.iter().find(|entry| entry.job == job && entry.row == prompt.row && !entry.done) {
+                    self.queue_status(job, prompt.row, Stage::Waiting, entry.schedule);
+                    self.prompts.push_back(prompt);
+                }
             }
             WorkerEvent::Download {
                 job,
@@ -2476,7 +2531,7 @@ mod tests {
             while app.search_job.is_some()
                 || app.expand_job.is_some()
                 || app.container_job.is_some()
-                || app.download_job.is_some()
+                || app.active_download().is_some()
                 || app.sources_job.is_some()
             {
                 let event = worker.events.recv().await;
@@ -2666,10 +2721,10 @@ mod tests {
         app.groups = vec![group("snapshot")];
         apply_action(&mut app, &worker, Action::DownloadBest);
         entered.notified().await;
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
         apply_action(&mut app, &worker, Action::DownloadMarked);
         assert_eq!(app.downloads.len(), 1);
-        assert_eq!(app.download_job, Some(job));
+        assert_eq!(app.active_download(), Some(job));
         app.groups.clear();
         step(
             &mut app,
@@ -2714,18 +2769,18 @@ mod tests {
     #[test]
     fn quitting_during_confirmation_does_not_decline_the_download() {
         let mut app = App::new(Config::default());
-        let (reply, mut rx) = tokio::sync::mpsc::channel(1);
-        app.lossy_prompt = Some(worker::LossyPrompt {
+        app.prompts.push_back(worker::LossyPrompt {
             track: "Track".into(),
             reason: "lossless недоступен".into(),
             offer: "mp3".into(),
-            reply,
+            row: 0,
+            generation: 1,
         });
         app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
         assert!(app.should_quit);
-        assert!(rx.try_recv().is_err());
-        assert!(app.lossy_prompt.is_some());
+        assert!(app.pending.is_empty());
+        assert_eq!(app.prompts.len(), 1);
     }
 
     /// `a` must hand the whole ranked list to the pipeline so a failed first
@@ -2753,7 +2808,7 @@ mod tests {
 
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !render_text(&app).contains("Разрешить lossy") {
-                    assert!(app.download_job.is_some(), "expected a question");
+                    assert!(app.active_download().is_some(), "expected a question");
                     let event = worker.events.recv().await;
                     step(&mut app, &worker, UiEvent::Worker(event)).unwrap();
                 }
@@ -2862,7 +2917,7 @@ mod tests {
             "Expand, not a download, is in flight"
         );
         assert!(
-            app.download_job.is_none(),
+            app.active_download().is_none(),
             "no download before Expand answers"
         );
         assert_eq!(
@@ -3014,7 +3069,7 @@ mod tests {
         app.screen = Screen::Downloads;
         app.groups = vec![group("Get Lucky")];
         apply_action(&mut app, &worker, Action::DownloadBest);
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
 
         app.apply_worker_event(WorkerEvent::Download {
             job,
@@ -3076,7 +3131,7 @@ mod tests {
         app.screen = Screen::Downloads;
         app.groups = vec![group("Get Lucky")];
         apply_action(&mut app, &worker, Action::DownloadBest);
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
 
         let path = dir
             .path()
@@ -3144,7 +3199,7 @@ mod tests {
         entered.notified().await;
         let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(live) = *worker.live.borrow()
+                if let Some(live) = worker.live.borrow().get(&0).copied()
                     && live.transferred == 25
                 {
                     return live;
@@ -3232,7 +3287,7 @@ mod tests {
         app.screen = Screen::Downloads;
         app.groups = vec![group("Get Lucky")];
         apply_action(&mut app, &worker, Action::DownloadBest);
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
 
         // First attempt: 90 of 100 bytes, then it is abandoned.
         app.apply_live(Some(DownloadLive {
@@ -3308,7 +3363,7 @@ mod tests {
         let mut app = App::new(Config::default());
         app.groups = vec![group("Get Lucky")];
         apply_action(&mut app, &worker, Action::DownloadBest);
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
 
         app.apply_live(Some(finished_live(job, 0, 1)));
         assert_eq!(
@@ -3345,7 +3400,7 @@ mod tests {
         let mut app = App::new(config);
         app.groups = vec![group("Get Lucky")];
         apply_action(&mut app, &worker, Action::DownloadBest);
-        let job = app.download_job.unwrap();
+        let job = app.active_download().unwrap();
 
         // An error outcome from the pipeline.
         app.apply_worker_event(WorkerEvent::Download {
@@ -3360,7 +3415,7 @@ mod tests {
 
         // The job terminal releases busy for the whole queue.
         app.apply_worker_event(WorkerEvent::Finished(job));
-        assert_eq!(app.download_job, None, "busy is cleared");
+        assert_eq!(app.active_download(), None, "busy is cleared");
         assert!(!app.activity.contains("загрузка…"), "no stale phase");
         assert!(app.activity.contains("peer"), "{}", app.activity);
         drop(worker);

@@ -83,7 +83,7 @@ pub struct Db {
     conn: Connection,
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const TRACK_COLUMNS: &str = "id, isrc, match_key, title, artist, album, track_no, \
     duration_sec, lossless, container, bit_depth, sample_rate, bitrate_kbps, \
@@ -104,6 +104,19 @@ impl Db {
         let db = Db { conn };
         db.prepare()?;
         db.migrate()?;
+        Ok(db)
+    }
+
+    /// Each parallel transfer needs a private connection, not another migration.
+    pub(crate) fn for_worker(&self) -> Result<Self> {
+        let path = self.conn.path().context("нет пути к базе данных")?;
+        if path.is_empty() {
+            return Self::open_in_memory();
+        }
+        let db = Self {
+            conn: Connection::open(path)?,
+        };
+        db.prepare()?;
         Ok(db)
     }
 
@@ -159,6 +172,16 @@ impl Db {
     /// Create the schema (or upgrade it in place) and record the schema version.
     pub fn migrate(&self) -> Result<()> {
         let tx = self.transaction()?;
+        // SQLite cannot extend the old state CHECK constraint with ALTER COLUMN.
+        let upgrade_queue: bool = tx.query_row(
+            "SELECT count(*) > 0 AND sum(name = 'priority') = 0
+             FROM pragma_table_info('download_queue')",
+            [],
+            |row| row.get(0),
+        )?;
+        if upgrade_queue {
+            tx.execute("ALTER TABLE download_queue RENAME TO queue_v2", [])?;
+        }
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -209,7 +232,12 @@ impl Db {
                policy      TEXT NOT NULL CHECK(policy IN ('best','lossless_only','ask')),
                state       TEXT NOT NULL DEFAULT 'pending'
                            CHECK(state IN ('pending','running','paused','publishing',
-                                           'completed','skipped','failed','conflict')),
+                                           'completed','skipped','failed','conflict',
+                                           'waiting','cancelled')),
+               priority    INTEGER NOT NULL DEFAULT 0,
+               retries     INTEGER NOT NULL DEFAULT 0,
+               retry_at    INTEGER NOT NULL DEFAULT 0,
+               approved    INTEGER NOT NULL DEFAULT 0,
                run         INTEGER NOT NULL DEFAULT 0,
                reason      TEXT,
                intent      TEXT,
@@ -218,6 +246,14 @@ impl Db {
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )
             .context("creating schema")?;
+
+        if upgrade_queue {
+            tx.execute_batch(
+                "INSERT INTO download_queue (id, library, release, policy, state, run, reason, intent, track_id)
+                 SELECT id, library, release, policy, state, run, reason, intent, track_id FROM queue_v2;
+                 DROP TABLE queue_v2;",
+            )?;
+        }
 
         // In-place upgrade: an older `releases` table has no `expires_at` column.
         if !self.releases_has_expires_at()? {

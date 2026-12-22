@@ -1,0 +1,73 @@
+use super::*;
+use crate::queue::Schedule;
+
+impl App {
+    pub(super) fn queue_key(&mut self, key: char) {
+        let op = match (key, self.downloads_selected.map(|row| row as u64)) {
+            ('P', _) => Operation::ToggleAll,
+            ('p', Some(row)) => Operation::Toggle(row),
+            ('x', Some(row)) => Operation::Cancel(row),
+            ('!', Some(row)) => Operation::Promote(row),
+            ('r', Some(row)) => Operation::Retry(row),
+            _ => return,
+        };
+        self.pending.push(Action::Manage(op));
+    }
+
+    pub(super) fn active_download(&self) -> Option<JobId> {
+        self.download_rows.iter()
+            .find(|r| !r.done && r.stage != Stage::Paused && !self.queue_paused)
+            .map(|r| r.job)
+    }
+
+    pub(super) fn select_duplicate(&mut self, group: &ReleaseGroup) -> bool {
+        let release = &group.primary;
+        if release.source_item_id.is_empty() && release.isrc.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        let Some(existing) = self.download_rows.iter().find(|r| {
+            !r.done && r.primary == *release && r.policy == self.config.download.quality_policy
+                && r.library == self.config.library.path
+        }) else {
+            return false;
+        };
+        self.downloads_selected = Some(existing.index);
+        self.downloads_scroll.offset = existing.index;
+        self.log_line("загрузка", "трек уже в очереди");
+        true
+    }
+
+    pub(super) fn queue_status(&mut self, job: JobId, row: u64, stage: Stage, schedule: Schedule) {
+        let Some(entry) = self.download_rows.iter_mut().find(|r| r.row == row && r.job == job) else {
+            return;
+        };
+        entry.stage = stage;
+        entry.schedule = schedule;
+        entry.done = matches!(stage, Stage::Failed | Stage::Cancelled | Stage::Declined);
+        let item = &mut self.downloads[entry.index];
+        if stage == Stage::Failed {
+            return;
+        }
+        item.speed = None;
+        item.transferred = 0;
+        item.total = None;
+        let (state, reason) = match stage {
+            Stage::Pending if self.queue_paused => ("общая пауза", None),
+            Stage::Pending if schedule.retry_at > 0 => ("повтор", Some("временная ошибка сети")),
+            Stage::Pending if entry.attempt > 0 => ("ожидание", Some("передача начнётся заново")),
+            Stage::Pending => ("ожидание", None),
+            Stage::Running => ("подбор", None),
+            Stage::Waiting => ("ждёт подтверждения", Some("разрешить lossy?")),
+            Stage::Paused => ("пауза", Some("p: начать передачу заново")),
+            Stage::Cancelled => (CANCELLED, None),
+            Stage::Declined => ("пропущено", Some("отказ от lossy")),
+            Stage::Failed => unreachable!(),
+        };
+        item.state = state.into();
+        item.detail = reason.map(str::to_string);
+        if entry.done {
+            self.note = format!("{}: {state}", item.title);
+        }
+        self.refresh_activity();
+    }
+}

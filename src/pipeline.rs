@@ -14,6 +14,7 @@
 //!   into the library as-is.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -40,7 +41,7 @@ pub struct Pipeline {
     pub(crate) session: Session,
     config: Config,
     db: Db,
-    sources: Vec<Box<dyn Source>>,
+    sources: Arc<Vec<Box<dyn Source>>>,
 }
 
 /// Outcome of one [`Pipeline::download`] call.
@@ -74,6 +75,7 @@ pub struct CandidateReport {
     /// One `(source, reason)` per source that failed; the chain is flattened
     /// with `{:#}`, so the reason alone tells the whole story.
     pub errors: Vec<(SourceId, String)>,
+    pub transient_error: bool,
     /// Candidates that ranking threw away, each with the reason it was
     /// dropped; the winner stays in [`CandidateReport::candidates`].
     pub rejected: Vec<(Candidate, String)>,
@@ -109,6 +111,45 @@ pub fn candidate_error_line(source: SourceId, error: &str) -> String {
     )
 }
 
+#[derive(Default)]
+pub(crate) struct Round {
+    pub ticket: Option<Ticket>,
+    pub retry: bool,
+    pub ask_later: bool,
+    pub lossy_reason: Option<String>,
+}
+
+/// Returning to the scheduler releases the slot, including during a prompt.
+pub(crate) enum Outcome {
+    Done(DownloadResult),
+    Retry(Vec<Candidate>, Option<String>),
+    Ask(Vec<Candidate>, String),
+}
+
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+        if let Some(status) = http.status() {
+            return matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+        }
+        return http.is_timeout() || http.is_connect() || http.is_body();
+    }
+    error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::TimedOut
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+            )
+        })
+}
+
 const LOSSLESS_FILTER_REASON: &str = "lossless_only: загрузка lossy запрещена";
 
 async fn source_request<T>(
@@ -126,8 +167,21 @@ impl Pipeline {
             session: Session::default(),
             config,
             db,
-            sources,
+            sources: Arc::new(sources),
         }
+    }
+
+    pub(crate) fn fork(&self) -> anyhow::Result<Self> {
+        Ok(Self {
+            session: self.session.clone(),
+            config: self.config.clone(),
+            db: self.db.for_worker()?,
+            sources: self.sources.clone(),
+        })
+    }
+
+    pub(crate) fn limits(&self) -> &crate::config::DownloadConfig {
+        &self.config.download
     }
 
     /// The library database, for callers that record or read tracks.
@@ -392,7 +446,10 @@ impl Pipeline {
         for (_, id, outcome) in answered {
             match outcome {
                 Ok(found) => report.candidates.extend(found),
-                Err(err) => report.errors.push((id, format!("{err:#}"))),
+                Err(err) => {
+                    report.transient_error |= transient(&err);
+                    report.errors.push((id, format!("{err:#}")));
+                }
             }
         }
 
@@ -463,15 +520,18 @@ impl Pipeline {
         candidates: &[Candidate],
         sink: &dyn ProgressSink,
     ) -> anyhow::Result<DownloadResult> {
-        self.download_queued(candidates, sink, None).await
+        match self.download_queued(candidates, sink, Round::default()).await? {
+            Outcome::Done(result) => Ok(result),
+            _ => unreachable!("CLI never defers consent or retries"),
+        }
     }
 
     pub(crate) async fn download_queued(
         &self,
         candidates: &[Candidate],
         sink: &dyn ProgressSink,
-        ticket: Option<Ticket>,
-    ) -> anyhow::Result<DownloadResult> {
+        round: Round,
+    ) -> anyhow::Result<Outcome> {
         let tmp_dir = self.config.library.path.join(".tmp");
         tokio::fs::create_dir_all(&tmp_dir)
             .await
@@ -483,14 +543,19 @@ impl Pipeline {
         let mut rejected_reasons: Vec<String> = Vec::new();
         let mut last_probe: Option<ProbeResult> = None;
         let mut lossless_failures = Vec::new();
-        let mut lossy_reason = None;
+        let mut lossy_reason = round.lossy_reason;
+        let mut retryable = Vec::new();
 
         // Direct callers can bypass the candidate report. Keep the two phases
         // separate even for an unranked slice, preserving order within each.
         let lossless = candidates.iter().filter(|c| c.quality.lossless);
         let lossy = candidates.iter().filter(|c| !c.quality.lossless);
-        for candidate in lossless.chain(lossy) {
+        for candidate in lossless.chain(lossy.clone()) {
             if !candidate.quality.lossless && lossy_reason.is_none() {
+                if !retryable.is_empty() {
+                    retryable.extend(lossy.clone().cloned());
+                    return Ok(Outcome::Retry(retryable, None));
+                }
                 let why = if lossless_failures.is_empty() {
                     "lossless не найден".to_string()
                 } else {
@@ -498,6 +563,9 @@ impl Pipeline {
                 };
                 let denied = match self.config.download.quality_policy {
                     QualityPolicy::LosslessOnly => Some(LOSSLESS_FILTER_REASON),
+                    QualityPolicy::Ask if round.ask_later => {
+                        return Ok(Outcome::Ask(lossy.clone().cloned().collect(), why));
+                    }
                     QualityPolicy::Ask if !sink.confirm_lossy(candidate, &why).await => {
                         Some("ask: нет согласия на загрузку lossy")
                     }
@@ -554,6 +622,9 @@ impl Pipeline {
             let claim = match source.download_measured(candidate, &tmp_path, sink).await {
                 Ok(measured) => measured.unwrap_or_else(|| candidate.quality.clone()),
                 Err(err) => {
+                    if round.retry && transient(&err) {
+                        retryable.push(candidate.clone());
+                    }
                     record_failure("ошибка загрузки");
                     let why = format!("download failed: {err:#}");
                     rejected = true;
@@ -640,9 +711,9 @@ impl Pipeline {
             .await
             .context("подготовка файла к сохранению")??;
             self.session
-                .write(|| ready.publish(&self.config, &self.db, ticket))?;
+                .write(|| ready.publish(&self.config, &self.db, round.ticket))?;
 
-            return Ok(DownloadResult {
+            return Ok(Outcome::Done(DownloadResult {
                 path: final_path,
                 quality: measured,
                 lossy_reason,
@@ -651,10 +722,13 @@ impl Pipeline {
                 reason,
                 rejected_reasons,
                 attempts,
-            });
+            }));
         }
 
-        Ok(DownloadResult {
+        if !retryable.is_empty() {
+            return Ok(Outcome::Retry(retryable, lossy_reason));
+        }
+        Ok(Outcome::Done(DownloadResult {
             path: PathBuf::new(),
             quality: Quality::default(),
             lossy_reason: None,
@@ -663,7 +737,7 @@ impl Pipeline {
             reason,
             rejected_reasons,
             attempts,
-        })
+        }))
     }
 
     /// Convenience wrapper for a single candidate, with identical semantics.

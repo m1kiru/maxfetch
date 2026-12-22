@@ -1,5 +1,8 @@
 //! Isolated pipeline owner. Dropping the handle signals shutdown, never joins.
-use std::collections::BTreeSet;
+mod manager;
+
+pub(super) use manager::{Operation, Stage, now_ms};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +24,8 @@ pub(super) type JobId = u64;
 
 #[derive(Clone, Debug)]
 pub(super) struct DownloadRequest {
+    pub schedule: queue::Schedule,
+    pub stage: Stage,
     pub queue_id: Option<i64>,
     pub restored: bool,
     pub policy: QualityPolicy,
@@ -36,7 +41,8 @@ pub(super) struct LossyPrompt {
     pub track: String,
     pub reason: String,
     pub offer: String,
-    pub reply: mpsc::Sender<bool>,
+    pub row: u64,
+    pub generation: u64,
 }
 
 #[derive(Debug)]
@@ -58,10 +64,8 @@ pub(super) enum Phase {
     Finished,
 }
 
-/// Latest state of the transfer in flight, as reported by the pipeline.
-///
-/// One snapshot is enough: transfers are sequential, and every new snapshot
-/// replaces the previous one instead of queueing up.
+pub(super) type Snapshots = BTreeMap<u64, DownloadLive>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DownloadLive {
     pub job: JobId,
@@ -107,6 +111,10 @@ pub(super) enum WorkerEvent {
         /// How many sources were asked in all.
         total: usize,
     },
+    Queue(JobId, u64, Stage, queue::Schedule),
+    Last(DownloadLive),
+    Paused(bool),
+    Notice(String),
     ConfirmLossy(JobId, LossyPrompt),
     Download {
         job: JobId,
@@ -131,15 +139,33 @@ pub(super) struct WorkerHandle {
     pub queue: Option<Store>,
     session: queue::Session,
     commands: mpsc::Sender<(JobId, Work)>,
+    scheduler: mpsc::Sender<manager::Command>,
     pub events: mpsc::Receiver<WorkerEvent>,
-    /// Single-slot latest transfer state; see [`DownloadLive`].
-    pub live: watch::Receiver<Option<DownloadLive>>,
+    pub live: watch::Receiver<Snapshots>,
     control: Arc<Mutex<Control>>,
     wake: Arc<Notify>,
 }
 
 impl WorkerHandle {
-    pub fn submit(&self, id: JobId, mut work: Work) -> Result<()> {
+    pub fn submit(&self, id: JobId, work: Work) -> Result<()> {
+        if let Work::Downloads(mut requests, mut library) = work {
+            let permit = self.scheduler.try_reserve().map_err(|err| anyhow!("очередь: {err}"))?;
+            if let Some(store) = &self.queue {
+                if requests.iter().all(|r| !r.restored) {
+                    std::fs::create_dir_all(&library)?;
+                    library = std::fs::canonicalize(&library)?;
+                    let batch = requests.iter().map(|r| (&r.group.primary, r.policy));
+                    let ids = queue::enqueue(&store.db, &library, batch)?;
+                    for (request, key) in requests.iter_mut().zip(ids) {
+                        request.queue_id = Some(key);
+                    }
+                } else {
+                    library = std::fs::canonicalize(&library)?;
+                }
+            }
+            permit.send(manager::Command::Add(id, requests, library));
+            return Ok(());
+        }
         let mut control = self.control.lock().unwrap();
         if control.shutdown {
             return Err(anyhow!("исполнитель остановлен"));
@@ -148,24 +174,14 @@ impl WorkerHandle {
             .commands
             .try_reserve()
             .map_err(|err| anyhow!("очередь исполнителя: {err}"))?;
-        if let Work::Downloads(requests, library) = &mut work
-            && let Some(store) = &self.queue
-        {
-            if requests.iter().all(|r| !r.restored) {
-                std::fs::create_dir_all(&*library)?;
-                *library = std::fs::canonicalize(&*library)?;
-                let batch = requests.iter().map(|r| (&r.group.primary, r.policy));
-                let ids = queue::enqueue(&store.db, library, batch)?;
-                for (request, key) in requests.iter_mut().zip(ids) {
-                    request.queue_id = Some(key);
-                }
-            } else {
-                *library = std::fs::canonicalize(&*library)?;
-            }
-        }
         control.live.insert(id);
         permit.send((id, work));
         Ok(())
+    }
+
+    pub fn manage(&self, operation: Operation) -> Result<()> {
+        self.scheduler.try_send(manager::Command::Control(operation))
+            .map_err(|error| anyhow!("очередь: {error}"))
     }
 
     pub fn cancel(&self, id: JobId) {
@@ -199,7 +215,8 @@ pub(super) fn start_with(
 ) -> Result<WorkerHandle> {
     let (commands, mut rx) = mpsc::channel(16);
     let (tx, events) = mpsc::channel(64);
-    let (live_tx, live_rx) = watch::channel(None);
+    let (live_tx, live_rx) = watch::channel(Snapshots::new());
+    let (scheduler, commands_rx) = mpsc::channel(64);
     let control = Arc::new(Mutex::new(Control::default()));
     let wake = Arc::new(Notify::new());
     let state = Arc::clone(&control);
@@ -228,6 +245,20 @@ pub(super) fn start_with(
                     }
                 };
                 pipeline.session = worker_session;
+                let downloads = match pipeline.fork() {
+                    Ok(downloads) => downloads,
+                    Err(error) => {
+                        let _ = tx.send(WorkerEvent::Failed(error.to_string())).await;
+                        return;
+                    }
+                };
+                let events = tx.clone();
+                tokio::spawn(async move {
+                    let result = manager::run(downloads, commands_rx, live_tx, events.clone()).await;
+                    if let Err(error) = result {
+                        let _ = events.send(WorkerEvent::Failed(error.to_string())).await;
+                    }
+                });
                 let _ = tx
                     .send(WorkerEvent::Ready(pipeline.source_statuses()))
                     .await;
@@ -250,7 +281,7 @@ pub(super) fn start_with(
                     let cancelled = tokio::select! {
                         biased;
                         _ = interrupted(id, &state, &signal) => true,
-                        _ = perform(&mut pipeline, id, work, &tx, &live_tx) => false,
+                        _ = perform(&mut pipeline, id, work, &tx) => false,
                     };
                     if state.lock().unwrap().shutdown {
                         break;
@@ -273,6 +304,7 @@ pub(super) fn start_with(
         queue: None,
         session,
         commands,
+        scheduler,
         events,
         live: live_rx,
         control,
@@ -322,15 +354,11 @@ async fn interrupted(id: JobId, state: &Mutex<Control>, wake: &Notify) {
     }
 }
 
-/// Publishes transfer state through a single-slot watch channel.
-///
-/// Callbacks run on the download path and must never block or queue: the
-/// newest snapshot wins, and the receiver sees only the latest state.
+/// Coalesce byte updates by row without filling the terminal-event channel.
 struct LiveSink {
     job: JobId,
     row: u64,
-    live: watch::Sender<Option<DownloadLive>>,
-    events: mpsc::Sender<WorkerEvent>,
+    live: watch::Sender<Snapshots>,
     attempt: AtomicU64,
     state: Mutex<AttemptState>,
 }
@@ -353,15 +381,14 @@ impl LiveSink {
         job: JobId,
         row: u64,
         source: SourceId,
-        live: watch::Sender<Option<DownloadLive>>,
-        events: mpsc::Sender<WorkerEvent>,
+        live: watch::Sender<Snapshots>,
+        attempt: u64,
     ) -> Self {
         LiveSink {
             job,
             row,
             live,
-            events,
-            attempt: AtomicU64::new(0),
+            attempt: AtomicU64::new(attempt),
             state: Mutex::new(AttemptState {
                 source,
                 last_bytes: 0,
@@ -393,37 +420,14 @@ impl LiveSink {
             total: state.total,
             speed: state.speed,
         };
-        // Never blocks: replaces the pending snapshot.
-        self.live.send_replace(Some(snapshot));
+        self.live.send_modify(|rows| {
+            rows.insert(self.row, snapshot);
+        });
     }
 }
 
 #[async_trait::async_trait]
 impl ProgressSink for LiveSink {
-    async fn confirm_lossy(&self, candidate: &Candidate, reason: &str) -> bool {
-        let (reply, mut answer) = mpsc::channel(1);
-        let release = &candidate.release;
-        let prompt = LossyPrompt {
-            track: format!("{} / {}", release.artist, release.title),
-            reason: reason.into(),
-            offer: format!(
-                "{}: {}",
-                candidate.source.as_str(),
-                super::views::quality_label(&candidate.quality)
-            ),
-            reply,
-        };
-        if self
-            .events
-            .send(WorkerEvent::ConfirmLossy(self.job, prompt))
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        answer.recv().await == Some(true)
-    }
-
     fn on_attempt(&self, source: SourceId) {
         let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -545,7 +549,6 @@ async fn perform(
     id: JobId,
     work: Work,
     tx: &mpsc::Sender<WorkerEvent>,
-    live: &watch::Sender<Option<DownloadLive>>,
 ) {
     let event = match work {
         Work::Search(query) => {
@@ -589,73 +592,9 @@ async fn perform(
             )
         }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
-        Work::Downloads(requests, library) => {
-            pipeline.set_library(library);
-            for request in requests {
-                tokio::task::yield_now().await;
-                pipeline.set_quality_policy(request.policy);
-                let sink = LiveSink::new(id, request.row, request.source, live.clone(), tx.clone());
-                let row = request.row;
-                let result = download(pipeline, request, &sink)
-                    .await
-                    .map_err(|err| err.to_string());
-                if tx
-                    .send(WorkerEvent::Download {
-                        job: id,
-                        row,
-                        attempt: sink.attempt(),
-                        source: sink.source(),
-                        result,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            return;
-        }
+        Work::Downloads(..) => unreachable!("downloads have a separate queue"),
     };
     let _ = tx.send(event).await;
-}
-
-async fn download(
-    pipeline: &Pipeline,
-    request: DownloadRequest,
-    sink: &LiveSink,
-) -> Result<DownloadResult> {
-    let ticket = request
-        .queue_id
-        .map(|id| pipeline.session.write(|| queue::begin(pipeline.db(), id)))
-        .transpose()?;
-    let result = async {
-        let report = match request.candidates {
-            Some(candidates) => CandidateReport {
-                candidates,
-                ..CandidateReport::default()
-            },
-            None if request.restored => pipeline.restored_candidates(&request.group).await?,
-            None => pipeline.candidates_reporting(&request.group).await,
-        };
-        if report.candidates.is_empty() {
-            return Err(anyhow!("{}: {}", request.title, report.absence_reason()));
-        }
-        pipeline
-            .download_queued(&report.candidates, sink, ticket)
-            .await
-    }
-    .await;
-    if let Some(ticket) = ticket {
-        let skipped = result
-            .as_ref()
-            .is_ok_and(|outcome| outcome.path.as_os_str().is_empty());
-        if skipped || result.is_err() {
-            pipeline
-                .session
-                .write(|| ticket.fail(pipeline.db(), skipped))?;
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -664,11 +603,12 @@ mod tests {
 
     fn handle(commands: mpsc::Sender<(JobId, Work)>) -> WorkerHandle {
         let (_tx, events) = mpsc::channel(64);
-        let (_live_tx, live) = watch::channel(None);
+        let (_live_tx, live) = watch::channel(Snapshots::new());
         WorkerHandle {
             queue: None,
             session: queue::Session::default(),
             commands,
+            scheduler: mpsc::channel(1).0,
             events,
             live,
             control: Arc::new(Mutex::new(Control::default())),
@@ -891,17 +831,15 @@ mod tests {
 
     #[tokio::test]
     async fn live_sink_coalesces_and_counts_attempts() {
-        let (tx, mut rx) = watch::channel(None);
-        let (events, _rx) = mpsc::channel(1);
-        let sink = LiveSink::new(7, 3, SourceId::Soulseek, tx, events);
+        let (tx, mut rx) = watch::channel(Snapshots::new());
+        let sink = LiveSink::new(7, 3, SourceId::Soulseek, tx, 0);
 
         sink.on_attempt(SourceId::Soulseek);
         sink.on_progress(10, Some(100));
         sink.on_progress(25, Some(100));
         sink.on_progress(60, None);
 
-        let latest = *rx.borrow();
-        let latest = latest.expect("a snapshot must be published");
+        let latest = rx.borrow()[&3];
         assert_eq!(
             (latest.job, latest.row, latest.attempt),
             (7, 3, 1),
@@ -912,7 +850,7 @@ mod tests {
 
         // A fallback starts a new attempt and resets the transfer.
         sink.on_attempt(SourceId::Qobuz);
-        let latest = rx.borrow().expect("attempt start must be published");
+        let latest = rx.borrow()[&3];
         assert_eq!((latest.attempt, latest.source), (2, SourceId::Qobuz));
         assert_eq!(
             (latest.transferred, latest.total, latest.speed),
@@ -923,10 +861,10 @@ mod tests {
         sink.on_progress(5, Some(20));
         sink.on_progress(20, Some(20));
         sink.on_finished(20);
-        let latest = rx.borrow().expect("finished must be published");
+        let latest = rx.borrow()[&3];
         assert_eq!(latest.phase, Phase::Finished);
         assert_eq!(latest.transferred, 20);
         assert_eq!(latest.attempt, 2);
-        assert_eq!(rx.borrow_and_update().map(|_| ()), Some(()));
+        assert_eq!(rx.borrow_and_update().len(), 1);
     }
 }
