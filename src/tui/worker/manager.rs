@@ -249,11 +249,12 @@ impl Manager {
                 self.paused = paused;
                 self.events.push(WorkerEvent::Paused(paused));
                 for task in self.tasks.values_mut() {
-                    if paused && task.request.stage == Stage::Running {
-                        if let Err(error) = task.interrupt(&self.pipeline, Stage::Pending) {
-                            self.events.push(WorkerEvent::Notice(error.to_string()));
-                            continue;
-                        }
+                    if paused
+                        && task.request.stage == Stage::Running
+                        && let Err(error) = task.interrupt(&self.pipeline, Stage::Pending)
+                    {
+                        self.events.push(WorkerEvent::Notice(error.to_string()));
+                        continue;
                     }
                     if task.request.stage == Stage::Pending {
                         self.events.push(task.status());

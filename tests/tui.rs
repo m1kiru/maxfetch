@@ -893,4 +893,9 @@ fn narrow_queue_shows_both_transfers_and_keeps_the_controls_discoverable() {
     for hint in ["25%", "75%", "p пауза", "? помощь"] {
         assert!(text.contains(hint), "missing {hint}: {text}");
     }
+    app.on_key(key(KeyCode::Char('?'))).unwrap();
+    let help = draw_text(&app, 40, 12);
+    assert!(help.contains("отменить загрузку") && help.contains("закрыть справку"));
+    app.on_key(key(KeyCode::Esc)).unwrap();
+    assert_eq!(draw_text(&app, 40, 12), text);
 }

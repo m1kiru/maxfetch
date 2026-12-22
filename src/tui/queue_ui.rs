@@ -48,6 +48,10 @@ impl App {
         else {
             return;
         };
+        if stage != Stage::Waiting {
+            self.deferred.remove(&row);
+            self.prompts.retain(|prompt| prompt.row != row);
+        }
         entry.stage = stage;
         entry.schedule = schedule;
         entry.done = matches!(stage, Stage::Failed | Stage::Cancelled | Stage::Declined);
@@ -64,7 +68,7 @@ impl App {
             Stage::Pending if entry.attempt > 0 => ("ожидание", Some("передача начнётся заново")),
             Stage::Pending => ("ожидание", None),
             Stage::Running => ("подбор", None),
-            Stage::Waiting => ("ждёт подтверждения", Some("разрешить lossy?")),
+            Stage::Waiting => ("ждёт подтверждения", Some("Enter: разрешить lossy?")),
             Stage::Paused => ("пауза", Some("p: начать передачу заново")),
             Stage::Cancelled => (CANCELLED, None),
             Stage::Declined => ("пропущено", Some("отказ от lossy")),

@@ -11,7 +11,7 @@ mod worker;
 
 pub use views::downloads::transfer_line;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -325,6 +325,7 @@ pub struct App {
     results_generation: JobId,
     queue_paused: bool,
     prompts: VecDeque<worker::LossyPrompt>,
+    deferred: BTreeMap<u64, worker::LossyPrompt>,
     download_rows: Vec<DownloadRow>,
     sources_job: Option<JobId>,
     activity: String,
@@ -370,6 +371,7 @@ impl App {
             results_generation: 0,
             queue_paused: false,
             prompts: VecDeque::new(),
+            deferred: BTreeMap::new(),
             download_rows: Vec::new(),
             sources_job: None,
             activity: String::new(),
@@ -454,6 +456,11 @@ impl App {
 
         if let Some(prompt) = self.prompts.front() {
             let allow = match key.code {
+                KeyCode::Tab => {
+                    self.deferred.extend(self.prompts.drain(..).map(|p| (p.row, p)));
+                    self.refresh_activity();
+                    return Ok(());
+                }
                 KeyCode::Char('y' | 'Y' | 'д' | 'Д') => true,
                 KeyCode::Char('n' | 'N' | 'н' | 'Н') | KeyCode::Esc | KeyCode::Enter => false,
                 KeyCode::Char('q') => {
@@ -467,6 +474,14 @@ impl App {
                 prompt.generation,
                 allow,
             )));
+            return Ok(());
+        }
+
+        if self.help && matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
+            self.help = false;
+            return Ok(());
+        }
+        if self.help && self.screen == Screen::Downloads && key.code != KeyCode::Char('q') {
             return Ok(());
         }
 
@@ -619,6 +634,14 @@ impl App {
             },
             Screen::Downloads => match key.code {
                 KeyCode::Char(c) => self.queue_key(c),
+                KeyCode::Enter => {
+                    if let Some(index) = self.downloads_selected
+                        && let Some(prompt) = self.deferred.remove(&(index as u64))
+                    {
+                        self.prompts.push_front(prompt);
+                        self.refresh_activity();
+                    }
+                }
                 KeyCode::Up => self.scroll_downloads(-1),
                 KeyCode::Down => self.scroll_downloads(1),
                 KeyCode::PageUp => {
@@ -1094,7 +1117,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     let width = usize::from(footer_area.width);
     // The context hint names only the keys for this screen, so it fits 80
     // columns; the global line it replaces was 140 and clipped its tail.
-    let hint = views::truncate(app.screen.footer_hint(), width);
+    let hint = match (app.screen, width) {
+        (Screen::Downloads, 0..36) => "p пауза · ? помощь",
+        (Screen::Downloads, 36..80) => "p пауза · P все · ? помощь · q выход",
+        _ => app.screen.footer_hint(),
+    };
+    let hint = views::truncate(hint, width);
     // Middle-elide keeps the live activity (always last) visible when the
     // library path is long: cutting the centre preserves both edges.
     let sources = format!(
@@ -1122,7 +1150,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     ];
     frame.render_widget(Paragraph::new(footer), footer_area);
 
-    if app.help {
+    if app.help && app.screen == Screen::Downloads {
+        views::downloads::help(frame, area);
+    } else if app.help {
         render_help(frame, area);
     }
     if let Some(prompt) = app.prompts.front() {
@@ -1139,7 +1169,11 @@ pub fn render(frame: &mut Frame, app: &App) {
             Line::from(views::truncate(&prompt.track, inner)),
             Line::from(views::truncate(&prompt.reason, inner)),
             Line::from(views::truncate(&prompt.offer, inner)),
-            Line::from("y да · n / Esc нет · Enter нет · q выход"),
+            Line::from(if inner < 56 {
+                "y да · n нет · Tab позже · q выход"
+            } else {
+                "y да · n / Esc / Enter нет · Tab позже · q выход"
+            }),
         ];
         let block = Block::bordered().title("Разрешить lossy для трека?");
         frame.render_widget(Clear, card);
@@ -1682,6 +1716,9 @@ impl App {
         } else if self.active_download().is_some() {
             phases.push("загрузка…".to_string());
         }
+        if !self.deferred.is_empty() {
+            phases.push(format!("Загрузки: ждут ответа ({})", self.deferred.len()));
+        }
         if self.sources_job.is_some() {
             phases.push("источники…".to_string());
         }
@@ -1791,7 +1828,9 @@ impl App {
         }
         // A late snapshot of a superseded attempt belongs to a transfer that was
         // already abandoned; painting it would show foreign bytes.
-        if live.attempt < row.attempt {
+        if live.attempt < row.attempt
+            || (row.stage == Stage::Pending && live.attempt == row.attempt)
+        {
             return;
         }
         row.attempt = live.attempt;
@@ -1893,6 +1932,7 @@ impl App {
     fn worker_failed(&mut self, error: String) {
         self.pending_download = None;
         self.prompts.clear();
+        self.deferred.clear();
         let downloads: BTreeSet<_> = self
             .download_rows
             .iter()
@@ -2121,7 +2161,17 @@ impl App {
                     .find(|entry| entry.job == job && entry.row == prompt.row && !entry.done)
                 {
                     self.queue_status(job, prompt.row, Stage::Waiting, entry.schedule);
-                    self.prompts.push_back(prompt);
+                    // A keystroke meant for the search field is not consent.
+                    if self.editing
+                        || (self.screen == Screen::Search && !self.search_command_mode)
+                        || self.help
+                        || !self.deferred.is_empty()
+                    {
+                        self.deferred.insert(prompt.row, prompt);
+                        self.refresh_activity();
+                    } else {
+                        self.prompts.push_back(prompt);
+                    }
                 }
             }
             WorkerEvent::Download {
@@ -3962,7 +4012,7 @@ mod tests {
                 Ok(Vec::new())
             }
 
-            async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+            async fn candidates(&self, _release: &Release) -> anyhow::Result<Vec<Candidate>> {
                 if let (Some(gate), Some(entered)) = (&self.gate, &self.entered)
                     && !self.blocked.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {

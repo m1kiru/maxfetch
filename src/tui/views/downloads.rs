@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Paragraph};
 
 use crate::sources::soulseek::PeerCandidate;
 use crate::tui::views::{hint_style, human_size, human_speed, render_scrollbar};
@@ -76,6 +76,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         state.offset() as u16,
         2,
     );
+}
+
+pub(crate) fn help(frame: &mut Frame, area: Rect) {
+    let keys = [
+        "↑↓     выбрать трек",
+        "p      пауза или пуск трека",
+        "P      пауза или пуск очереди",
+        "!      поставить первым",
+        "x      отменить загрузку",
+        "r      повторить после ошибки",
+        "Enter  ответить про lossy",
+        "Tab    отложить ответ в диалоге",
+        "Esc    закрыть справку",
+    ];
+    let width = area.width.min(38);
+    let height = area.height.min(keys.len() as u16 + 2);
+    let card = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let help = Paragraph::new(keys.join("\n")).block(Block::bordered().title("Помощь: загрузки"));
+    frame.render_widget(Clear, card);
+    frame.render_widget(help, card);
 }
 
 /// The one line the Downloads screen prints per active transfer.

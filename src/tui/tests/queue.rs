@@ -298,3 +298,29 @@ fn pending_row_ignores_a_snapshot_from_the_interrupted_transfer() {
     assert_eq!(app.downloads[0].transferred, 0);
     assert_eq!(app.downloads[0].speed, None);
 }
+
+#[tokio::test]
+async fn a_background_question_does_not_take_over_a_search_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    config.download.quality_policy = QualityPolicy::Ask;
+    let mut h = Harness::new(config, &dir.path().join("state.db"));
+    h.ranked("A", false);
+    h.app.switch_screen(Screen::Search);
+    h.until(|app| app.downloads[0].state == "ждёт подтверждения")
+        .await;
+    assert!(!render_text(&h.app).contains("Разрешить lossy"));
+    for c in "nylon".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        step(&mut h.app, &h.worker, UiEvent::Key(key)).unwrap();
+    }
+    assert_eq!(h.app.query, "nylon");
+    assert!(h.transfers.try_recv().is_err());
+    h.app.switch_screen(Screen::Downloads);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    step(&mut h.app, &h.worker, UiEvent::Key(enter)).unwrap();
+    assert!(render_text(&h.app).contains("Daft Punk / A"));
+    h.key(0, 'n');
+    h.until(|app| app.downloads[0].state == "пропущено").await;
+    assert!(h.transfers.try_recv().is_err());
+}
