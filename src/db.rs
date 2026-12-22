@@ -83,7 +83,7 @@ pub struct Db {
     conn: Connection,
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const TRACK_COLUMNS: &str = "id, isrc, match_key, title, artist, album, track_no, \
     duration_sec, lossless, container, bit_depth, sample_rate, bitrate_kbps, \
@@ -158,6 +158,7 @@ impl Db {
 
     /// Create the schema (or upgrade it in place) and record the schema version.
     pub fn migrate(&self) -> Result<()> {
+        let tx = self.transaction()?;
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -201,6 +202,19 @@ impl Db {
                started_at TEXT,
                ended_at   TEXT
              );
+             CREATE TABLE IF NOT EXISTS download_queue (
+               id          INTEGER PRIMARY KEY,
+               library     TEXT NOT NULL,
+               release     TEXT NOT NULL,
+               policy      TEXT NOT NULL CHECK(policy IN ('best','lossless_only','ask')),
+               state       TEXT NOT NULL DEFAULT 'pending'
+                           CHECK(state IN ('pending','running','paused','publishing',
+                                           'completed','skipped','failed','conflict')),
+               run         INTEGER NOT NULL DEFAULT 0,
+               reason      TEXT,
+               intent      TEXT,
+               track_id    INTEGER REFERENCES tracks(id) ON DELETE SET NULL
+             );
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )
             .context("creating schema")?;
@@ -229,8 +243,10 @@ impl Db {
                     params![SCHEMA_VERSION],
                 )
                 .context("recording schema version")?;
+        } else if recorded < Some(SCHEMA_VERSION) {
+            tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
         }
-        Ok(())
+        tx.commit().context("committing schema migration")
     }
 
     fn releases_has_expires_at(&self) -> Result<bool> {
