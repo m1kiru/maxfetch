@@ -154,3 +154,13 @@ fn relocation_without_a_sidecar_is_not_an_error() {
             .is_none()
     );
 }
+
+#[test]
+fn relocation_preserves_an_existing_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("track.webm.json");
+    std::fs::write(&original, b"original").unwrap();
+    std::fs::write(dir.path().join("audio.part.json"), b"new").unwrap();
+    assert!(move_sidecar(&dir.path().join("audio.part"), &dir.path().join("track.webm")).is_err());
+    assert_eq!(std::fs::read(original).unwrap(), b"original");
+}

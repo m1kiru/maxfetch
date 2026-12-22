@@ -1174,13 +1174,78 @@ pub async fn run(config: Config) -> Result<()> {
         .spotify
         .as_ref()
         .is_some_and(|spotify| !spotify.refresh_token.trim().is_empty());
+    let store = crate::queue::Store::open(&config::state_path())?;
+    let jobs = crate::queue::restore(&store.db, &config)?;
     let mut worker = worker::start(config.clone(), credentials)?;
+    worker.queue = Some(store);
     let mut app = App::new(config);
     app.spotify_user = spotify_user;
     let mut terminal = ratatui::try_init()?;
-    let outcome = event_loop(&mut terminal, &mut app, &mut worker).await;
+    let outcome = match restore_queue(&mut app, &worker, jobs) {
+        Ok(()) => event_loop(&mut terminal, &mut app, &mut worker).await,
+        Err(error) => Err(error),
+    };
     ratatui::restore();
+    worker.shutdown()?;
     outcome
+}
+
+fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::Job>) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    app.next_job += 1;
+    let job = app.next_job;
+    let mut pending = Vec::new();
+    for saved in jobs {
+        let source = saved.release.source;
+        if saved.state == "pending" {
+            let group = ReleaseGroup {
+                primary: saved.release,
+                members: Vec::new(),
+                sources: vec![source],
+                kind: GroupKind::Release,
+            };
+            let (row, title, source) = stage_row(app, job, &group);
+            app.downloads[row as usize].detail = saved.detail;
+            pending.push(DownloadRequest {
+                queue_id: Some(saved.id),
+                restored: true,
+                policy: saved.policy,
+                row,
+                title,
+                source,
+                group,
+                candidates: None,
+            });
+            continue;
+        }
+        let state = match saved.state.as_str() {
+            "completed" => "готово",
+            "skipped" => "не добыто",
+            "paused" => "пауза",
+            "conflict" => "конфликт",
+            _ => "ошибка",
+        };
+        app.push_download(DownloadItem {
+            title: format!("{} — {}", saved.release.artist, saved.release.title),
+            source,
+            state: state.into(),
+            transferred: saved.size.unwrap_or_default(),
+            total: saved.size,
+            speed: None,
+            detail: saved.detail,
+        });
+    }
+    if let Some(first) = pending.first() {
+        app.downloads_selected = Some(first.row as usize);
+        app.downloads_scroll.offset = first.row as usize;
+        app.download_job = Some(job);
+        app.log_line("загрузка", format!("восстановлено заданий: {}", pending.len()));
+        worker.submit(job, Work::Downloads(pending, app.config.library.path.clone()))?;
+        app.refresh_activity();
+    }
+    Ok(())
 }
 
 enum UiEvent {
@@ -1370,6 +1435,9 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 }
                 let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
+                    queue_id: None,
+                    restored: false,
+                    policy: app.config.download.quality_policy,
                     row,
                     title,
                     source,
@@ -1389,10 +1457,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 return;
             }
             app.download_job = Some(id);
-            Some(Work::Downloads(
-                requests,
-                app.config.download.quality_policy,
-            ))
+            Some(Work::Downloads(requests, app.config.library.path.clone()))
         }
         Action::DownloadRanked { index, candidates } => {
             app.pending_download = None;
@@ -1405,6 +1470,9 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             let (row, title, source) = stage_row(app, id, &group);
             app.download_job = Some(id);
             let request = DownloadRequest {
+                queue_id: None,
+                restored: false,
+                policy: app.config.download.quality_policy,
                 row,
                 title,
                 source,
@@ -1412,8 +1480,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 // The ranked list Expand produced: no second source query.
                 candidates: Some(candidates),
             };
-            let policy = app.config.download.quality_policy;
-            Some(Work::Downloads(vec![request], policy))
+            Some(Work::Downloads(vec![request], app.config.library.path.clone()))
         }
         Action::CheckSources => {
             if app.sources_job.is_some() {
@@ -2388,6 +2455,65 @@ mod tests {
         })
         .await
         .expect("worker must deliver a terminal outcome");
+    }
+
+    #[tokio::test]
+    async fn restart_only_transfers_unfinished_queue_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let path = dir.path().join("state.db");
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let source = Flaky::live_progress((1, Some(100)), gate.clone(), entered.clone());
+        let initial = config.clone();
+        let db = Db::open(&path).unwrap();
+        let mut worker = worker::start_with(move || {
+            Ok(Pipeline::new(initial, db, vec![Box::new(source)]))
+        })
+        .unwrap();
+        worker.queue = Some(crate::queue::Store::open(&path).unwrap());
+        let mut app = App::new(config.clone());
+        app.screen = Screen::Results;
+        app.groups = vec![group("One"), group("Two"), group("Three"), group("Four")];
+        app.marked.extend(0..4);
+        apply_action(&mut app, &worker, Action::DownloadMarked);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..2 {
+                entered.notified().await;
+                gate.notify_one();
+            }
+            entered.notified().await;
+        })
+        .await
+        .unwrap();
+        worker.shutdown().unwrap();
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.all_tracks().unwrap().len(), 2);
+        db.conn()
+            .execute("UPDATE download_queue SET state = 'paused' WHERE id = 4", [])
+            .unwrap();
+        let jobs = crate::queue::restore(&db, &config).unwrap();
+        let source = Flaky {
+            single: true,
+            ..Flaky::new()
+        };
+        let calls = source.candidates_calls.clone();
+        let initial = config.clone();
+        let mut worker = worker::start_with(move || {
+            Ok(Pipeline::new(initial, db, vec![Box::new(source)]))
+        })
+        .unwrap();
+        worker.queue = Some(crate::queue::Store::open(&path).unwrap());
+        let mut app = App::new(config);
+        restore_queue(&mut app, &worker, jobs).unwrap();
+        settle(&mut app, &mut worker).await;
+        worker.shutdown().unwrap();
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(app.downloads.len(), 4);
+        assert_eq!(app.downloads[2].state, "готово");
+        assert_eq!(app.downloads[3].state, "пауза");
+        assert_eq!(Db::open(&path).unwrap().all_tracks().unwrap().len(), 3);
     }
 
     #[tokio::test]

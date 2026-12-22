@@ -1,5 +1,6 @@
 //! Isolated pipeline owner. Dropping the handle signals shutdown, never joins.
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -13,12 +14,16 @@ use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::{CandidateReport, DownloadResult, Pipeline};
+use crate::queue::{self, Store};
 use crate::sources::{self, CandidateObserver, Query, SearchObserver, SourceStatus};
 
 pub(super) type JobId = u64;
 
 #[derive(Clone, Debug)]
 pub(super) struct DownloadRequest {
+    pub queue_id: Option<i64>,
+    pub restored: bool,
+    pub policy: QualityPolicy,
     pub row: u64,
     pub title: String,
     pub source: SourceId,
@@ -40,7 +45,7 @@ pub(super) enum Work {
     Expand(ReleaseGroup, QualityPolicy),
     /// Resolves the track list of an album or playlist container.
     ExpandContainer(ReleaseGroup),
-    Downloads(Vec<DownloadRequest>, QualityPolicy),
+    Downloads(Vec<DownloadRequest>, PathBuf),
     CheckSources,
 }
 
@@ -123,6 +128,8 @@ struct Control {
 }
 
 pub(super) struct WorkerHandle {
+    pub queue: Option<Store>,
+    thread: Option<std::thread::JoinHandle<()>>,
     commands: mpsc::Sender<(JobId, Work)>,
     pub events: mpsc::Receiver<WorkerEvent>,
     /// Single-slot latest transfer state; see [`DownloadLive`].
@@ -132,15 +139,42 @@ pub(super) struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    pub fn submit(&self, id: JobId, work: Work) -> Result<()> {
+    pub fn submit(&self, id: JobId, mut work: Work) -> Result<()> {
         let mut control = self.control.lock().unwrap();
         if control.shutdown {
             return Err(anyhow!("исполнитель остановлен"));
         }
-        self.commands
-            .try_send((id, work))
+        let permit = self
+            .commands
+            .try_reserve()
             .map_err(|err| anyhow!("очередь исполнителя: {err}"))?;
+        if let Work::Downloads(requests, library) = &mut work
+            && let Some(store) = &self.queue
+        {
+            if requests.iter().all(|r| !r.restored) {
+                std::fs::create_dir_all(&*library)?;
+                *library = std::fs::canonicalize(&*library)?;
+                let batch = requests.iter().map(|r| (&r.group.primary, r.policy));
+                let ids = queue::enqueue(&store.db, library, batch)?;
+                for (request, key) in requests.iter_mut().zip(ids) {
+                    request.queue_id = Some(key);
+                }
+            } else {
+                *library = std::fs::canonicalize(&*library)?;
+            }
+        }
         control.live.insert(id);
+        permit.send((id, work));
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.control.lock().unwrap().shutdown = true;
+        self.wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            thread.join().map_err(|_| anyhow!("сбой исполнителя"))?;
+        }
+        self.queue = None;
         Ok(())
     }
 
@@ -179,7 +213,7 @@ pub(super) fn start_with(
     let wake = Arc::new(Notify::new());
     let state = Arc::clone(&control);
     let signal = Arc::clone(&wake);
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("maxfetch-worker".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -242,6 +276,8 @@ pub(super) fn start_with(
             runtime.shutdown_background();
         })?;
     Ok(WorkerHandle {
+        queue: None,
+        thread: Some(thread),
         commands,
         events,
         live: live_rx,
@@ -559,28 +595,20 @@ async fn perform(
             )
         }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
-        Work::Downloads(requests, policy) => {
-            pipeline.set_quality_policy(policy);
+        Work::Downloads(requests, library) => {
+            pipeline.set_library(library);
             for request in requests {
+                tokio::task::yield_now().await;
+                pipeline.set_quality_policy(request.policy);
                 let sink = LiveSink::new(id, request.row, request.source, live.clone(), tx.clone());
-                let report = match request.candidates {
-                    Some(candidates) => CandidateReport {
-                        candidates,
-                        errors: Vec::new(),
-                        rejected: Vec::new(),
-                    },
-                    None => pipeline.candidates_reporting(&request.group).await,
-                };
-                let result = if report.candidates.is_empty() {
-                    Err(anyhow!("{}: {}", request.title, report.absence_reason()))
-                } else {
-                    pipeline.download(&report.candidates, &sink).await
-                }
-                .map_err(|err| err.to_string());
+                let row = request.row;
+                let result = download(pipeline, request, &sink)
+                    .await
+                    .map_err(|err| err.to_string());
                 if tx
                     .send(WorkerEvent::Download {
                         job: id,
-                        row: request.row,
+                        row,
                         attempt: sink.attempt(),
                         source: sink.source(),
                         result,
@@ -597,6 +625,40 @@ async fn perform(
     let _ = tx.send(event).await;
 }
 
+async fn download(
+    pipeline: &Pipeline,
+    request: DownloadRequest,
+    sink: &LiveSink,
+) -> Result<DownloadResult> {
+    let ticket = request
+        .queue_id
+        .map(|id| queue::begin(pipeline.db(), id))
+        .transpose()?;
+    let result = async {
+        let report = match request.candidates {
+            Some(candidates) => CandidateReport {
+                candidates,
+                ..CandidateReport::default()
+            },
+            None if request.restored => pipeline.restored_candidates(&request.group).await?,
+            None => pipeline.candidates_reporting(&request.group).await,
+        };
+        if report.candidates.is_empty() {
+            return Err(anyhow!("{}: {}", request.title, report.absence_reason()));
+        }
+        pipeline.download_queued(&report.candidates, sink, ticket).await
+    }
+    .await;
+    if let Some(ticket) = ticket {
+        match &result {
+            Ok(outcome) if outcome.path.as_os_str().is_empty() => ticket.fail(pipeline.db(), true)?,
+            Err(_) => ticket.fail(pipeline.db(), false)?,
+            _ => {}
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +667,8 @@ mod tests {
         let (_tx, events) = mpsc::channel(64);
         let (_live_tx, live) = watch::channel(None);
         WorkerHandle {
+            queue: None,
+            thread: None,
             commands,
             events,
             live,

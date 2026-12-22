@@ -8,7 +8,7 @@ use crate::matching::match_key;
 use crate::model::{Container, Quality, Release, SourceId};
 
 /// A track row in the local library state.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TrackRecord {
     pub id: i64,
     pub isrc: Option<String>,

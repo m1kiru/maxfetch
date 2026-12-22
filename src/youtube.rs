@@ -426,8 +426,9 @@ pub fn move_sidecar(temp_media: &Path, final_media: &Path) -> anyhow::Result<Opt
         return Ok(None);
     }
     let to = sidecar_path(final_media);
-    std::fs::rename(&from, &to)
+    std::fs::hard_link(&from, &to)
         .with_context(|| format!("moving sidecar {} to {}", from.display(), to.display()))?;
+    std::fs::remove_file(from)?;
     Ok(Some(to))
 }
 

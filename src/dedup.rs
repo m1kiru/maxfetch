@@ -63,44 +63,31 @@ pub fn register(
     probe_quality: Quality,
     duration_sec: Option<f64>,
 ) -> Result<DedupOutcome> {
-    register_with_reason(
-        config,
-        db,
-        candidate,
-        path,
-        probe_quality,
-        duration_sec,
-        None,
-    )
+    let record = record_from(candidate, path, &probe_quality, duration_sec);
+    let tx = db.transaction()?;
+    let (outcome, _) = register_record(config, db, &tx, &record, None)?;
+    tx.commit()?;
+    Ok(outcome)
 }
 
-pub(crate) fn register_with_reason(
+/// The caller commits the journal, track and any queue receipt together.
+pub(crate) fn register_record(
     config: &Config,
     db: &Db,
-    candidate: &Candidate,
-    path: &Path,
-    probe_quality: Quality,
-    duration_sec: Option<f64>,
+    tx: &rusqlite::Transaction<'_>,
+    record: &TrackRecord,
     reason: Option<&str>,
-) -> Result<DedupOutcome> {
-    let tx = db.transaction()?;
-    let record = record_from(candidate, path, &probe_quality, duration_sec);
-    let target = find_target(config, db, &tx, &record)?;
-
+) -> Result<(DedupOutcome, i64)> {
+    let target = find_target(config, db, tx, record)?;
+    let new_id = db.insert_track(record)?;
+    db.log_download(record.source, Some(new_id), "acquired", reason)?;
     let Some(target) = target else {
-        let id = db.insert_track(&record)?;
-        db.log_download(candidate.source, Some(id), "acquired", reason)?;
-        tx.commit()?;
-        return Ok(DedupOutcome::Inserted { id });
+        return Ok((DedupOutcome::Inserted { id: new_id }, new_id));
     };
-
-    let existing = as_candidate(target.quality());
-    // `Greater` means the new file is better than the stored one.
-    let order = compare_quality(candidate, &existing);
-
-    let new_id = db.insert_track(&record)?;
-    db.log_download(candidate.source, Some(new_id), "acquired", reason)?;
-
+    let order = compare_quality(
+        &as_candidate(record.quality()),
+        &as_candidate(target.quality()),
+    );
     let outcome = match order {
         // At equal quality the newer file wins (spec §7.6).
         Ordering::Greater | Ordering::Equal => {
@@ -118,8 +105,7 @@ pub(crate) fn register_with_reason(
             }
         }
     };
-    tx.commit()?;
-    Ok(outcome)
+    Ok((outcome, new_id))
 }
 
 /// Index audio files under `root` that the database does not know yet.
@@ -362,7 +348,7 @@ fn find_target(
         .max_by(|a, b| compare_quality(&as_candidate(a.quality()), &as_candidate(b.quality()))))
 }
 
-fn record_from(
+pub(crate) fn record_from(
     candidate: &Candidate,
     path: &Path,
     probe_quality: &Quality,

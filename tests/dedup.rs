@@ -129,10 +129,7 @@ fn the_better_quality_wins() {
     )
     .unwrap();
 
-    // The claimed quality must be better too, otherwise `compare_quality` returns
-    // `Equal` and this test would silently exercise "the newer file wins".
-    let mut better = candidate(Some("FR1"), "Get Lucky", "/m/high.flac");
-    better.quality = quality(24);
+    let better = candidate(Some("FR1"), "Get Lucky", "/m/high.flac");
     let outcome = register(
         &config,
         &db,
@@ -155,10 +152,12 @@ fn the_better_quality_wins() {
 
     // Registering a worse file last must not steal the crown: quality decides,
     // not recency.
+    let mut inflated = candidate(Some("FR1"), "Get Lucky", "/m/worse.flac");
+    inflated.quality = quality(24);
     register(
         &config,
         &db,
-        &candidate(Some("FR1"), "Get Lucky", "/m/worse.flac"),
+        &inflated,
         Path::new("/m/worse.flac"),
         quality(16),
         Some(369.0),

@@ -13,7 +13,7 @@
 //! * nothing here transcodes or re-containerises: the measured file is moved
 //!   into the library as-is.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,18 +22,18 @@ use futures_util::stream::FuturesUnordered;
 
 use crate::config::{Config, QualityPolicy};
 use crate::db::Db;
-use crate::dedup;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::matching::{GroupKind, ReleaseGroup, group_releases, match_key};
 use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
+use crate::publication;
 use crate::quality::{is_worse_than_claim, rank_candidates};
+use crate::queue::{Ticket, matches_recording};
 use crate::sources::{
     CandidateObserver, Query, QueryItem, SearchObserver, Source, SourceStatus, enabled_in,
     skip_reason,
 };
-use crate::tags::{TagMeta, write_tags};
 
 /// Search, candidate ranking and verified downloading over the enabled sources.
 pub struct Pipeline {
@@ -135,6 +135,10 @@ impl Pipeline {
 
     pub(crate) fn set_quality_policy(&mut self, policy: QualityPolicy) {
         self.config.download.quality_policy = policy;
+    }
+
+    pub(crate) fn set_library(&mut self, library: PathBuf) {
+        self.config.library.path = library;
     }
 
     /// One status per registered source, in registration order.
@@ -402,6 +406,41 @@ impl Pipeline {
         report
     }
 
+    pub(crate) async fn restored_candidates(
+        &self,
+        group: &ReleaseGroup,
+    ) -> anyhow::Result<CandidateReport> {
+        let mut fresh = group.clone();
+        let saved = &group.primary;
+        let tolerance = self.config.matching.duration_tolerance_sec;
+        // Soulseek resolves peers by artist and title. Other sources can need
+        // the original item's ID, which may have been a non-persistable URL.
+        if saved.source_item_id.is_empty() && saved.source != SourceId::Soulseek {
+            let source = self
+                .runnable_sources()
+                .into_iter()
+                .find(|s| s.id() == saved.source)
+                .context("исходный каталог недоступен")?;
+            let query = Query {
+                text: Some(format!("{} {}", saved.artist, saved.title)),
+                isrc: saved.isrc.clone(),
+                ..Query::default()
+            };
+            let found = source_request(self.config.download.timeout_sec, source.search(&query))
+                .await?;
+            let mut exact = found.into_iter().filter(|release| {
+                release.source == saved.source && matches_recording(saved, release, tolerance)
+            });
+            fresh.primary = exact.next().context("исходная запись не найдена")?;
+            anyhow::ensure!(exact.next().is_none(), "несколько версий исходной записи");
+        }
+        let mut report = self.candidates_reporting(&fresh).await;
+        report
+            .candidates
+            .retain(|c| matches_recording(saved, &c.release, tolerance));
+        Ok(report)
+    }
+
     /// Downloads the first candidate that survives verification.
     ///
     /// The candidates are tried in the order given (see
@@ -409,8 +448,8 @@ impl Pipeline {
     /// downloaded into `library/.tmp` under a fresh name, probed, and compared
     /// against the claim: a file that measures worse than the source promised is
     /// deleted and the next candidate is tried. A file that is at least as good
-    /// as promised is moved into the library, tagged with the *measured*
-    /// quality, and recorded in the database.
+    /// as promised is tagged with the *measured* quality before publication
+    /// and database registration.
     ///
     /// Reaching the end of the list is not an error — the result then carries
     /// `rejected: true` and an empty path. Every rejection along the way, a
@@ -421,6 +460,15 @@ impl Pipeline {
         &self,
         candidates: &[Candidate],
         sink: &dyn ProgressSink,
+    ) -> anyhow::Result<DownloadResult> {
+        self.download_queued(candidates, sink, None).await
+    }
+
+    pub(crate) async fn download_queued(
+        &self,
+        candidates: &[Candidate],
+        sink: &dyn ProgressSink,
+        ticket: Option<Ticket>,
     ) -> anyhow::Result<DownloadResult> {
         let tmp_dir = self.config.library.path.join(".tmp");
         tokio::fs::create_dir_all(&tmp_dir)
@@ -491,11 +539,8 @@ impl Pipeline {
                 continue;
             }
 
-            // A fresh temporary name per attempt: `fetch::download_to_file` writes
-            // to a fixed `.part` sibling, so two attempts sharing a destination
-            // would overwrite each other. On a `<uuid>.part` path that internal
-            // rename is a self-rename, which is harmless.
-            let tmp_path = tmp_dir.join(format!("{}.part", uuid::Uuid::new_v4()));
+            let staging = tempfile::tempdir_in(&tmp_dir)?;
+            let tmp_path = staging.path().join(publication::TRANSFER);
 
             // A new attempt owns the bytes reported from here on: the sink must
             // reset before the source starts pushing progress.
@@ -512,7 +557,6 @@ impl Pipeline {
                     rejected = true;
                     rejected_reasons.push(why.clone());
                     reason = Some(why);
-                    discard(&tmp_path).await;
                     continue;
                 }
             };
@@ -529,7 +573,6 @@ impl Pipeline {
                     rejected = true;
                     rejected_reasons.push(why.clone());
                     reason = Some(why);
-                    discard(&tmp_path).await;
                     continue;
                 }
             };
@@ -569,7 +612,6 @@ impl Pipeline {
                 rejected = true;
                 rejected_reasons.push(why.clone());
                 reason = Some(why);
-                discard(&tmp_path).await;
                 continue;
             }
 
@@ -583,70 +625,19 @@ impl Pipeline {
                     .await
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
-            tokio::fs::rename(&tmp_path, &final_path)
-                .await
-                .with_context(|| {
-                    format!("moving {} to {}", tmp_path.display(), final_path.display())
-                })?;
-
-            // `YoutubeSource::download` leaves its sidecar next to the temporary
-            // file when the remux failed, so the rename above does not carry it.
-            if candidate.source == SourceId::Youtube {
-                match crate::youtube::move_sidecar(&tmp_path, &final_path) {
-                    Ok(Some(sidecar)) => {
-                        tracing::debug!(sidecar = %sidecar.display(), "relocated the youtube sidecar");
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        // The media file is already in the library; a lost sidecar
-                        // is metadata loss, not a failed download.
-                        tracing::warn!(error = %error, "failed to relocate the youtube sidecar");
-                    }
-                }
-            }
-
-            // The Soulseek extras were fetched next to the temporary file,
-            // because only now is the library folder of the track known.
-            if candidate.source == SourceId::Soulseek {
-                move_soulseek_extras(&tmp_dir, &final_path);
-            }
-
-            let acquired_at = chrono::Utc::now().to_rfc3339();
-            let meta = TagMeta {
-                title: candidate.release.title.clone(),
-                artist: candidate.release.artist.clone(),
-                album: candidate.release.album.clone(),
-                track_no: candidate.release.track_no,
-                year: candidate.release.year,
-                isrc: candidate.release.isrc.clone(),
-                quality: measured.clone(),
-                source: candidate.source,
-                acquired_at: acquired_at.clone(),
-                quality_comment: String::new(),
-            };
-            // Tagging touches the file header, so it is blocking but short.
-            let tagged = final_path.clone();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                write_tags(&tagged, &meta)?;
-                Ok(())
-            })
-            .await
-            .context("tagging the downloaded file")??;
-
-            // The single writer of `tracks`: it deduplicates, sets `duplicate_of`
-            // and journals the download inside one IMMEDIATE transaction.
             if measured.lossless {
                 lossy_reason = None;
             }
-            dedup::register_with_reason(
-                &self.config,
-                &self.db,
-                candidate,
-                &final_path,
-                measured.clone(),
-                candidate.release.duration_sec,
-                lossy_reason.as_deref(),
-            )?;
+            let selected = candidate.clone();
+            let quality = measured.clone();
+            let target = final_path.clone();
+            let why = lossy_reason.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                publication::prepare(staging, &selected, &quality, &target, why)
+            })
+            .await
+            .context("подготовка файла к сохранению")??;
+            ready.publish(&self.config, &self.db, ticket)?;
 
             return Ok(DownloadResult {
                 path: final_path,
@@ -711,54 +702,6 @@ impl CandidateObserver for NoopCollector {}
 /// Formats an optional measurement for the rejection reason.
 fn show<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
-}
-
-/// Local names a Soulseek extra can take next to the audio; mirrors
-/// `soulseek::extra_local_name`, which is the only writer of these.
-const SOULSEEK_EXTRA_NAMES: [&str; 4] = ["cover.jpg", "cover.png", "lyrics.txt", "lyrics.lrc"];
-
-/// Moves the extras fetched next to the temporary audio onto the library
-/// folder of the track. Best-effort: a lost cover is logged, not fatal — the
-/// audio is already in place.
-fn move_soulseek_extras(from_dir: &Path, final_audio: &Path) {
-    let Some(target_dir) = final_audio.parent() else {
-        return;
-    };
-    for name in SOULSEEK_EXTRA_NAMES {
-        let from = from_dir.join(name);
-        if !from.exists() {
-            continue;
-        }
-        let to = target_dir.join(name);
-        match std::fs::rename(&from, &to) {
-            Ok(()) => tracing::debug!(extra = %to.display(), "saved the soulseek extra"),
-            Err(error) => {
-                tracing::warn!(from = %from.display(), error = %error, "failed to move the soulseek extra");
-            }
-        }
-    }
-}
-
-/// Best-effort removal of a temporary file.
-///
-/// This is the only deletion the pipeline performs; library files are never
-/// removed.
-async fn discard(path: &Path) {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to remove temporary file");
-        }
-    }
-    // Soulseek extras land next to the temporary audio; a rejected attempt
-    // must not leave its cover in `.tmp` for the next candidate or the next
-    // track to move into the library.
-    if let Some(dir) = path.parent() {
-        for name in SOULSEEK_EXTRA_NAMES {
-            let _ = tokio::fs::remove_file(dir.join(name)).await;
-        }
-    }
 }
 
 /// Placeholder probe result for "nothing was measured"; consistent with
