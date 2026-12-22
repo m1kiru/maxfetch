@@ -3474,6 +3474,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn enter_on_partial_candidates_waits_for_the_final_ranking() {
+        let mut app = App::new(Config::default());
+        app.groups = vec![group("Get Lucky")];
+        app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+        app.apply_worker_event(WorkerEvent::ExpandPartial {
+            job: 7,
+            source: SourceId::Soulseek,
+            found: vec![candidate(&app.groups[0].primary, "slow.flac", 16, 44100)],
+            total: 2,
+        });
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.pending_download, Some(0));
+        assert!(app.pending.is_empty());
+        let best = candidate(&app.groups[0].primary, "best.flac", 24, 96000);
+        app.apply_worker_event(WorkerEvent::Expand(
+            7,
+            Ok(CandidateReport {
+                candidates: vec![best.clone()],
+                ..CandidateReport::default()
+            }),
+        ));
+        assert!(matches!(
+            &app.pending[..],
+            [Action::DownloadRanked { candidates, .. }] if candidates[0] == best
+        ));
+    }
+
     /// An explicit Expand shows the candidates as the sources answer, before
     /// the terminal event ranks them.
     #[test]

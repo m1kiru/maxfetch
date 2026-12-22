@@ -182,6 +182,52 @@ fn run_composes_json_payload_with_ndjson_events() {
     }
 }
 
+#[test]
+fn ask_is_non_interactive_for_machine_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("yt-dlp");
+    let attempted = dir.path().join("attempted");
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/youtube");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+             '-J --flat-playlist') cat '{fixtures}/playlist.json' ;;\n\
+             '-J '*) cat '{fixtures}/video.json' ;;\n\
+             *) touch '{}'; exit 1 ;;\n\
+             esac\n",
+            attempted.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = dir.path().join("xdg/maxfetch");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            "[download]\nquality_policy = 'ask'\n[youtube]\nyt_dlp_path = '{}'\n",
+            binary.display()
+        ),
+    )
+    .unwrap();
+    let args = [
+        "fetch",
+        "--source",
+        "youtube",
+        "--json",
+        "--ndjson-progress",
+        "Daft Punk",
+    ];
+    let (stdout, stderr) = run_binary(&args, &dir);
+    let summary: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(summary["acquired"], 0);
+    assert_eq!(summary["failed"], 2);
+    assert!(!attempted.exists());
+    assert!(stderr.contains("ask"), "{stderr}");
+}
+
 /// Ruling 5 inside a dry run: a source that cannot list candidates is named on
 /// stderr. stdout carries the plan, so the warning must not land there.
 ///
