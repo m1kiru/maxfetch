@@ -2081,9 +2081,12 @@ mod tests {
     use crate::pipeline::Pipeline;
     use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
+    mod queue;
+
     /// The first candidate of the group fails, the second is accepted, so
     /// "не добыто" means the list was truncated to one entry.
     struct Flaky {
+        transfers: Option<queue::Transfers>,
         requested: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         gate: Option<std::sync::Arc<tokio::sync::Notify>>,
         entered: Option<std::sync::Arc<tokio::sync::Notify>>,
@@ -2106,6 +2109,7 @@ mod tests {
     impl Flaky {
         fn new() -> Flaky {
             Flaky {
+                transfers: None,
                 requested: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 gate: None,
                 entered: None,
@@ -2201,6 +2205,9 @@ mod tests {
                     Locator::Soulseek { filename, .. } => filename.clone(),
                     _ => "other".to_string(),
                 });
+            }
+            if let Some(transfers) = &self.transfers {
+                queue::transfer(transfers, candidate, sink).await?;
             }
             if let Some(message) = &self.fail_download {
                 anyhow::bail!("{message}");
@@ -2483,7 +2490,8 @@ mod tests {
     #[tokio::test]
     async fn restart_only_transfers_unfinished_queue_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(dir.path());
+        let mut config = config_in(dir.path());
+        config.download.max_concurrency = 1;
         let path = dir.path().join("state.db");
         let gate = std::sync::Arc::new(tokio::sync::Notify::new());
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
