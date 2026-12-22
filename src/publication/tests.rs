@@ -61,7 +61,8 @@ fn interrupted_publication_finishes_exactly_once_without_network() {
                 .query_row("SELECT count(*) FROM downloads", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1);
-            assert!(root.path().join("track.flac").is_file());
+            let file = fs::metadata(root.path().join("track.flac")).unwrap();
+            assert_eq!(jobs[0].size, Some(file.len()));
         }
     }
 }

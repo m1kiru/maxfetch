@@ -194,13 +194,14 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
             state = "paused".into();
             detail = Some(format!("нужна исходная библиотека: {library}"));
         }
+        let size: Option<i64> = row.get(8)?;
         jobs.push(Job {
             id: row.get(0)?,
             release,
             policy,
             state,
             detail,
-            size: row.get(8)?,
+            size: size.map(u64::try_from).transpose()?,
         });
     }
     Ok(jobs)
