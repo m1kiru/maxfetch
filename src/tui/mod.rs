@@ -457,7 +457,8 @@ impl App {
         if let Some(prompt) = self.prompts.front() {
             let allow = match key.code {
                 KeyCode::Tab => {
-                    self.deferred.extend(self.prompts.drain(..).map(|p| (p.row, p)));
+                    self.deferred
+                        .extend(self.prompts.drain(..).map(|p| (p.row, p)));
                     self.refresh_activity();
                     return Ok(());
                 }
