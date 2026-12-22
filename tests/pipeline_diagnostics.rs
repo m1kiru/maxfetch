@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use maxfetch::config::Config;
 use maxfetch::db::Db;
-use maxfetch::fetch::NoopSink;
+use maxfetch::fetch::{NoopSink, ProgressSink};
 use maxfetch::matching::{GroupKind, ReleaseGroup};
 use maxfetch::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use maxfetch::pipeline::Pipeline;
@@ -178,6 +178,52 @@ fn with_policy(dir: &Path, policy: &str) -> Config {
 
 fn mp3() -> Fake {
     Fake::flac(SourceId::Qobuz, lossy_quality(96), "sine_128k.mp3")
+}
+
+#[derive(Default)]
+struct Consent(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl ProgressSink for Consent {
+    async fn confirm_lossy(&self, candidate: &Candidate, reason: &str) -> bool {
+        assert!(!candidate.quality.lossless);
+        assert!(reason.contains("lossless"));
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    fn on_progress(&self, _: u64, _: Option<u64>) {}
+
+    fn on_finished(&self, _: u64) {}
+}
+
+#[tokio::test]
+async fn ask_confirms_once_for_all_lossy_attempts_but_never_for_a_good_flac() {
+    for (lossless, expected) in [(true, 0), (false, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = if lossless {
+            Fake::flac(
+                SourceId::Soulseek,
+                lossless_quality(16, 44_100),
+                "sine_44100_s16.flac",
+            )
+        } else {
+            Fake::flac(SourceId::Soulseek, lossy_quality(320), "sine_128k.mp3")
+        };
+        let pipeline = Pipeline::new(
+            with_policy(dir.path(), "ask"),
+            Db::open_in_memory().unwrap(),
+            vec![Box::new(mp3()), Box::new(first)],
+        );
+        let candidates = pipeline.candidates(&group(SourceId::Qobuz)).await.unwrap();
+        let consent = Consent::default();
+        let result = pipeline.download(&candidates, &consent).await.unwrap();
+        assert_eq!(consent.0.load(std::sync::atomic::Ordering::SeqCst), expected);
+        assert_eq!(result.attempts, 1 + expected);
+        assert!(result.path.is_file());
+        assert_eq!(result.quality.lossless, lossless);
+        assert_eq!(result.lossy_reason.is_some(), !lossless);
+    }
 }
 
 #[tokio::test]

@@ -1389,7 +1389,10 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 return;
             }
             app.download_job = Some(id);
-            Some(Work::Downloads(requests, app.config.download.quality_policy))
+            Some(Work::Downloads(
+                requests,
+                app.config.download.quality_policy,
+            ))
         }
         Action::DownloadRanked { index, candidates } => {
             app.pending_download = None;
