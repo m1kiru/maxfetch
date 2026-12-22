@@ -242,3 +242,59 @@ async fn two_questions_do_not_hold_a_slot_or_answer_each_other() {
     h.until(|app| app.downloads[1].state == "готово").await;
     assert_eq!(h.app.downloads[0].state, "пропущено");
 }
+
+#[tokio::test]
+async fn defer_lossy_without_blocking_search_or_answering_another_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    config.download.quality_policy = QualityPolicy::Ask;
+    config.download.max_concurrency = 1;
+    let mut h = Harness::new(config, &dir.path().join("state.db"));
+    h.ranked("A", false);
+    h.ranked("B", false);
+    h.until(|app| app.downloads[1].state == "ждёт подтверждения")
+        .await;
+    let key = |code| UiEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    step(&mut h.app, &h.worker, key(KeyCode::Tab)).unwrap();
+    assert!(!render_text(&h.app).contains("Разрешить lossy"));
+    h.app.switch_screen(Screen::Search);
+    step(&mut h.app, &h.worker, key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(h.app.query, "y");
+    assert!(h.transfers.try_recv().is_err());
+    h.app.switch_screen(Screen::Downloads);
+    h.app.scroll_downloads(1);
+    step(&mut h.app, &h.worker, key(KeyCode::Enter)).unwrap();
+    assert!(render_text(&h.app).contains("Daft Punk / B"));
+    h.key(1, 'y');
+    let b = h.next().await;
+    assert_eq!(b.title, "B");
+    h.key(0, 'x');
+    b.finish.send(Ok(())).unwrap();
+    h.until(|app| app.downloads[0].state == CANCELLED && app.downloads[1].state == "готово")
+        .await;
+    assert!(!render_text(&h.app).contains("Разрешить lossy"));
+    assert!(h.transfers.try_recv().is_err());
+}
+
+#[test]
+fn pending_row_ignores_a_snapshot_from_the_interrupted_transfer() {
+    let mut app = App::new(Config::default());
+    let (row, _, source) = stage_row(&mut app, 1, &group("A"));
+    let old = DownloadLive {
+        job: 1,
+        row,
+        attempt: 1,
+        source,
+        phase: Phase::Transferring,
+        transferred: 25,
+        total: Some(100),
+        speed: Some(15),
+    };
+    app.apply_live(Some(old));
+    app.queue_status(1, row, Stage::Paused, Default::default());
+    app.queue_status(1, row, Stage::Pending, Default::default());
+    app.apply_live(Some(old));
+    assert_eq!(app.downloads[0].state, "ожидание");
+    assert_eq!(app.downloads[0].transferred, 0);
+    assert_eq!(app.downloads[0].speed, None);
+}

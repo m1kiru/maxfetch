@@ -876,3 +876,21 @@ fn sample_release() -> Release {
         source_item_id: "r".into(),
     }
 }
+
+#[test]
+fn narrow_queue_shows_both_transfers_and_keeps_the_controls_discoverable() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Downloads;
+    for transferred in [25, 75] {
+        app.downloads.push(DownloadItem {
+            state: "загрузка".into(),
+            total: Some(100),
+            transferred,
+            ..download_item("Around the World")
+        });
+    }
+    let text = draw_text(&app, 40, 12);
+    for hint in ["25%", "75%", "p пауза", "? помощь"] {
+        assert!(text.contains(hint), "missing {hint}: {text}");
+    }
+}
