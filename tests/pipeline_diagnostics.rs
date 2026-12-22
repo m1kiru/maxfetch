@@ -218,7 +218,10 @@ async fn ask_confirms_once_for_all_lossy_attempts_but_never_for_a_good_flac() {
         let candidates = pipeline.candidates(&group(SourceId::Qobuz)).await.unwrap();
         let consent = Consent::default();
         let result = pipeline.download(&candidates, &consent).await.unwrap();
-        assert_eq!(consent.0.load(std::sync::atomic::Ordering::SeqCst), expected);
+        assert_eq!(
+            consent.0.load(std::sync::atomic::Ordering::SeqCst),
+            expected
+        );
         assert_eq!(result.attempts, 1 + expected);
         assert!(result.path.is_file());
         assert_eq!(result.quality.lossless, lossless);
