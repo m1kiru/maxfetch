@@ -896,6 +896,8 @@ fn narrow_queue_shows_both_transfers_and_keeps_the_controls_discoverable() {
     app.on_key(key(KeyCode::Char('?'))).unwrap();
     let help = draw_text(&app, 40, 12);
     assert!(help.contains("отменить загрузку") && help.contains("закрыть справку"));
+    #[cfg(target_os = "linux")]
+    assert!(text.contains("B в фон") && help.contains("продолжить в фоне"));
     app.on_key(key(KeyCode::Esc)).unwrap();
     assert_eq!(draw_text(&app, 40, 12), text);
 }
