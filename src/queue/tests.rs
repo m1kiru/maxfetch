@@ -47,7 +47,9 @@ fn the_batch_is_atomic_and_does_not_store_transfer_ids() {
         .unwrap();
     assert!(enqueue(&db, dir.path(), batch).is_err());
     assert!(restore(&db, &config).unwrap().is_empty());
-    db.conn().execute_batch("DROP TRIGGER reject_second").unwrap();
+    db.conn()
+        .execute_batch("DROP TRIGGER reject_second")
+        .unwrap();
     let ids = enqueue(&db, dir.path(), batch).unwrap();
     let first_run = begin(&db, ids[0]).unwrap();
     let jobs = restore(&db, &config).unwrap();

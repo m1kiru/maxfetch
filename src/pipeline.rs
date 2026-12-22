@@ -426,8 +426,8 @@ impl Pipeline {
                 isrc: saved.isrc.clone(),
                 ..Query::default()
             };
-            let found = source_request(self.config.download.timeout_sec, source.search(&query))
-                .await?;
+            let found =
+                source_request(self.config.download.timeout_sec, source.search(&query)).await?;
             let mut exact = found.into_iter().filter(|release| {
                 release.source == saved.source && matches_recording(saved, release, tolerance)
             });

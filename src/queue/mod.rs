@@ -76,7 +76,10 @@ pub(crate) fn matches_recording(saved: &Release, found: &Release, tolerance: u32
             .into_iter()
             .zip([&found.isrc, &found.album])
             .all(|(a, b)| a.as_ref().zip(b.as_ref()).is_none_or(|(a, b)| a == b))
-        && saved.track_no.zip(found.track_no).is_none_or(|(a, b)| a == b)
+        && saved
+            .track_no
+            .zip(found.track_no)
+            .is_none_or(|(a, b)| a == b)
         && saved.year.zip(found.year).is_none_or(|(a, b)| a == b)
         && saved
             .duration_sec
@@ -122,7 +125,10 @@ pub(crate) fn begin(db: &Db, id: i64) -> Result<Ticket> {
 impl Ticket {
     pub fn fail(self, db: &Db, skipped: bool) -> Result<()> {
         let (state, reason) = if skipped {
-            ("skipped", "нет подходящего кандидата или нет согласия на lossy")
+            (
+                "skipped",
+                "нет подходящего кандидата или нет согласия на lossy",
+            )
         } else {
             ("failed", "не удалось получить или сохранить запись")
         };

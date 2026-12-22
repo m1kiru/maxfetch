@@ -153,6 +153,6 @@ fn progress_label(item: &DownloadItem) -> String {
 fn is_terminal(item: &DownloadItem) -> bool {
     matches!(
         item.state.as_str(),
-        "готово" | "не добыто" | "ошибка" | CANCELLED
+        "готово" | "не добыто" | "ошибка" | "конфликт" | "пауза" | CANCELLED
     )
 }

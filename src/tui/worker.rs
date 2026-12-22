@@ -646,12 +646,16 @@ async fn download(
         if report.candidates.is_empty() {
             return Err(anyhow!("{}: {}", request.title, report.absence_reason()));
         }
-        pipeline.download_queued(&report.candidates, sink, ticket).await
+        pipeline
+            .download_queued(&report.candidates, sink, ticket)
+            .await
     }
     .await;
     if let Some(ticket) = ticket {
         match &result {
-            Ok(outcome) if outcome.path.as_os_str().is_empty() => ticket.fail(pipeline.db(), true)?,
+            Ok(outcome) if outcome.path.as_os_str().is_empty() => {
+                ticket.fail(pipeline.db(), true)?
+            }
             Err(_) => ticket.fail(pipeline.db(), false)?,
             _ => {}
         }

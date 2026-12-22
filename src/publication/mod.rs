@@ -84,7 +84,12 @@ pub(crate) fn prepare(
     let mut record = dedup::record_from(candidate, &staged, measured, release.duration_sec);
     record.path = target.to_str().context("неверный путь файла")?.to_owned();
     let intent = Intent {
-        directory: dir.path().file_name().unwrap().to_string_lossy().into_owned(),
+        directory: dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         record,
         reason,
         digest: digest(&staged)?,
@@ -162,7 +167,10 @@ impl Intent {
         let staged = self.staged(&dir);
         let target = Path::new(&self.record.path);
         let parent = target.parent().context("отсутствует каталог файла")?;
-        ensure!(fs::canonicalize(parent)?.starts_with(root), "другая библиотека");
+        ensure!(
+            fs::canonicalize(parent)?.starts_with(root),
+            "другая библиотека"
+        );
         let (path, metadata) = match fs::symlink_metadata(target) {
             Ok(metadata) => (target, metadata),
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -219,13 +227,16 @@ pub(crate) fn recover(db: &Db, config: &Config, root: &Path) -> Result<()> {
         "SELECT id, run, intent FROM download_queue WHERE state = 'publishing' AND library = ?1",
     )?;
     let pending = stmt
-        .query_map([root.to_str().context("неверный путь библиотеки")?], |row| {
-            let ticket = Ticket {
-                id: row.get(0)?,
-                run: row.get(1)?,
-            };
-            Ok((ticket, row.get::<_, String>(2)?))
-        })?
+        .query_map(
+            [root.to_str().context("неверный путь библиотеки")?],
+            |row| {
+                let ticket = Ticket {
+                    id: row.get(0)?,
+                    run: row.get(1)?,
+                };
+                Ok((ticket, row.get::<_, String>(2)?))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (ticket, encoded) in pending {
         let intent: Intent = serde_json::from_str(&encoded)?;

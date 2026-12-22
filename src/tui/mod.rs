@@ -449,7 +449,7 @@ impl App {
                 KeyCode::Char('n' | 'N' | 'н' | 'Н') | KeyCode::Esc | KeyCode::Enter => false,
                 KeyCode::Char('q') => {
                     self.should_quit = true;
-                    false
+                    return Ok(());
                 }
                 _ => return Ok(()),
             };
@@ -1241,8 +1241,14 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
         app.downloads_selected = Some(first.row as usize);
         app.downloads_scroll.offset = first.row as usize;
         app.download_job = Some(job);
-        app.log_line("загрузка", format!("восстановлено заданий: {}", pending.len()));
-        worker.submit(job, Work::Downloads(pending, app.config.library.path.clone()))?;
+        app.log_line(
+            "загрузка",
+            format!("восстановлено заданий: {}", pending.len()),
+        );
+        worker.submit(
+            job,
+            Work::Downloads(pending, app.config.library.path.clone()),
+        )?;
         app.refresh_activity();
     }
     Ok(())
@@ -1480,7 +1486,10 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 // The ranked list Expand produced: no second source query.
                 candidates: Some(candidates),
             };
-            Some(Work::Downloads(vec![request], app.config.library.path.clone()))
+            Some(Work::Downloads(
+                vec![request],
+                app.config.library.path.clone(),
+            ))
         }
         Action::CheckSources => {
             if app.sources_job.is_some() {
@@ -2467,10 +2476,9 @@ mod tests {
         let source = Flaky::live_progress((1, Some(100)), gate.clone(), entered.clone());
         let initial = config.clone();
         let db = Db::open(&path).unwrap();
-        let mut worker = worker::start_with(move || {
-            Ok(Pipeline::new(initial, db, vec![Box::new(source)]))
-        })
-        .unwrap();
+        let mut worker =
+            worker::start_with(move || Ok(Pipeline::new(initial, db, vec![Box::new(source)])))
+                .unwrap();
         worker.queue = Some(crate::queue::Store::open(&path).unwrap());
         let mut app = App::new(config.clone());
         app.screen = Screen::Results;
@@ -2491,7 +2499,10 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(db.all_tracks().unwrap().len(), 2);
         db.conn()
-            .execute("UPDATE download_queue SET state = 'paused' WHERE id = 4", [])
+            .execute(
+                "UPDATE download_queue SET state = 'paused' WHERE id = 4",
+                [],
+            )
             .unwrap();
         let jobs = crate::queue::restore(&db, &config).unwrap();
         let source = Flaky {
@@ -2500,10 +2511,9 @@ mod tests {
         };
         let calls = source.candidates_calls.clone();
         let initial = config.clone();
-        let mut worker = worker::start_with(move || {
-            Ok(Pipeline::new(initial, db, vec![Box::new(source)]))
-        })
-        .unwrap();
+        let mut worker =
+            worker::start_with(move || Ok(Pipeline::new(initial, db, vec![Box::new(source)])))
+                .unwrap();
         worker.queue = Some(crate::queue::Store::open(&path).unwrap());
         let mut app = App::new(config);
         restore_queue(&mut app, &worker, jobs).unwrap();
@@ -2675,6 +2685,23 @@ mod tests {
         gate.notify_one();
         settle(&mut app, &mut worker).await;
         assert!(app.search_job.is_none());
+    }
+
+    #[test]
+    fn quitting_during_confirmation_does_not_decline_the_download() {
+        let mut app = App::new(Config::default());
+        let (reply, mut rx) = tokio::sync::mpsc::channel(1);
+        app.lossy_prompt = Some(worker::LossyPrompt {
+            track: "Track".into(),
+            reason: "lossless недоступен".into(),
+            offer: "mp3".into(),
+            reply,
+        });
+        app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.should_quit);
+        assert!(rx.try_recv().is_err());
+        assert!(app.lossy_prompt.is_some());
     }
 
     /// `a` must hand the whole ranked list to the pipeline so a failed first

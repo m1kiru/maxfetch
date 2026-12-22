@@ -104,7 +104,9 @@ fn a_failed_queue_receipt_rolls_back_the_track_and_journal() {
         .query_row("SELECT count(*) FROM downloads", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
-    db.conn().execute_batch("DROP TRIGGER reject_commit").unwrap();
+    db.conn()
+        .execute_batch("DROP TRIGGER reject_commit")
+        .unwrap();
     let jobs = queue::restore(&db, &config).unwrap();
     assert_eq!(jobs[0].state, "completed");
 }
