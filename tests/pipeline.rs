@@ -164,6 +164,9 @@ impl Source for Fake {
     }
 
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
         if self.fail_search {
             anyhow::bail!("fake candidates failure");
         }
@@ -538,6 +541,38 @@ async fn a_failed_attempt_opens_once_and_never_reports_finished() {
         0,
         "on_finished belongs to a complete transfer only"
     );
+}
+
+#[tokio::test]
+async fn each_source_has_its_own_search_and_candidate_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = cfg_in(dir.path());
+    config.download.timeout_sec = 1;
+    let slow = Fake::flac(
+        SourceId::Soulseek,
+        vec![rel(SourceId::Soulseek)],
+        quality(24, 96000),
+        "sine_48000_s24.flac",
+    )
+    .slow(std::time::Duration::from_secs(3));
+    let fast = Fake::flac(
+        SourceId::Qobuz,
+        vec![rel(SourceId::Qobuz)],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(
+        config,
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(slow), Box::new(fast)],
+    );
+    let groups = pipeline.search(&text_query("Get Lucky")).await.unwrap();
+    assert_eq!(groups[0].sources, vec![SourceId::Qobuz]);
+    let report = pipeline.candidates_reporting(&groups[0]).await;
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.candidates[0].source, SourceId::Qobuz);
+    assert_eq!(report.errors[0].0, SourceId::Soulseek);
+    assert!(report.errors[0].1.contains("таймаут"));
 }
 
 #[tokio::test]

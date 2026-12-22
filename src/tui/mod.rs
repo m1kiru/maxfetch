@@ -2488,6 +2488,45 @@ mod tests {
     /// `a` must hand the whole ranked list to the pipeline so a failed first
     /// candidate falls back instead of reporting "не добыто".
     #[tokio::test]
+    async fn ask_pauses_the_worker_until_the_user_chooses() {
+        for (key, expected) in [(KeyCode::Esc, 1), (KeyCode::Char('y'), 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config_in(dir.path());
+            let source = Flaky::new();
+            let requested = std::sync::Arc::clone(&source.requested);
+            let initial = config.clone();
+            let mut worker = worker::start_with(move || Ok(pipeline(source, &initial))).unwrap();
+            let mut app = App::new(config);
+            let parsed: Config = toml::from_str("[download]\nquality_policy = 'ask'").unwrap();
+            app.config.download = parsed.download;
+            app.screen = Screen::Candidates;
+            app.groups = vec![group("Get Lucky")];
+            app.expanded = Some(0);
+            let release = &app.groups[0].primary;
+            let mut lossy = candidate(release, "second.mp3", 0, 0);
+            lossy.quality = Quality::default();
+            app.candidates = vec![candidate(release, "first.flac", 24, 96000), lossy];
+            apply_action(&mut app, &worker, Action::DownloadBest);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !render_text(&app).contains("Разрешить lossy") {
+                    assert!(app.download_job.is_some(), "expected a question");
+                    let event = worker.events.recv().await;
+                    step(&mut app, &worker, UiEvent::Worker(event)).unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(requested.lock().unwrap().len(), 1);
+            live_input_and_tick(&mut app, &mut worker, key).await;
+            settle(&mut app, &mut worker).await;
+            assert_eq!(requested.lock().unwrap().len(), expected);
+            assert!(!render_text(&app).contains("Разрешить lossy"));
+            assert_eq!(app.downloads[0].state == "готово", expected == 2);
+        }
+    }
+
+    #[tokio::test]
     async fn best_download_keeps_every_candidate_for_the_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(dir.path());

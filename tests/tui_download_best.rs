@@ -101,6 +101,22 @@ fn draw_text(app: &App, width: u16, height: u16) -> String {
     draw_rows(app, width, height).join("\n")
 }
 
+#[test]
+fn quality_policy_cycles_in_settings_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Settings;
+    for policy in ["lossless_only", "ask", "best"] {
+        press(&mut app, KeyCode::Char('p'));
+        let text = draw_text(&app, 80, 24);
+        assert!(text.contains(policy), "{text}");
+        app.config.save_to(dir.path()).unwrap();
+        let config = Config::load_from(dir.path()).unwrap();
+        let saved = toml::to_string(&config).unwrap();
+        assert!(saved.contains(&format!("quality_policy = \"{policy}\"")));
+    }
+}
+
 /// `a` on Results must arm the intent and ask for candidates (Expand), not
 /// start the download outright: no row, no screen change, intent on record.
 #[test]
