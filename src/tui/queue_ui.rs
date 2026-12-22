@@ -15,7 +15,8 @@ impl App {
     }
 
     pub(super) fn active_download(&self) -> Option<JobId> {
-        self.download_rows.iter()
+        self.download_rows
+            .iter()
             .find(|r| !r.done && r.stage != Stage::Paused && !self.queue_paused)
             .map(|r| r.job)
     }
@@ -26,7 +27,9 @@ impl App {
             return false;
         }
         let Some(existing) = self.download_rows.iter().find(|r| {
-            !r.done && r.primary == *release && r.policy == self.config.download.quality_policy
+            !r.done
+                && r.primary == *release
+                && r.policy == self.config.download.quality_policy
                 && r.library == self.config.library.path
         }) else {
             return false;
@@ -38,7 +41,11 @@ impl App {
     }
 
     pub(super) fn queue_status(&mut self, job: JobId, row: u64, stage: Stage, schedule: Schedule) {
-        let Some(entry) = self.download_rows.iter_mut().find(|r| r.row == row && r.job == job) else {
+        let Some(entry) = self
+            .download_rows
+            .iter_mut()
+            .find(|r| r.row == row && r.job == job)
+        else {
             return;
         };
         entry.stage = stage;

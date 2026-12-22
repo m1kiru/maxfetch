@@ -149,7 +149,10 @@ pub(super) struct WorkerHandle {
 impl WorkerHandle {
     pub fn submit(&self, id: JobId, work: Work) -> Result<()> {
         if let Work::Downloads(mut requests, mut library) = work {
-            let permit = self.scheduler.try_reserve().map_err(|err| anyhow!("очередь: {err}"))?;
+            let permit = self
+                .scheduler
+                .try_reserve()
+                .map_err(|err| anyhow!("очередь: {err}"))?;
             if let Some(store) = &self.queue {
                 if requests.iter().all(|r| !r.restored) {
                     std::fs::create_dir_all(&library)?;
@@ -180,7 +183,8 @@ impl WorkerHandle {
     }
 
     pub fn manage(&self, operation: Operation) -> Result<()> {
-        self.scheduler.try_send(manager::Command::Control(operation))
+        self.scheduler
+            .try_send(manager::Command::Control(operation))
             .map_err(|error| anyhow!("очередь: {error}"))
     }
 
@@ -254,7 +258,8 @@ pub(super) fn start_with(
                 };
                 let events = tx.clone();
                 tokio::spawn(async move {
-                    let result = manager::run(downloads, commands_rx, live_tx, events.clone()).await;
+                    let result =
+                        manager::run(downloads, commands_rx, live_tx, events.clone()).await;
                     if let Err(error) = result {
                         let _ = events.send(WorkerEvent::Failed(error.to_string())).await;
                     }
@@ -544,12 +549,7 @@ impl CandidateObserver for ExpandStream {
     }
 }
 
-async fn perform(
-    pipeline: &mut Pipeline,
-    id: JobId,
-    work: Work,
-    tx: &mpsc::Sender<WorkerEvent>,
-) {
+async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<WorkerEvent>) {
     let event = match work {
         Work::Search(query) => {
             let observer = SearchStream::new(id, tx.clone());

@@ -270,8 +270,7 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
             if let Some(source) = row.get::<_, Option<String>>(7)? {
                 release.source = SourceId::from_str(&source).unwrap_or(release.source);
             }
-        } else if matches!(state.as_str(), "pending" | "paused" | "publishing") && !available
-        {
+        } else if matches!(state.as_str(), "pending" | "paused" | "publishing") && !available {
             state = "paused".into();
             detail = Some(format!("нужна исходная библиотека: {library}"));
         } else if state == "publishing" {

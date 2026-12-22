@@ -30,7 +30,9 @@ use crate::matching::{GroupKind, ReleaseGroup};
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::DownloadResult;
 use crate::sources::{AuthState, Query, SourceStatus, spotify};
-use worker::{DownloadLive, DownloadRequest, JobId, Operation, Phase, Stage, Work, WorkerEvent, WorkerHandle};
+use worker::{
+    DownloadLive, DownloadRequest, JobId, Operation, Phase, Stage, Work, WorkerEvent, WorkerHandle,
+};
 
 /// How many log lines the in-memory journal keeps.
 const LOG_LIMIT: usize = 500;
@@ -461,7 +463,9 @@ impl App {
                 _ => return Ok(()),
             };
             self.pending.push(Action::Manage(Operation::Answer(
-                prompt.row, prompt.generation, allow,
+                prompt.row,
+                prompt.generation,
+                allow,
             )));
             return Ok(());
         }
@@ -1210,7 +1214,12 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
     let mut pending = Vec::new();
     for saved in jobs {
         let source = saved.release.source;
-        if saved.available && matches!(saved.state.as_str(), "pending" | "paused" | "failed" | "skipped") {
+        if saved.available
+            && matches!(
+                saved.state.as_str(),
+                "pending" | "paused" | "failed" | "skipped"
+            )
+        {
             let group = ReleaseGroup {
                 primary: saved.release,
                 members: Vec::new(),
@@ -1236,7 +1245,8 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
                 "skipped" => "не добыто",
                 "failed" => "ошибка",
                 _ => "ожидание",
-            }.into();
+            }
+            .into();
             pending.push(DownloadRequest {
                 schedule: saved.schedule,
                 stage,
@@ -1269,7 +1279,11 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
             detail: saved.detail,
         });
     }
-    if let Some(first) = pending.iter().find(|r| r.stage == Stage::Pending).or_else(|| pending.first()) {
+    if let Some(first) = pending
+        .iter()
+        .find(|r| r.stage == Stage::Pending)
+        .or_else(|| pending.first())
+    {
         app.downloads_selected = Some(first.row as usize);
         app.downloads_scroll.offset = first.row as usize;
         app.log_line(
@@ -1471,8 +1485,8 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
                     schedule: crate::queue::Schedule::default(),
-                stage: Stage::Pending,
-                queue_id: None,
+                    stage: Stage::Pending,
+                    queue_id: None,
                     restored: false,
                     policy: app.config.download.quality_policy,
                     row,
@@ -1483,7 +1497,9 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 });
             }
             if requests.is_empty() {
-                if duplicate { return; }
+                if duplicate {
+                    return;
+                }
                 if saw_container {
                     app.log_line(
                         "заметка",
@@ -1877,7 +1893,12 @@ impl App {
     fn worker_failed(&mut self, error: String) {
         self.pending_download = None;
         self.prompts.clear();
-        let downloads: BTreeSet<_> = self.download_rows.iter().filter(|r| !r.done).map(|r| r.job).collect();
+        let downloads: BTreeSet<_> = self
+            .download_rows
+            .iter()
+            .filter(|r| !r.done)
+            .map(|r| r.job)
+            .collect();
         for id in downloads {
             self.finish_job(id, Terminal::Failed(error.clone()));
         }
@@ -2094,7 +2115,11 @@ impl App {
             }
             WorkerEvent::Last(snapshot) => self.apply_live(Some(snapshot)),
             WorkerEvent::ConfirmLossy(job, prompt) => {
-                if let Some(entry) = self.download_rows.iter().find(|entry| entry.job == job && entry.row == prompt.row && !entry.done) {
+                if let Some(entry) = self
+                    .download_rows
+                    .iter()
+                    .find(|entry| entry.job == job && entry.row == prompt.row && !entry.done)
+                {
                     self.queue_status(job, prompt.row, Stage::Waiting, entry.schedule);
                     self.prompts.push_back(prompt);
                 }

@@ -520,7 +520,10 @@ impl Pipeline {
         candidates: &[Candidate],
         sink: &dyn ProgressSink,
     ) -> anyhow::Result<DownloadResult> {
-        match self.download_queued(candidates, sink, Round::default()).await? {
+        match self
+            .download_queued(candidates, sink, Round::default())
+            .await?
+        {
             Outcome::Done(result) => Ok(result),
             _ => unreachable!("CLI never defers consent or retries"),
         }

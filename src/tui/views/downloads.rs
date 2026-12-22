@@ -13,7 +13,11 @@ use crate::tui::{App, DownloadItem, DownloadRow, worker};
 /// Draws the download queue.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let count = app.downloads.len();
-    let active = app.downloads.iter().filter(|item| matches!(item.state.as_str(), "подбор" | "загрузка" | "проверка")).count();
+    let active = app
+        .downloads
+        .iter()
+        .filter(|item| matches!(item.state.as_str(), "подбор" | "загрузка" | "проверка"))
+        .count();
     let limit = app.config.download.max_concurrency;
     let title = if app.queue_paused {
         format!("Загрузки ({count}) · пауза · P продолжить")
@@ -91,10 +95,16 @@ pub fn transfer_line(peer: &PeerCandidate, title: &str) -> String {
 
 fn headline(item: &DownloadItem, row: Option<&DownloadRow>, width: usize) -> Line<'static> {
     let mut status = item.state.clone();
-    if let Some(row) = row && !row.done {
+    if let Some(row) = row
+        && !row.done
+    {
         if row.schedule.retry_at > 0 && status == "повтор" {
             let left = (row.schedule.retry_at - worker::now_ms()).max(0);
-            status = format!("повтор {} через {} с", row.schedule.retries, (left + 999) / 1000);
+            status = format!(
+                "повтор {} через {} с",
+                row.schedule.retries,
+                (left + 999) / 1000
+            );
         } else if row.schedule.priority > 0 && status == "ожидание" {
             status = "приоритет".into();
         }
@@ -121,7 +131,10 @@ fn details(item: &DownloadItem, row: Option<&DownloadRow>) -> Line<'static> {
     if let Some(eta) = eta_secs(item) {
         parts.push(format!("~{eta} с"));
     }
-    if let Some(row) = row && row.attempt > 0 && !row.done {
+    if let Some(row) = row
+        && row.attempt > 0
+        && !row.done
+    {
         parts.push(format!("попытка {}", row.attempt));
     }
     if let Some(detail) = &item.detail {

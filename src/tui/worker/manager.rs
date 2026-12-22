@@ -91,9 +91,9 @@ impl Task {
         reason: Option<&str>,
     ) -> Result<()> {
         if let Some(id) = self.request.queue_id {
-            pipeline.session.write(|| {
-                schedule.save(pipeline.db(), id, stage.state(), reason)
-            })?;
+            pipeline
+                .session
+                .write(|| schedule.save(pipeline.db(), id, stage.state(), reason))?;
         }
         self.request.stage = stage;
         self.request.schedule = schedule;
@@ -122,7 +122,12 @@ impl Task {
             Operation::Toggle(_) if matches!(stage, Stage::Pending | Stage::Running) => {
                 self.interrupt(pipeline, Stage::Paused)?;
             }
-            Operation::Cancel(_) if matches!(stage, Stage::Pending | Stage::Paused | Stage::Running | Stage::Waiting) => {
+            Operation::Cancel(_)
+                if matches!(
+                    stage,
+                    Stage::Pending | Stage::Paused | Stage::Running | Stage::Waiting
+                ) =>
+            {
                 self.interrupt(pipeline, Stage::Cancelled)?;
             }
             Operation::Promote(_) if matches!(stage, Stage::Pending | Stage::Paused) => {
@@ -136,7 +141,9 @@ impl Task {
                 self.request.candidates = None;
                 self.lossy_reason = None;
             }
-            Operation::Answer(_, generation, allow) if stage == Stage::Waiting && generation == self.generation => {
+            Operation::Answer(_, generation, allow)
+                if stage == Stage::Waiting && generation == self.generation =>
+            {
                 if allow {
                     schedule.approved = true;
                     self.transition(pipeline, Stage::Pending, schedule, None)?;
@@ -236,7 +243,9 @@ impl Manager {
         let row = match op {
             Operation::ToggleAll => {
                 let paused = !self.paused;
-                self.pipeline.session.write(|| queue::set_paused(self.pipeline.db(), paused))?;
+                self.pipeline
+                    .session
+                    .write(|| queue::set_paused(self.pipeline.db(), paused))?;
                 self.paused = paused;
                 self.events.push(WorkerEvent::Paused(paused));
                 for task in self.tasks.values_mut() {
@@ -256,7 +265,9 @@ impl Manager {
                 self.priority = self.priority.saturating_add(1);
                 row
             }
-            Operation::Cancel(row) | Operation::Toggle(row) | Operation::Retry(row)
+            Operation::Cancel(row)
+            | Operation::Toggle(row)
+            | Operation::Retry(row)
             | Operation::Answer(row, ..) => row,
         };
         let Some(task) = self.tasks.get_mut(&row) else {
@@ -275,7 +286,10 @@ impl Manager {
             return Ok(None);
         }
         let limit = self.pipeline.limits().max_concurrency;
-        anyhow::ensure!(limit > 0, "download.max_concurrency должен быть больше нуля");
+        anyhow::ensure!(
+            limit > 0,
+            "download.max_concurrency должен быть больше нуля"
+        );
         while self.active.len() < limit {
             let now = now_ms();
             let ready = self.tasks.values_mut().filter(|t| t.ready());
@@ -283,20 +297,32 @@ impl Manager {
                 .filter(|t| t.request.schedule.retry_at <= now)
                 .max_by_key(|t| (t.request.schedule.priority, Reverse(t.request.row)));
             let Some(task) = next else {
-                let deadline = self.tasks.values().filter(|t| t.ready())
-                    .map(|t| t.request.schedule.retry_at).min();
+                let deadline = self
+                    .tasks
+                    .values()
+                    .filter(|t| t.ready())
+                    .map(|t| t.request.schedule.retry_at)
+                    .min();
                 return Ok(deadline.map(|at| Duration::from_millis((at - now) as u64)));
             };
             let mut pipeline = self.pipeline.fork()?;
             let req = &mut task.request;
             pipeline.set_library(task.library.clone());
-            let policy = if req.schedule.approved { QualityPolicy::Best } else { req.policy };
+            let policy = if req.schedule.approved {
+                QualityPolicy::Best
+            } else {
+                req.policy
+            };
             pipeline.set_quality_policy(policy);
-            let ticket = req.queue_id.map(|id| {
-                pipeline.session.write(|| queue::begin(pipeline.db(), id))
-            }).transpose()?;
+            let ticket = req
+                .queue_id
+                .map(|id| pipeline.session.write(|| queue::begin(pipeline.db(), id)))
+                .transpose()?;
             let (stop, stopped) = oneshot::channel();
-            task.active = Some(Active { ticket, stop: Some(stop) });
+            task.active = Some(Active {
+                ticket,
+                stop: Some(stop),
+            });
             task.generation += 1;
             req.stage = Stage::Running;
             req.schedule.retry_at = 0;
@@ -308,7 +334,13 @@ impl Manager {
                 ask_later: true,
                 lossy_reason: task.lossy_reason.take(),
             };
-            let sink = LiveSink::new(task.job, req.row, req.source, self.live.clone(), task.attempt);
+            let sink = LiveSink::new(
+                task.job,
+                req.row,
+                req.source,
+                self.live.clone(),
+                task.attempt,
+            );
             self.events.push(task.status());
             let runtime = tokio::runtime::Handle::current();
             self.active.spawn_blocking(move || {
@@ -331,11 +363,21 @@ impl Manager {
     }
 
     fn finish(&mut self, completion: Completion) -> Result<()> {
-        let Completion { row, attempt, source, outcome } = completion;
+        let Completion {
+            row,
+            attempt,
+            source,
+            outcome,
+        } = completion;
         let mut last = None;
-        self.live.send_modify(|snapshots| last = snapshots.remove(&row));
-        let Some(task) = self.tasks.get_mut(&row) else { return Ok(()) };
-        let Some(active) = task.active.take() else { return Ok(()) };
+        self.live
+            .send_modify(|snapshots| last = snapshots.remove(&row));
+        let Some(task) = self.tasks.get_mut(&row) else {
+            return Ok(());
+        };
+        let Some(active) = task.active.take() else {
+            return Ok(());
+        };
         task.attempt = attempt;
         if task.request.stage == Stage::Cancelled {
             self.tasks.remove(&row);
@@ -344,7 +386,9 @@ impl Manager {
         if active.stop.is_none() {
             return Ok(());
         }
-        let Some(outcome) = outcome else { return Ok(()) };
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
         if let Some(snapshot) = last {
             self.events.push(WorkerEvent::Last(snapshot));
         }
@@ -355,7 +399,12 @@ impl Manager {
                 schedule.retries += 1;
                 let delay = 1000_i64 << (schedule.retries - 1).min(5);
                 schedule.retry_at = now_ms() + delay;
-                task.transition(&self.pipeline, Stage::Pending, schedule, Some("временная ошибка сети"))?;
+                task.transition(
+                    &self.pipeline,
+                    Stage::Pending,
+                    schedule,
+                    Some("временная ошибка сети"),
+                )?;
                 task.request.candidates = (!candidates.is_empty()).then_some(candidates);
                 task.lossy_reason = reason;
                 self.events.push(task.status());
@@ -367,7 +416,11 @@ impl Manager {
                     row,
                     generation: task.generation,
                     track: format!("{} / {}", first.release.artist, first.release.title),
-                    offer: format!("{}: {}", first.source.as_str(), super::super::views::quality_label(&first.quality)),
+                    offer: format!(
+                        "{}: {}",
+                        first.source.as_str(),
+                        super::super::views::quality_label(&first.quality)
+                    ),
                     reason: reason.clone(),
                 };
                 task.request.candidates = Some(candidates);
@@ -379,10 +432,14 @@ impl Manager {
                     Outcome::Done(result) => result,
                     _ => unreachable!(),
                 });
-                let skipped = result.as_ref().is_ok_and(|outcome| outcome.path.as_os_str().is_empty());
+                let skipped = result
+                    .as_ref()
+                    .is_ok_and(|outcome| outcome.path.as_os_str().is_empty());
                 if skipped || result.is_err() {
                     if let Some(ticket) = active.ticket {
-                        self.pipeline.session.write(|| ticket.fail(self.pipeline.db(), skipped))?;
+                        self.pipeline
+                            .session
+                            .write(|| ticket.fail(self.pipeline.db(), skipped))?;
                     }
                     task.request.stage = Stage::Failed;
                 } else {
@@ -426,5 +483,7 @@ async fn download(
         }
         return Err(anyhow!("{}: {}", request.title, report.absence_reason()));
     }
-    pipeline.download_queued(&report.candidates, sink, round).await
+    pipeline
+        .download_queued(&report.candidates, sink, round)
+        .await
 }
