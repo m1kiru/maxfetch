@@ -105,9 +105,42 @@ fn a_failed_queue_receipt_rolls_back_the_track_and_journal() {
         .query_row("SELECT count(*) FROM downloads", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
+    let other = release();
+    queue::enqueue(&db, root.path(), [(&other, QualityPolicy::Ask)]).unwrap();
+    let jobs = queue::restore(&db, &config).unwrap();
+    assert_eq!(jobs[0].state, "publishing");
+    assert_eq!(jobs[1].state, "pending");
     db.conn()
         .execute_batch("DROP TRIGGER reject_commit")
         .unwrap();
     let jobs = queue::restore(&db, &config).unwrap();
     assert_eq!(jobs[0].state, "completed");
+}
+
+#[test]
+fn a_missing_file_with_an_indexed_path_is_not_silently_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, config, ticket, ready) = pending(root.path());
+    db.insert_track(&ready.intent.record).unwrap();
+    assert!(ready.publish(&config, &db, Some(ticket)).is_err());
+    assert!(!root.path().join("track.flac").exists());
+    let jobs = queue::restore(&db, &config).unwrap();
+    assert_eq!(jobs[0].state, "conflict");
+    assert_eq!(db.all_tracks().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_does_not_remove_a_replacement_in_the_staging_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, config, ticket, ready) = pending(root.path());
+    ready.intent.save(&db, ticket).unwrap();
+    ready.intent.link(ready.dir.path()).unwrap();
+    let staged = ready.intent.staged(ready.dir.path());
+    let _ = ready.dir.keep();
+    fs::remove_file(&staged).unwrap();
+    fs::write(&staged, b"other").unwrap();
+    let jobs = queue::restore(&db, &config).unwrap();
+    assert_eq!(jobs[0].state, "conflict");
+    assert_eq!(fs::read(staged).unwrap(), b"other");
 }

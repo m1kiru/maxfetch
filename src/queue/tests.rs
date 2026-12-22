@@ -82,3 +82,12 @@ fn a_different_version_does_not_resume_a_saved_track() {
     similar.duration_sec = Some(180.0);
     assert!(!matches_recording(&saved, &similar, 2));
 }
+
+#[test]
+fn closing_the_session_fences_off_late_transfer_results() {
+    let session = Session::default();
+    let transfer = session.clone();
+    session.close();
+    let result: Result<()> = transfer.write(|| panic!("late write"));
+    assert!(result.is_err());
+}

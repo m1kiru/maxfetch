@@ -29,7 +29,7 @@ use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
 use crate::publication;
 use crate::quality::{is_worse_than_claim, rank_candidates};
-use crate::queue::{Ticket, matches_recording};
+use crate::queue::{Session, Ticket, matches_recording};
 use crate::sources::{
     CandidateObserver, Query, QueryItem, SearchObserver, Source, SourceStatus, enabled_in,
     skip_reason,
@@ -37,6 +37,7 @@ use crate::sources::{
 
 /// Search, candidate ranking and verified downloading over the enabled sources.
 pub struct Pipeline {
+    pub(crate) session: Session,
     config: Config,
     db: Db,
     sources: Vec<Box<dyn Source>>,
@@ -122,6 +123,7 @@ async fn source_request<T>(
 impl Pipeline {
     pub fn new(config: Config, db: Db, sources: Vec<Box<dyn Source>>) -> Pipeline {
         Pipeline {
+            session: Session::default(),
             config,
             db,
             sources,
@@ -637,7 +639,8 @@ impl Pipeline {
             })
             .await
             .context("подготовка файла к сохранению")??;
-            ready.publish(&self.config, &self.db, ticket)?;
+            self.session
+                .write(|| ready.publish(&self.config, &self.db, ticket))?;
 
             return Ok(DownloadResult {
                 path: final_path,

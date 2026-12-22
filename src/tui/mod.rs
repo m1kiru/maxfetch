@@ -1186,7 +1186,7 @@ pub async fn run(config: Config) -> Result<()> {
         Err(error) => Err(error),
     };
     ratatui::restore();
-    worker.shutdown()?;
+    drop(worker);
     outcome
 }
 
@@ -1427,6 +1427,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 app.marked.iter().copied().collect()
             };
             let mut requests = Vec::new();
+            let mut seen = std::collections::HashMap::new();
             let mut saw_container = false;
             for index in indices {
                 let Some(group) = app.groups.get(index).cloned() else {
@@ -1438,6 +1439,19 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 if group.kind != GroupKind::Release {
                     saw_container = true;
                     continue;
+                }
+                let release = &group.primary;
+                if !release.source_item_id.is_empty() || release.isrc.is_some() {
+                    let key = (
+                        release.source,
+                        release.source_item_id.clone(),
+                        release.isrc.clone(),
+                    );
+                    let versions: &mut Vec<_> = seen.entry(key).or_default();
+                    if versions.contains(release) {
+                        continue;
+                    }
+                    versions.push(release.clone());
                 }
                 let (row, title, source) = stage_row(app, id, &group);
                 requests.push(DownloadRequest {
@@ -2483,8 +2497,10 @@ mod tests {
         let mut app = App::new(config.clone());
         app.screen = Screen::Results;
         app.groups = vec![group("One"), group("Two"), group("Three"), group("Four")];
-        app.marked.extend(0..4);
+        app.groups.push(group("One"));
+        app.marked.extend(0..5);
         apply_action(&mut app, &worker, Action::DownloadMarked);
+        assert_eq!(app.downloads.len(), 4);
         tokio::time::timeout(Duration::from_secs(10), async {
             for _ in 0..2 {
                 entered.notified().await;
@@ -2494,7 +2510,7 @@ mod tests {
         })
         .await
         .unwrap();
-        worker.shutdown().unwrap();
+        drop(worker);
 
         let db = Db::open(&path).unwrap();
         assert_eq!(db.all_tracks().unwrap().len(), 2);
@@ -2518,7 +2534,7 @@ mod tests {
         let mut app = App::new(config);
         restore_queue(&mut app, &worker, jobs).unwrap();
         settle(&mut app, &mut worker).await;
-        worker.shutdown().unwrap();
+        drop(worker);
         assert_eq!(*calls.lock().unwrap(), 1);
         assert_eq!(app.downloads.len(), 4);
         assert_eq!(app.downloads[2].state, "готово");

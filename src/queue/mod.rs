@@ -1,6 +1,7 @@
 //! Durable TUI requests. Only the worker owning the file lock may replay them.
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -12,6 +13,22 @@ use crate::publication;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Shutdown waits for a commit in progress, never for a blocking source.
+#[derive(Clone, Default)]
+pub(crate) struct Session(Arc<Mutex<bool>>);
+
+impl Session {
+    pub fn close(&self) {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = true;
+    }
+
+    pub fn write<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let closed = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        ensure!(!*closed, "исполнитель остановлен");
+        operation()
+    }
+}
 
 pub(crate) struct Store {
     pub db: Db,
@@ -193,6 +210,8 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
         {
             state = "paused".into();
             detail = Some(format!("нужна исходная библиотека: {library}"));
+        } else if state == "publishing" {
+            detail = Some("повтор регистрации при следующем запуске".into());
         }
         let size: Option<i64> = row.get(8)?;
         jobs.push(Job {

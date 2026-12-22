@@ -115,6 +115,16 @@ impl Intent {
         Ok(())
     }
 
+    fn check_index(&self, db: &Db) -> Result<()> {
+        let indexed: bool = db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE path = ?1)",
+            [&self.record.path],
+            |row| row.get(0),
+        )?;
+        ensure!(!indexed, "путь уже зарегистрирован: {}", self.record.path);
+        Ok(())
+    }
+
     fn link(&self, dir: &Path) -> Result<()> {
         // Unlike rename, hard_link cannot replace even a racing destination.
         fs::hard_link(self.staged(dir), &self.record.path)
@@ -164,6 +174,9 @@ impl Intent {
             "неверный временный каталог"
         );
         let dir = root.join(".tmp").join(name);
+        if dir.try_exists()? {
+            ensure!(fs::canonicalize(&dir)? == dir, "временный каталог заменён");
+        }
         let staged = self.staged(&dir);
         let target = Path::new(&self.record.path);
         let parent = target.parent().context("отсутствует каталог файла")?;
@@ -184,6 +197,14 @@ impl Intent {
         ensure!(digest(path)? == self.digest, "файл изменён");
         if path == staged {
             self.link(&dir)?;
+        } else if staged.try_exists()? {
+            // Cleanup must not unlink somebody else's file at the old staging path.
+            let other = fs::symlink_metadata(&staged)?;
+            ensure!(other.is_file(), "временный файл заменён");
+            #[cfg(unix)]
+            ensure!(identity(&other) == self.identity, "временный файл заменён");
+            #[cfg(not(unix))]
+            ensure!(digest(&staged)? == self.digest, "временный файл изменён");
         }
         Ok(dir)
     }
@@ -196,7 +217,8 @@ impl Prepared {
         if let Some(ticket) = ticket {
             intent.save(db, ticket)?;
         }
-        if let Err(err) = intent.link(dir.path()) {
+        let linked = intent.check_index(db).and_then(|_| intent.link(dir.path()));
+        if let Err(err) = linked {
             if let Some(ticket) = ticket {
                 conflict(db, ticket)?;
             }
@@ -239,11 +261,17 @@ pub(crate) fn recover(db: &Db, config: &Config, root: &Path) -> Result<()> {
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (ticket, encoded) in pending {
-        let intent: Intent = serde_json::from_str(&encoded)?;
-        match intent.reconcile(root) {
+        let Ok(intent) = serde_json::from_str::<Intent>(&encoded) else {
+            conflict(db, ticket)?;
+            continue;
+        };
+        match intent.check_index(db).and_then(|_| intent.reconcile(root)) {
             Ok(dir) => {
                 intent.extras(&dir);
-                intent.register(config, db, Some(ticket))?;
+                if let Err(error) = intent.register(config, db, Some(ticket)) {
+                    tracing::warn!(%error, job = ticket.id, "registration remains pending");
+                    continue;
+                }
                 let _ = fs::remove_file(intent.staged(&dir));
                 let _ = fs::remove_dir(dir);
             }

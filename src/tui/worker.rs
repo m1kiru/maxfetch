@@ -129,7 +129,7 @@ struct Control {
 
 pub(super) struct WorkerHandle {
     pub queue: Option<Store>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    session: queue::Session,
     commands: mpsc::Sender<(JobId, Work)>,
     pub events: mpsc::Receiver<WorkerEvent>,
     /// Single-slot latest transfer state; see [`DownloadLive`].
@@ -168,16 +168,6 @@ impl WorkerHandle {
         Ok(())
     }
 
-    pub fn shutdown(&mut self) -> Result<()> {
-        self.control.lock().unwrap().shutdown = true;
-        self.wake.notify_one();
-        if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| anyhow!("сбой исполнителя"))?;
-        }
-        self.queue = None;
-        Ok(())
-    }
-
     pub fn cancel(&self, id: JobId) {
         let mut control = self.control.lock().unwrap();
         if control.live.contains(&id) {
@@ -189,6 +179,7 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
+        self.session.close();
         self.control.lock().unwrap().shutdown = true;
         self.wake.notify_one();
     }
@@ -213,7 +204,9 @@ pub(super) fn start_with(
     let wake = Arc::new(Notify::new());
     let state = Arc::clone(&control);
     let signal = Arc::clone(&wake);
-    let thread = std::thread::Builder::new()
+    let session = queue::Session::default();
+    let worker_session = session.clone();
+    std::thread::Builder::new()
         .name("maxfetch-worker".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -234,6 +227,7 @@ pub(super) fn start_with(
                         return;
                     }
                 };
+                pipeline.session = worker_session;
                 let _ = tx
                     .send(WorkerEvent::Ready(pipeline.source_statuses()))
                     .await;
@@ -277,7 +271,7 @@ pub(super) fn start_with(
         })?;
     Ok(WorkerHandle {
         queue: None,
-        thread: Some(thread),
+        session,
         commands,
         events,
         live: live_rx,
@@ -632,7 +626,7 @@ async fn download(
 ) -> Result<DownloadResult> {
     let ticket = request
         .queue_id
-        .map(|id| queue::begin(pipeline.db(), id))
+        .map(|id| pipeline.session.write(|| queue::begin(pipeline.db(), id)))
         .transpose()?;
     let result = async {
         let report = match request.candidates {
@@ -652,12 +646,13 @@ async fn download(
     }
     .await;
     if let Some(ticket) = ticket {
-        match &result {
-            Ok(outcome) if outcome.path.as_os_str().is_empty() => {
-                ticket.fail(pipeline.db(), true)?
-            }
-            Err(_) => ticket.fail(pipeline.db(), false)?,
-            _ => {}
+        let skipped = result
+            .as_ref()
+            .is_ok_and(|outcome| outcome.path.as_os_str().is_empty());
+        if skipped || result.is_err() {
+            pipeline
+                .session
+                .write(|| ticket.fail(pipeline.db(), skipped))?;
         }
     }
     result
@@ -672,7 +667,7 @@ mod tests {
         let (_live_tx, live) = watch::channel(None);
         WorkerHandle {
             queue: None,
-            thread: None,
+            session: queue::Session::default(),
             commands,
             events,
             live,
