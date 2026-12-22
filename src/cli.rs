@@ -18,7 +18,7 @@
 //!   hands it to [`crate::tui::run`], unless `--no-tui` asked for a headless
 //!   run, which then has nothing to do and fails with a hint.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,7 +32,7 @@ use crate::dedup::{self, DeletionPlan};
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::matching::ReleaseGroup;
-use crate::model::{Quality, SourceId};
+use crate::model::{Candidate, Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::soulseek::is_relevant_to;
 use crate::sources::{self, Capabilities, Query, SearchObserver};
@@ -244,13 +244,15 @@ impl OutputMode {
 #[derive(Clone, Debug, Default)]
 struct NdjsonSink {
     enabled: bool,
+    interactive: bool,
     buffer: Arc<Mutex<Vec<u8>>>,
 }
 
 impl NdjsonSink {
-    fn new(enabled: bool) -> NdjsonSink {
+    fn new(mode: OutputMode) -> NdjsonSink {
         NdjsonSink {
-            enabled,
+            enabled: mode.ndjson,
+            interactive: !mode.machine(),
             buffer: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -293,7 +295,32 @@ impl NdjsonSink {
     }
 }
 
+#[async_trait::async_trait]
 impl ProgressSink for NdjsonSink {
+    async fn confirm_lossy(&self, candidate: &Candidate, reason: &str) -> bool {
+        let input = std::io::stdin();
+        let mut output = std::io::stderr();
+        if !self.interactive || !input.is_terminal() || !output.is_terminal() {
+            return false;
+        }
+        let prompt = format!(
+            "{} / {}: {reason}. Разрешить lossy для трека ({}: {})? [y/N] ",
+            candidate.release.artist,
+            candidate.release.title,
+            candidate.source.as_str(),
+            show_quality(&candidate.quality),
+        );
+        if output.write_all(prompt.as_bytes()).is_err() || output.flush().is_err() {
+            return false;
+        }
+        let mut answer = String::new();
+        input.read_line(&mut answer).is_ok()
+            && matches!(
+                answer.trim().to_lowercase().as_str(),
+                "y" | "yes" | "д" | "да"
+            )
+    }
+
     fn on_progress(&self, transferred: u64, total: Option<u64>) {
         let detail = match total {
             Some(total) => format!("{transferred} из {total} байт"),
@@ -329,7 +356,7 @@ impl<'a, 'w> Session<'a, 'w> {
         Session {
             pipeline,
             mode,
-            sink: NdjsonSink::new(mode.ndjson),
+            sink: NdjsonSink::new(mode),
             out,
             events,
         }
@@ -863,6 +890,9 @@ async fn fetch(
                     for (id, error) in &candidates.errors {
                         session.warn(&candidate_error_line(*id, error))?;
                     }
+                    if candidates.candidates.is_empty() && !candidates.rejected.is_empty() {
+                        session.plan(&candidates.absence_reason())?;
+                    }
                     for candidate in &candidates.candidates {
                         planned += 1;
                         let path = absolute_path(
@@ -974,7 +1004,7 @@ async fn download_groups(
             .await?;
         session.drain()?;
 
-        if result.rejected || result.path.as_os_str().is_empty() {
+        if result.path.as_os_str().is_empty() {
             let reason = download_failure_reason(result.reason.as_deref(), &report);
             *failed += 1;
             if session.mode.ndjson {
@@ -994,12 +1024,19 @@ async fn download_groups(
             continue;
         }
 
-        session.human(&format!("добыто: {}", result.path.display()))?;
-        acquired.push(serde_json::json!({
+        let mut track = serde_json::json!({
             "artist": group.primary.artist,
             "title": group.primary.title,
             "path": result.path,
-        }));
+        });
+        if let Some(why) = result.lossy_reason {
+            let detail = format!("{}: {why}, сохранён lossy", group.primary.title);
+            session.human(&detail)?;
+            session.event("lossy", detail)?;
+            track["lossy_reason"] = why.into();
+        }
+        session.human(&format!("добыто: {}", result.path.display()))?;
+        acquired.push(track);
     }
     Ok(())
 }

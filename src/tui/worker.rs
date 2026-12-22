@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::config::{self, Config, Credentials};
+use crate::config::{self, Config, Credentials, QualityPolicy};
 use crate::db::Db;
 use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
@@ -26,13 +26,21 @@ pub(super) struct DownloadRequest {
     pub candidates: Option<Vec<Candidate>>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LossyPrompt {
+    pub track: String,
+    pub reason: String,
+    pub offer: String,
+    pub reply: mpsc::Sender<bool>,
+}
+
 #[derive(Debug)]
 pub(super) enum Work {
     Search(Query),
-    Expand(ReleaseGroup),
+    Expand(ReleaseGroup, QualityPolicy),
     /// Resolves the track list of an album or playlist container.
     ExpandContainer(ReleaseGroup),
-    Downloads(Vec<DownloadRequest>),
+    Downloads(Vec<DownloadRequest>, QualityPolicy),
     CheckSources,
 }
 
@@ -94,6 +102,7 @@ pub(super) enum WorkerEvent {
         /// How many sources were asked in all.
         total: usize,
     },
+    ConfirmLossy(JobId, LossyPrompt),
     Download {
         job: JobId,
         row: u64,
@@ -184,7 +193,7 @@ pub(super) fn start_with(
                 }
             };
             runtime.block_on(async move {
-                let pipeline = match factory() {
+                let mut pipeline = match factory() {
                     Ok(pipeline) => pipeline,
                     Err(err) => {
                         let _ = tx.send(WorkerEvent::Failed(err.to_string())).await;
@@ -213,7 +222,7 @@ pub(super) fn start_with(
                     let cancelled = tokio::select! {
                         biased;
                         _ = interrupted(id, &state, &signal) => true,
-                        _ = perform(&pipeline, id, work, &tx, &live_tx) => false,
+                        _ = perform(&mut pipeline, id, work, &tx, &live_tx) => false,
                     };
                     if state.lock().unwrap().shutdown {
                         break;
@@ -291,6 +300,7 @@ struct LiveSink {
     job: JobId,
     row: u64,
     live: watch::Sender<Option<DownloadLive>>,
+    events: mpsc::Sender<WorkerEvent>,
     attempt: AtomicU64,
     state: Mutex<AttemptState>,
 }
@@ -314,11 +324,13 @@ impl LiveSink {
         row: u64,
         source: SourceId,
         live: watch::Sender<Option<DownloadLive>>,
+        events: mpsc::Sender<WorkerEvent>,
     ) -> Self {
         LiveSink {
             job,
             row,
             live,
+            events,
             attempt: AtomicU64::new(0),
             state: Mutex::new(AttemptState {
                 source,
@@ -356,7 +368,32 @@ impl LiveSink {
     }
 }
 
+#[async_trait::async_trait]
 impl ProgressSink for LiveSink {
+    async fn confirm_lossy(&self, candidate: &Candidate, reason: &str) -> bool {
+        let (reply, mut answer) = mpsc::channel(1);
+        let release = &candidate.release;
+        let prompt = LossyPrompt {
+            track: format!("{} / {}", release.artist, release.title),
+            reason: reason.into(),
+            offer: format!(
+                "{}: {}",
+                candidate.source.as_str(),
+                super::views::quality_label(&candidate.quality)
+            ),
+            reply,
+        };
+        if self
+            .events
+            .send(WorkerEvent::ConfirmLossy(self.job, prompt))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        answer.recv().await == Some(true)
+    }
+
     fn on_attempt(&self, source: SourceId) {
         let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
         {
@@ -474,7 +511,7 @@ impl CandidateObserver for ExpandStream {
 }
 
 async fn perform(
-    pipeline: &Pipeline,
+    pipeline: &mut Pipeline,
     id: JobId,
     work: Work,
     tx: &mpsc::Sender<WorkerEvent>,
@@ -491,7 +528,8 @@ async fn perform(
                     .map_err(|e| e.to_string()),
             )
         }
-        Work::Expand(group) => {
+        Work::Expand(group, policy) => {
+            pipeline.set_quality_policy(policy);
             // The sources answer one by one; each answer is offered as a
             // partial (same try_send pattern as the search snapshots), so the
             // TUI can show candidates while slower sources are still working.
@@ -521,9 +559,10 @@ async fn perform(
             )
         }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
-        Work::Downloads(requests) => {
+        Work::Downloads(requests, policy) => {
+            pipeline.set_quality_policy(policy);
             for request in requests {
-                let sink = LiveSink::new(id, request.row, request.source, live.clone());
+                let sink = LiveSink::new(id, request.row, request.source, live.clone(), tx.clone());
                 let report = match request.candidates {
                     Some(candidates) => CandidateReport {
                         candidates,
@@ -790,7 +829,8 @@ mod tests {
     #[tokio::test]
     async fn live_sink_coalesces_and_counts_attempts() {
         let (tx, mut rx) = watch::channel(None);
-        let sink = LiveSink::new(7, 3, SourceId::Soulseek, tx);
+        let (events, _rx) = mpsc::channel(1);
+        let sink = LiveSink::new(7, 3, SourceId::Soulseek, tx, events);
 
         sink.on_attempt(SourceId::Soulseek);
         sink.on_progress(10, Some(100));

@@ -24,7 +24,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::config::{self, Config, Credentials};
+use crate::config::{self, Config, Credentials, QualityPolicy};
 use crate::matching::{GroupKind, ReleaseGroup};
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::DownloadResult;
@@ -101,7 +101,7 @@ impl Screen {
             }
             Screen::Sources => "↑↓ выбор · c проверить · Tab экраны · ? справка · q выход",
             Screen::Settings => {
-                "↑↓ выбор · Space источник · e путь · Tab выйти и сохранить · q выход"
+                "↑↓ выбор · Space источник · p качество · e путь · Tab сохранить · q выход"
             }
             Screen::Log => "↑↓ просмотр · PgUp/PgDn страница · Tab экраны · q выход",
         }
@@ -315,6 +315,7 @@ pub struct App {
     expand_found: Option<usize>,
     results_generation: JobId,
     download_job: Option<JobId>,
+    lossy_prompt: Option<worker::LossyPrompt>,
     download_rows: Vec<DownloadRow>,
     sources_job: Option<JobId>,
     activity: String,
@@ -359,6 +360,7 @@ impl App {
             expand_found: None,
             results_generation: 0,
             download_job: None,
+            lossy_prompt: None,
             download_rows: Vec::new(),
             sources_job: None,
             activity: String::new(),
@@ -438,6 +440,21 @@ impl App {
     /// Handles one key press; performs no I/O and no network access.
     pub fn on_key(&mut self, key: KeyEvent) -> Result<()> {
         if key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+
+        if let Some(prompt) = &self.lossy_prompt {
+            let allow = match key.code {
+                KeyCode::Char('y' | 'Y' | 'д' | 'Д') => true,
+                KeyCode::Char('n' | 'N' | 'н' | 'Н') | KeyCode::Esc | KeyCode::Enter => false,
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    false
+                }
+                _ => return Ok(()),
+            };
+            let _ = prompt.reply.try_send(allow);
+            self.lossy_prompt = None;
             return Ok(());
         }
 
@@ -575,7 +592,11 @@ impl App {
                     self.scroll_results(len);
                 }
                 KeyCode::Enter | KeyCode::Char('d') => {
-                    self.pending.push(Action::DownloadMarked);
+                    if self.expand_job.is_some() {
+                        self.pending_download = self.expanded;
+                    } else {
+                        self.pending.push(Action::DownloadMarked);
+                    }
                 }
                 KeyCode::Esc => {
                     // Collapsing forgets which release was open.
@@ -636,6 +657,18 @@ impl App {
                 }
                 KeyCode::Up => self.move_settings_selection(-1),
                 KeyCode::Down => self.move_settings_selection(1),
+                KeyCode::Char('p') => {
+                    let policy = &mut self.config.download.quality_policy;
+                    *policy = match *policy {
+                        QualityPolicy::Best => QualityPolicy::LosslessOnly,
+                        QualityPolicy::LosslessOnly => QualityPolicy::Ask,
+                        QualityPolicy::Ask => QualityPolicy::Best,
+                    };
+                    self.expanded = None;
+                    self.candidates.clear();
+                    self.rejected.clear();
+                    self.dirty = true;
+                }
                 KeyCode::Char(' ') => self.toggle_source(),
                 _ => {}
             },
@@ -1079,6 +1112,26 @@ pub fn render(frame: &mut Frame, app: &App) {
     if app.help {
         render_help(frame, area);
     }
+    if let Some(prompt) = &app.lossy_prompt {
+        let width = area.width.min(76);
+        let height = area.height.min(6);
+        let card = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        let inner = usize::from(width.saturating_sub(2));
+        let lines = vec![
+            Line::from(views::truncate(&prompt.track, inner)),
+            Line::from(views::truncate(&prompt.reason, inner)),
+            Line::from(views::truncate(&prompt.offer, inner)),
+            Line::from("y да · n / Esc нет · Enter нет · q выход"),
+        ];
+        let block = Block::bordered().title("Разрешить lossy для трека?");
+        frame.render_widget(Clear, card);
+        frame.render_widget(Paragraph::new(lines).block(block), card);
+    }
 }
 
 /// The `?` overlay: every key on one card.
@@ -1336,7 +1389,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 return;
             }
             app.download_job = Some(id);
-            Some(Work::Downloads(requests))
+            Some(Work::Downloads(requests, app.config.download.quality_policy))
         }
         Action::DownloadRanked { index, candidates } => {
             app.pending_download = None;
@@ -1348,14 +1401,16 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             };
             let (row, title, source) = stage_row(app, id, &group);
             app.download_job = Some(id);
-            Some(Work::Downloads(vec![DownloadRequest {
+            let request = DownloadRequest {
                 row,
                 title,
                 source,
                 group,
                 // The ranked list Expand produced: no second source query.
                 candidates: Some(candidates),
-            }]))
+            };
+            let policy = app.config.download.quality_policy;
+            Some(Work::Downloads(vec![request], policy))
         }
         Action::CheckSources => {
             if app.sources_job.is_some() {
@@ -1427,7 +1482,7 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
             // A new expand counts from nothing; the footer must not carry the
             // previous expansion's counter.
             app.expand_found = None;
-            Some(Work::Expand(group))
+            Some(Work::Expand(group, app.config.download.quality_policy))
         }
     }
 }
@@ -1632,6 +1687,7 @@ impl App {
         }
         if self.download_job == Some(id) {
             self.download_job = None;
+            self.lossy_prompt = None;
             matched = true;
             let state = match &terminal {
                 Terminal::Cancelled => CANCELLED,
@@ -1741,7 +1797,10 @@ impl App {
             // fallbacks stays readable next to the path.
             Ok(result) if !result.path.as_os_str().is_empty() => {
                 item.state = "готово".into();
-                let path = result.path.display().to_string();
+                let mut path = result.path.display().to_string();
+                if let Some(why) = result.lossy_reason {
+                    path = format!("lossy ({why}) · {path}");
+                }
                 item.detail = Some(match views::rejection_summary(&result.rejected_reasons) {
                     Some(summary) => format!("{path} ({summary})"),
                     None => path,
@@ -1888,6 +1947,9 @@ impl App {
                         self.finish_job(id, Terminal::Failed(err));
                     }
                 }
+            }
+            WorkerEvent::ConfirmLossy(job, prompt) if self.download_job == Some(job) => {
+                self.lossy_prompt = Some(prompt);
             }
             WorkerEvent::Download {
                 job,
@@ -2248,6 +2310,7 @@ mod tests {
         DownloadResult {
             path: PathBuf::new(),
             quality: Quality::default(),
+            lossy_reason: None,
             probe: crate::probe::ProbeResult {
                 container: Container::Opus,
                 bit_depth: None,
@@ -2781,6 +2844,7 @@ mod tests {
             result: Ok(DownloadResult {
                 path: PathBuf::new(),
                 quality: Quality::default(),
+                lossy_reason: None,
                 probe: crate::probe::ProbeResult {
                     container: Container::Opus,
                     bit_depth: None,
@@ -2847,6 +2911,7 @@ mod tests {
             result: Ok(DownloadResult {
                 path: path.clone(),
                 quality: Quality::default(),
+                lossy_reason: None,
                 probe: crate::probe::ProbeResult {
                     container: Container::Flac,
                     bit_depth: Some(16),

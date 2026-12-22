@@ -14,12 +14,13 @@
 //!   into the library as-is.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
-use crate::config::Config;
+use crate::config::{Config, QualityPolicy};
 use crate::db::Db;
 use crate::dedup;
 use crate::fetch::ProgressSink;
@@ -48,6 +49,8 @@ pub struct DownloadResult {
     pub path: PathBuf,
     /// Measured quality of the accepted file.
     pub quality: Quality,
+    /// Safe to persist: only source names and failure categories, never download URLs.
+    pub lossy_reason: Option<String>,
     /// Raw probe result of the accepted file.
     pub probe: ProbeResult,
     /// True when at least one candidate failed or lied about its quality.
@@ -83,6 +86,10 @@ impl CandidateReport {
     /// нет доступных потоков" instead of a generic "no candidate".
     pub fn absence_reason(&self) -> String {
         let mut text = String::from("нет подходящего кандидата");
+        if let Some((_, reason)) = self.rejected.first() {
+            text.push_str(": ");
+            text.push_str(reason);
+        }
         for (source, error) in &self.errors {
             text.push_str(&format!("; источник {}: {error}", source.as_str()));
         }
@@ -101,9 +108,16 @@ pub fn candidate_error_line(source: SourceId, error: &str) -> String {
     )
 }
 
-/// Why the ranking dropped a lossy candidate; mirrors the lossless rule of
-/// [`rank_candidates`](crate::quality::rank_candidates), which stays unchanged.
-const LOSSLESS_FILTER_REASON: &str = "отброшен lossless-фильтром: в выдаче есть lossless-кандидаты";
+const LOSSLESS_FILTER_REASON: &str = "lossless_only: загрузка lossy запрещена";
+
+async fn source_request<T>(
+    seconds: u64,
+    request: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(Duration::from_secs(seconds), request)
+        .await
+        .with_context(|| format!("таймаут ответа источника: {seconds} с"))?
+}
 
 impl Pipeline {
     pub fn new(config: Config, db: Db, sources: Vec<Box<dyn Source>>) -> Pipeline {
@@ -117,6 +131,10 @@ impl Pipeline {
     /// The library database, for callers that record or read tracks.
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    pub(crate) fn set_quality_policy(&mut self, policy: QualityPolicy) {
+        self.config.download.quality_policy = policy;
     }
 
     /// One status per registered source, in registration order.
@@ -192,11 +210,14 @@ impl Pipeline {
             .iter()
             .map(|source| async move {
                 let id = source.id();
-                let outcome = if by_text {
-                    source.search_observed(q, observer).await
-                } else {
-                    source.resolve(q).await
-                };
+                let outcome = source_request(self.config.download.timeout_sec, async {
+                    if by_text {
+                        source.search_observed(q, observer).await
+                    } else {
+                        source.resolve(q).await
+                    }
+                })
+                .await;
                 (id, outcome)
             })
             .collect();
@@ -266,14 +287,14 @@ impl Pipeline {
         if let Some(reason) = skip_reason(source.as_ref()) {
             anyhow::bail!("{reason}");
         }
-        let releases = source
-            .resolve(&Query {
-                text: None,
-                url: None,
-                items: vec![item],
-                isrc: None,
-            })
-            .await?;
+        let query = Query {
+            text: None,
+            url: None,
+            items: vec![item],
+            isrc: None,
+        };
+        let releases =
+            source_request(self.config.download.timeout_sec, source.resolve(&query)).await?;
         if releases.is_empty() {
             anyhow::bail!("источник {} не вернул треков", primary.source.as_str());
         }
@@ -338,7 +359,9 @@ impl Pipeline {
             .enumerate()
             .map(|(position, source)| async move {
                 let id = source.id();
-                (position, id, source.candidates(primary).await)
+                let request = source.candidates(primary);
+                let result = source_request(self.config.download.timeout_sec, request).await;
+                (position, id, result)
             })
             .collect();
 
@@ -367,26 +390,15 @@ impl Pipeline {
             }
         }
 
-        // The losers of the ranking stay visible: whoever was filtered out by
-        // the lossless rule is kept with the reason, in candidate order. The
-        // rule itself lives in `rank_candidates` and is not duplicated here —
-        // only observed.
-        let has_lossless = report.candidates.iter().any(|c| c.quality.lossless);
-        if has_lossless {
-            let lossy: Vec<Candidate> = report
-                .candidates
-                .iter()
-                .filter(|c| !c.quality.lossless)
-                .cloned()
-                .collect();
-            for candidate in lossy {
-                report
-                    .rejected
-                    .push((candidate, LOSSLESS_FILTER_REASON.to_string()));
-            }
-        }
-
         report.candidates = rank_candidates(&report.candidates);
+        if self.config.download.quality_policy == QualityPolicy::LosslessOnly {
+            let boundary = report.candidates.partition_point(|c| c.quality.lossless);
+            report.rejected = report
+                .candidates
+                .drain(boundary..)
+                .map(|candidate| (candidate, LOSSLESS_FILTER_REASON.to_string()))
+                .collect();
+        }
         report
     }
 
@@ -420,9 +432,40 @@ impl Pipeline {
         let mut reason: Option<String> = None;
         let mut rejected_reasons: Vec<String> = Vec::new();
         let mut last_probe: Option<ProbeResult> = None;
+        let mut lossless_failures = Vec::new();
+        let mut lossy_reason = None;
 
-        for candidate in candidates {
+        // Direct callers can bypass the candidate report. Keep the two phases
+        // separate even for an unranked slice, preserving order within each.
+        let lossless = candidates.iter().filter(|c| c.quality.lossless);
+        let lossy = candidates.iter().filter(|c| !c.quality.lossless);
+        for candidate in lossless.chain(lossy) {
+            if !candidate.quality.lossless && lossy_reason.is_none() {
+                let why = if lossless_failures.is_empty() {
+                    "lossless не найден".to_string()
+                } else {
+                    format!("lossless недоступен: {}", lossless_failures.join("; "))
+                };
+                let denied = match self.config.download.quality_policy {
+                    QualityPolicy::LosslessOnly => Some(LOSSLESS_FILTER_REASON),
+                    QualityPolicy::Ask if !sink.confirm_lossy(candidate, &why).await => {
+                        Some("ask: нет согласия на загрузку lossy")
+                    }
+                    _ => None,
+                };
+                if let Some(message) = denied {
+                    rejected_reasons.push(message.to_string());
+                    reason = Some(message.to_string());
+                    break;
+                }
+                lossy_reason = Some(why);
+            }
             attempts += 1;
+            let mut record_failure = |category: &str| {
+                if candidate.quality.lossless {
+                    lossless_failures.push(format!("{}: {category}", candidate.source.as_str()));
+                }
+            };
 
             let source = self
                 .sources
@@ -440,6 +483,7 @@ impl Pipeline {
             // touch it. It sits before `download` because a source without
             // credentials may block the runtime while logging in.
             if let Some(skip) = skip_reason(source.as_ref()) {
+                record_failure("источник недоступен");
                 tracing::warn!(reason = %skip, "candidate skipped");
                 rejected = true;
                 rejected_reasons.push(skip.clone());
@@ -463,6 +507,7 @@ impl Pipeline {
             let claim = match source.download_measured(candidate, &tmp_path, sink).await {
                 Ok(measured) => measured.unwrap_or_else(|| candidate.quality.clone()),
                 Err(err) => {
+                    record_failure("ошибка загрузки");
                     let why = format!("download failed: {err:#}");
                     rejected = true;
                     rejected_reasons.push(why.clone());
@@ -479,6 +524,7 @@ impl Pipeline {
             let probed = match probed {
                 Ok(result) => result,
                 Err(err) => {
+                    record_failure("ошибка проверки файла");
                     let why = format!("probe failed: {err:#}");
                     rejected = true;
                     rejected_reasons.push(why.clone());
@@ -500,8 +546,12 @@ impl Pipeline {
             // `is_worse_than_claim` compares the honest measurement against the
             // claim that describes the same file, tolerating only the rounding
             // both sides do when a bitrate is turned into whole kbps.
-            if is_worse_than_claim(&measured, &claim) {
-                let why = if claim.lossless {
+            let unexpected_lossy = candidate.quality.lossless && !measured.lossless;
+            if unexpected_lossy || is_worse_than_claim(&measured, &claim) {
+                record_failure("качество ниже заявленного");
+                let why = if unexpected_lossy {
+                    "источник обещал lossless, получен lossy".to_string()
+                } else if claim.lossless {
                     format!(
                         "claimed {} bit / {} Hz, measured {} bit / {} Hz",
                         show(claim.bit_depth),
@@ -585,18 +635,23 @@ impl Pipeline {
 
             // The single writer of `tracks`: it deduplicates, sets `duplicate_of`
             // and journals the download inside one IMMEDIATE transaction.
-            dedup::register(
+            if measured.lossless {
+                lossy_reason = None;
+            }
+            dedup::register_with_reason(
                 &self.config,
                 &self.db,
                 candidate,
                 &final_path,
                 measured.clone(),
                 candidate.release.duration_sec,
+                lossy_reason.as_deref(),
             )?;
 
             return Ok(DownloadResult {
                 path: final_path,
                 quality: measured,
+                lossy_reason,
                 probe: probed,
                 rejected,
                 reason,
@@ -608,6 +663,7 @@ impl Pipeline {
         Ok(DownloadResult {
             path: PathBuf::new(),
             quality: Quality::default(),
+            lossy_reason: None,
             probe: last_probe.unwrap_or_else(neutral_probe),
             rejected: true,
             reason,

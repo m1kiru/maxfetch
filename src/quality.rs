@@ -113,12 +113,7 @@ mod tests {
 }
 
 pub fn rank_candidates(candidates: &[Candidate]) -> Vec<Candidate> {
-    let has_lossless = candidates.iter().any(|c| c.quality.lossless);
-    let mut kept: Vec<Candidate> = candidates
-        .iter()
-        .filter(|c| !has_lossless || c.quality.lossless)
-        .cloned()
-        .collect();
-    kept.sort_by(|a, b| compare_quality(b, a));
-    kept
+    let mut ranked = candidates.to_vec();
+    ranked.sort_by(|a, b| compare_quality(b, a));
+    ranked
 }

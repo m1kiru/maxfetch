@@ -63,13 +63,33 @@ pub fn register(
     probe_quality: Quality,
     duration_sec: Option<f64>,
 ) -> Result<DedupOutcome> {
+    register_with_reason(
+        config,
+        db,
+        candidate,
+        path,
+        probe_quality,
+        duration_sec,
+        None,
+    )
+}
+
+pub(crate) fn register_with_reason(
+    config: &Config,
+    db: &Db,
+    candidate: &Candidate,
+    path: &Path,
+    probe_quality: Quality,
+    duration_sec: Option<f64>,
+    reason: Option<&str>,
+) -> Result<DedupOutcome> {
     let tx = db.transaction()?;
     let record = record_from(candidate, path, &probe_quality, duration_sec);
     let target = find_target(config, db, &tx, &record)?;
 
     let Some(target) = target else {
         let id = db.insert_track(&record)?;
-        db.log_download(candidate.source, Some(id), "acquired", None)?;
+        db.log_download(candidate.source, Some(id), "acquired", reason)?;
         tx.commit()?;
         return Ok(DedupOutcome::Inserted { id });
     };
@@ -79,7 +99,7 @@ pub fn register(
     let order = compare_quality(candidate, &existing);
 
     let new_id = db.insert_track(&record)?;
-    db.log_download(candidate.source, Some(new_id), "acquired", None)?;
+    db.log_download(candidate.source, Some(new_id), "acquired", reason)?;
 
     let outcome = match order {
         // At equal quality the newer file wins (spec §7.6).

@@ -12,13 +12,19 @@ use anyhow::Context;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::model::SourceId;
+use crate::model::{Candidate, SourceId};
 
 /// Browser-like User-Agent used for every request made through [`http_client`].
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Receives download progress notifications.
+#[async_trait::async_trait]
 pub trait ProgressSink: Send + Sync {
+    /// Called once per track in `ask` mode. A non-interactive sink cannot consent.
+    async fn confirm_lossy(&self, _candidate: &Candidate, _reason: &str) -> bool {
+        false
+    }
+
     /// Called before every transfer attempt, including each fallback candidate.
     ///
     /// A sink uses this to open a new attempt: the bytes reported afterwards

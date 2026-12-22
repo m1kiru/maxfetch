@@ -39,6 +39,7 @@ cargo install --path .
 
 - `$XDG_CONFIG_HOME/maxfetch/config.toml` - настройки, не секреты. Ключи:
   `library.path`, `sources.enabled`, `matching.duration_tolerance_sec`,
+  `download.quality_policy`,
   `matching.require_isrc`, `download.max_concurrency`, `download.retry_attempts`,
   `download.timeout_sec`, `download.stall_timeout_sec`, `youtube.yt_dlp_path`,
   `media.ffmpeg_path`, `telegram.channels`, `telegram.max_search_results`,
@@ -56,6 +57,30 @@ cargo install --path .
   `[prowlarr]`.
 - `$XDG_DATA_HOME/maxfetch/state.db` - база SQLite в режиме WAL: треки, релизы,
   журнал загрузок, пометки дублей.
+
+## Выбор качества
+
+```toml
+[download]
+quality_policy = "best"
+```
+
+`maxfetch` ждёт ответов включённых источников. На поиск и на подбор вариантов
+каждому источнику отводится `download.timeout_sec` секунд на запрос. Если один
+из них не ответил вовремя, остальные результаты сохраняются.
+
+- `best` (по умолчанию): сначала пробует все lossless по убыванию качества.
+  Если ни один не прошёл проверку или их нет, пробует lossy с лучшего битрейта.
+- `lossless_only`: пропускает трек, если не удалось получить lossless.
+- `ask`: перед первой попыткой lossy запрашивает разрешение для этого трека.
+  `y` или `д` разрешает переход, `Enter` отклоняет его. В TUI можно отказаться
+  через `Esc`. Без терминала, с `--json` или `--ndjson-progress` CLI пропускает
+  lossy без запроса. На следующие треки ответ не распространяется.
+
+После сохранения lossy причина выбора записывается в `downloads.reason` в
+`state.db`, выводится в журнале TUI, в `tracks[].lossy_reason` для `--json`
+и в событии `lossy` для `--ndjson-progress`. Если первая попытка не удалась,
+но следующая дала файл, CLI учитывает трек как скачанный.
 
 ## Раскладка библиотеки
 
@@ -114,6 +139,8 @@ SoundCloud, Qobuz, Tidal, Deezer, Beatport, Torrent, Telegram, Archive и Jamend
 - `Esc` - отмена ввода и возврат из раскрытого релиза.
 - `Backspace` - удаление последнего символа при вводе запроса.
 - `Space` в настройках - переключение выбранного источника.
+- `p` в настройках - смена режима качества. При выходе через `Tab` режим
+  сохраняется и применяется к новым загрузкам.
 - `?` - справка по клавишам, `q` - выход.
 
 ## Торрент

@@ -105,8 +105,29 @@ impl Default for MatchingConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPolicy {
+    #[default]
+    Best,
+    LosslessOnly,
+    Ask,
+}
+
+impl QualityPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::LosslessOnly => "lossless_only",
+            Self::Ask => "ask",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadConfig {
+    #[serde(default)]
+    pub quality_policy: QualityPolicy,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: usize,
     #[serde(default = "default_retry_attempts")]
@@ -124,6 +145,7 @@ pub struct DownloadConfig {
 impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
+            quality_policy: QualityPolicy::default(),
             max_concurrency: 4,
             retry_attempts: 3,
             timeout_sec: 60,

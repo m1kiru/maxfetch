@@ -56,10 +56,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, table_area);
 
     if app.candidates.is_empty() {
-        let empty = Paragraph::new(Line::styled(
-            "кандидатов нет: выберите релиз на экране Результаты и нажмите Enter",
-            hint_style(),
-        ));
+        let message = if let Some((_, reason)) = app.rejected.first() {
+            reason.as_str()
+        } else {
+            "кандидатов нет: выберите релиз на экране Результаты и нажмите Enter"
+        };
+        let empty = Paragraph::new(Line::styled(message, hint_style()));
         frame.render_widget(empty, inner);
         return;
     }

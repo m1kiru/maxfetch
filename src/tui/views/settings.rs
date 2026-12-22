@@ -40,6 +40,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 "    e — изменить, Enter — принять, Esc — отменить",
                 hint_style(),
             ),
+            Line::from(format!(
+                "Качество: {} · p сменить режим",
+                app.config.download.quality_policy.as_str()
+            )),
         ]),
         library_area,
     );
