@@ -168,9 +168,85 @@ impl Source for Fake {
     }
 }
 
-/// The lossy candidate that ranking drops must survive in the report together
-/// with the reason naming the lossless filter; the winner stays in
-/// `candidates` unchanged.
+fn with_policy(dir: &Path, policy: &str) -> Config {
+    let raw = format!("[download]\nquality_policy = '{policy}'");
+    let parsed: Config = toml::from_str(&raw).unwrap();
+    let mut config = cfg_in(dir);
+    config.download = parsed.download;
+    config
+}
+
+fn mp3() -> Fake {
+    Fake::flac(SourceId::Qobuz, lossy_quality(96), "sine_128k.mp3")
+}
+
+#[tokio::test]
+async fn best_saves_the_mp3_and_reason_after_a_bad_flac() {
+    let dir = tempfile::tempdir().unwrap();
+    let lying = Fake::flac(
+        SourceId::Soulseek,
+        lossless_quality(24, 96_000),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(mp3()), Box::new(lying)],
+    );
+    let report = pipeline
+        .candidates_reporting(&group(SourceId::Soulseek))
+        .await;
+    assert_eq!(report.candidates.len(), 2);
+    assert!(report.rejected.is_empty());
+    let result = pipeline
+        .download(&report.candidates, &NoopSink)
+        .await
+        .unwrap();
+    assert!(result.path.is_file());
+    assert_eq!(result.quality.container, Container::Mp3);
+    assert_eq!(result.attempts, 2);
+    assert!(result.rejected_reasons[0].contains("claimed"));
+    let reason: String = pipeline
+        .db()
+        .conn()
+        .query_row("SELECT reason FROM downloads", [], |row| row.get(0))
+        .unwrap();
+    assert!(reason.contains("lossless"), "{reason}");
+    assert!(reason.contains("soulseek"), "{reason}");
+}
+
+#[tokio::test]
+async fn strict_never_offers_or_downloads_a_lone_mp3() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = Pipeline::new(
+        with_policy(dir.path(), "lossless_only"),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(mp3())],
+    );
+    let report = pipeline.candidates_reporting(&group(SourceId::Qobuz)).await;
+    assert!(report.candidates.is_empty());
+    assert!(report.absence_reason().contains("lossless_only"));
+    let candidate = &report.rejected[0].0;
+    let result = pipeline.download_one(candidate, &NoopSink).await.unwrap();
+    assert_eq!(result.attempts, 0);
+    assert!(result.path.as_os_str().is_empty());
+}
+
+#[tokio::test]
+async fn ask_without_consent_does_not_start_the_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipeline = Pipeline::new(
+        with_policy(dir.path(), "ask"),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(mp3())],
+    );
+    let candidates = pipeline.candidates(&group(SourceId::Qobuz)).await.unwrap();
+    let result = pipeline.download(&candidates, &NoopSink).await.unwrap();
+    assert_eq!(result.attempts, 0);
+    assert!(result.path.as_os_str().is_empty());
+    assert!(pipeline.db().all_tracks().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn candidate_report_preserves_rejected_with_reason() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,7 +257,7 @@ async fn candidate_report_preserves_rejected_with_reason() {
     );
     let lossy = Fake::flac(SourceId::Qobuz, lossy_quality(128), "sine_128k.mp3");
     let pipeline = Pipeline::new(
-        cfg_in(dir.path()),
+        with_policy(dir.path(), "lossless_only"),
         Db::open_in_memory().unwrap(),
         vec![Box::new(lossless), Box::new(lossy)],
     );

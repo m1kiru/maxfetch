@@ -88,12 +88,13 @@ fn lossy_ranks_by_bitrate_then_rate() {
 }
 
 #[test]
-fn rank_drops_lossy_when_lossless_exists() {
+fn rank_keeps_lossy_after_lossless() {
     let flac = cand(Container::Flac, true, Some(16), Some(44100), None);
     let mp3 = cand(Container::Mp3, false, None, Some(44100), Some(320));
     let ranked = rank_candidates(&[mp3, flac]);
-    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked.len(), 2);
     assert!(ranked[0].quality.lossless);
+    assert!(!ranked[1].quality.lossless);
 }
 
 #[test]

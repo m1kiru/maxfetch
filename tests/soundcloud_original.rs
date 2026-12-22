@@ -101,17 +101,11 @@ fn the_original_outranks_the_aac_transcode() {
     let aac = src
         .aac_candidate(&release())
         .expect("the fixture carries an aac_160k transcode");
-    // §7.4: a lossless candidate present means the ranked list holds only the original.
     let ranked = rank_candidates(&[aac.clone(), lossless]);
-    assert_eq!(
-        ranked.len(),
-        1,
-        "lossy is dropped from the ranked list when a lossless alternative exists"
-    );
+    assert_eq!(ranked.len(), 2);
     assert!(ranked[0].quality.lossless);
     assert_eq!(ranked[0].quality.bit_depth, Some(24));
-    // The AAC candidate still exists for explicit selection: it is the second element the list had, lossless=false.
-    assert!(!aac.quality.lossless);
+    assert_eq!(ranked[1], aac);
     assert!(matches!(
         aac.locator,
         Locator::SoundCloud {
