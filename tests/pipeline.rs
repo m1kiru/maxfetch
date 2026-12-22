@@ -1545,3 +1545,26 @@ fn library_files(root: &Path) -> Vec<PathBuf> {
     }
     found
 }
+
+#[tokio::test]
+async fn an_existing_library_file_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(dir.path());
+    let release = rel(SourceId::Soulseek);
+    let path = maxfetch::library::absolute_path(&cfg.library.path, &release, "flac");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"original").unwrap();
+    let fake = Fake::flac(
+        SourceId::Soulseek,
+        vec![release],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let pipeline = Pipeline::new(cfg, Db::open_in_memory().unwrap(), vec![Box::new(fake)]);
+    let groups = pipeline.search(&text_query("Get Lucky")).await.unwrap();
+    let candidates = pipeline.candidates(&groups[0]).await.unwrap();
+    let result = pipeline.download(&candidates, &NoopSink).await;
+    assert!(result.is_err(), "must report the occupied path");
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert!(pipeline.db().all_tracks().unwrap().is_empty());
+}
