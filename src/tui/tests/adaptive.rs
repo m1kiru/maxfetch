@@ -321,7 +321,10 @@ fn compact_summary_keeps_the_slowest_source_and_remaining_count() {
     let rows = render_rows(&app, 40, 12);
     let summary = rows.iter().find(|s| s.contains("Ждём")).unwrap();
     assert!(summary.contains("soundcloud"), "{summary}");
-    assert!(summary.contains("ошибок") && summary.contains("+2"), "{summary}");
+    assert!(
+        summary.contains("ошибок") && summary.contains("+2"),
+        "{summary}"
+    );
 }
 
 #[test]
