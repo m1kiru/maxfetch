@@ -53,9 +53,7 @@ impl Checkpoint {
                 return false;
             }
         }
-        meta.is_file()
-            && meta.len() == self.offset
-            && meta.modified().ok() == Some(self.modified)
+        meta.is_file() && meta.len() == self.offset && meta.modified().ok() == Some(self.modified)
     }
 
     fn path(&self, library: &Path) -> Option<PathBuf> {
@@ -67,7 +65,8 @@ impl Checkpoint {
             return None;
         }
         let path = library.join(".tmp").join(name);
-        self.matches(&fs::symlink_metadata(&path).ok()?).then_some(path)
+        self.matches(&fs::symlink_metadata(&path).ok()?)
+            .then_some(path)
     }
 }
 
@@ -128,7 +127,12 @@ impl Slot<'_> {
                 .tempfile_in(self.library.join(".tmp"))?;
             let meta = tmp.as_file().metadata()?;
             let saved = Checkpoint {
-                name: tmp.path().file_name().unwrap().to_string_lossy().into_owned(),
+                name: tmp
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
                 object: key,
                 validator: tag,
                 total,
@@ -191,7 +195,10 @@ impl Part {
     }
 
     pub fn append(&mut self, slot: &Slot<'_>, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() as u64 <= self.total() - self.offset(), "лишние байты");
+        ensure!(
+            bytes.len() as u64 <= self.total() - self.offset(),
+            "лишние байты"
+        );
         slot.write(|| {
             ensure!(self.saved.matches(&self.file.metadata()?), "часть заменена");
             self.file.write_all(bytes)?;

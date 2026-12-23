@@ -9,7 +9,6 @@
 //! `release_from_track`, `candidate_from_track`, `format_of_download`) and
 //! the network stays behind the HTTP client, so the tests never touch it.
 
-
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::Value;

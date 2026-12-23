@@ -125,7 +125,9 @@ pub(crate) async fn download(
     } else {
         send(request).await?
     };
-    let full = full.error_for_status().map_err(reqwest::Error::without_url)?;
+    let full = full
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
     ensure!(
         full.status() == StatusCode::OK
             && !full.headers().contains_key(CONTENT_RANGE)
