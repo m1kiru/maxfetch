@@ -100,7 +100,7 @@ impl Screen {
     /// 80 columns so nothing is clipped at the terminal edge.
     pub fn footer_hint(self) -> &'static str {
         match self {
-            Screen::Search => "/ запрос · Enter искать · Tab экраны · ? справка · q выход",
+            Screen::Search => "Enter поиск · Esc команды · Tab экраны",
             Screen::Results => {
                 "↑↓ выбор · Space метка · Enter открыть · d скачать · a лучшее · / запрос · ?"
             }
@@ -1192,7 +1192,10 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
     // The context hint names only the keys for this screen, so it fits 80
     // columns; the global line it replaces was 140 and clipped its tail.
     let hint = match (app.screen, width) {
-        (Screen::Search, 0..60) => "Enter поиск · Esc отмена · Tab экраны",
+        (Screen::Search, _) if app.editing_results => "Enter поиск · Esc к результатам",
+        (Screen::Search, _) if app.search_command_mode && !app.editing => {
+            "/ ввод · Enter поиск · ? · q выход"
+        }
         (Screen::Results, _) if app.selection_warning.is_some() => {
             app.selection_warning.unwrap_or_default()
         }
@@ -1978,6 +1981,15 @@ impl App {
         if self.search_job == Some(id) {
             self.search_job = None;
             self.search_found = None;
+            // On disconnect there is no final report to stop the waiting clocks.
+            if self
+                .search_progress
+                .iter()
+                .flatten()
+                .any(|p| matches!(p.state, SearchState::Waiting(_)))
+            {
+                self.search_progress = None;
+            }
             matched = true;
         }
         if self.expand_job.as_ref().is_some_and(|job| job.0 == id) {

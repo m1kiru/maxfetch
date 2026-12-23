@@ -11,7 +11,7 @@ use super::dashboard::{Mode, with_queue};
 use super::{columns, hint_style, render_scrollbar, truncate};
 use crate::matching::{GroupKind, ReleaseGroup};
 use crate::sources::{SearchProgress, SearchState};
-use crate::tui::App;
+use crate::tui::{App, plural_ru};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
     let (mode, main) = with_queue(frame, area, app);
@@ -152,6 +152,7 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
         return match (app.search_job, &app.search_progress) {
             (Some(_), _) => "Ждём первых ответов".into(),
             (None, Some(_)) => "Нет доступных источников".into(),
+            (None, None) if !app.results_query.is_empty() => "Поиск прерван".into(),
             _ => String::new(),
         };
     }
@@ -167,12 +168,21 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
         format!("Источники: {}/{total}", total - waiting)
     };
     if errors > 0 {
-        line.push_str(&format!(" · ошибок: {errors}"));
+        if compact {
+            let noun = plural_ru(errors, "ошибка", "ошибки", "ошибок");
+            line.push_str(&format!(" {errors} {noun}"));
+        } else {
+            line.push_str(&format!(" · ошибок: {errors}"));
+        }
     }
     if let SearchState::Waiting(start) = sources[0].state {
         let seconds = now.saturating_duration_since(start).as_secs();
         let name = sources[0].source.as_str();
-        line.push_str(&format!(" · Ждём {name} {seconds} с"));
+        if compact {
+            line.push_str(&format!(" Ждём {name} {seconds}с"));
+        } else {
+            line.push_str(&format!(" · Ждём {name} {seconds} с"));
+        }
         if waiting > 1 {
             line.push_str(&format!(" +{}", waiting - 1));
         }
@@ -199,6 +209,8 @@ fn failed(source: &SearchProgress) -> bool {
 fn empty_message(app: &App, sources: &[SearchProgress]) -> &'static str {
     if app.search_job.is_some() {
         "Ждём результаты поиска"
+    } else if app.search_progress.is_none() && !app.results_query.is_empty() {
+        "Повторите поиск (/)"
     } else if app.search_progress.is_none() {
         "Введите запрос на экране «Поиск» (/)"
     } else if sources.is_empty() {
