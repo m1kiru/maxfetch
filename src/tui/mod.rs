@@ -2268,6 +2268,7 @@ mod tests {
 
     mod adaptive;
     mod queue;
+    mod streaming;
 
     /// The first candidate of the group fails, the second is accepted, so
     /// "не добыто" means the list was truncated to one entry.
