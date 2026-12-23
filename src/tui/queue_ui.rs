@@ -67,11 +67,10 @@ impl App {
         let (state, reason) = match stage {
             Stage::Pending if self.queue_paused => ("общая пауза", None),
             Stage::Pending if schedule.retry_at > 0 => ("повтор", Some("временная ошибка сети")),
-            Stage::Pending if entry.attempt > 0 => ("ожидание", Some("передача начнётся заново")),
             Stage::Pending => ("ожидание", None),
             Stage::Running => ("подбор", None),
             Stage::Waiting => ("ждёт подтверждения", Some("Enter: разрешить lossy?")),
-            Stage::Paused => ("пауза", Some("p: начать передачу заново")),
+            Stage::Paused => ("пауза", Some("p: продолжить загрузку")),
             Stage::Cancelled => (CANCELLED, None),
             Stage::Declined => ("пропущено", Some("отказ от lossy")),
             Stage::Failed => unreachable!(),

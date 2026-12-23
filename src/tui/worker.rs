@@ -60,6 +60,8 @@ pub(super) enum Work {
 pub(super) enum Phase {
     /// Bytes are still arriving.
     Transferring,
+    Resuming(u64),
+    Restarted(&'static str),
     /// The transfer ended; the pipeline still has to verify the file.
     Finished,
 }
@@ -374,6 +376,7 @@ struct LiveSink {
 
 struct AttemptState {
     source: SourceId,
+    phase: Phase,
     last_bytes: u64,
     last_at: Instant,
     speed: Option<u64>,
@@ -400,6 +403,7 @@ impl LiveSink {
             attempt: AtomicU64::new(attempt),
             state: Mutex::new(AttemptState {
                 source,
+                phase: Phase::Transferring,
                 last_bytes: 0,
                 last_at: Instant::now(),
                 speed: None,
@@ -417,14 +421,14 @@ impl LiveSink {
         self.state.lock().unwrap().source
     }
 
-    fn publish(&self, phase: Phase) {
+    fn publish(&self) {
         let state = self.state.lock().unwrap();
         let snapshot = DownloadLive {
             job: self.job,
             row: self.row,
             attempt: self.attempt(),
             source: state.source,
-            phase,
+            phase: state.phase,
             transferred: state.transferred,
             total: state.total,
             speed: state.speed,
@@ -443,6 +447,7 @@ impl ProgressSink for LiveSink {
             let mut state = self.state.lock().unwrap();
             *state = AttemptState {
                 source,
+                phase: Phase::Transferring,
                 last_bytes: 0,
                 last_at: Instant::now(),
                 speed: None,
@@ -451,7 +456,25 @@ impl ProgressSink for LiveSink {
             };
         }
         debug_assert!(attempt >= 1);
-        self.publish(Phase::Transferring);
+        self.publish();
+    }
+
+    fn on_resume(&self, offset: u64, total: u64) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.phase = Phase::Resuming(offset);
+            state.transferred = offset;
+            state.total = Some(total);
+            state.last_bytes = offset;
+            state.last_at = Instant::now();
+            state.speed = None;
+        }
+        self.publish();
+    }
+
+    fn on_restart(&self, reason: &'static str) {
+        self.state.lock().unwrap().phase = Phase::Restarted(reason);
+        self.publish();
     }
 
     fn on_progress(&self, transferred: u64, total: Option<u64>) {
@@ -468,7 +491,7 @@ impl ProgressSink for LiveSink {
             state.transferred = transferred;
             state.total = total;
         }
-        self.publish(Phase::Transferring);
+        self.publish();
     }
 
     fn on_finished(&self, transferred: u64) {
@@ -476,9 +499,10 @@ impl ProgressSink for LiveSink {
             let mut state = self.state.lock().unwrap();
             state.transferred = transferred;
             state.speed = None;
+            state.phase = Phase::Finished;
         }
         // The transfer is over, but the pipeline has not verified the file yet.
-        self.publish(Phase::Finished);
+        self.publish();
     }
 }
 

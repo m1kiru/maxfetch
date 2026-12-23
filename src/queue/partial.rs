@@ -70,14 +70,33 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn discard(db: &Db, library: &Path, id: i64) -> Result<()> {
+pub(crate) fn discard(db: &Db, library: &Path, id: i64) -> Result<bool> {
     if let Some(saved) = Checkpoint::read(db, id)?
         && let Some(path) = saved.path(library)
     {
         fs::remove_file(path)?;
     }
-    db.conn()
+    let removed = db
+        .conn()
         .execute("DELETE FROM download_parts WHERE job_id = ?1", [id])?;
+    Ok(removed != 0)
+}
+
+// Shutdown can fall between committing a cancellation and removing its prefix.
+pub(super) fn clean_retired(db: &Db, library: &Path) -> Result<()> {
+    let mut stmt = db.conn().prepare(
+        "SELECT p.job_id FROM download_parts p JOIN download_queue q ON q.id = p.job_id
+         WHERE q.library = ?1 AND (q.state IN ('cancelled','completed') OR
+           (q.state = 'skipped' AND q.reason = 'отказ от lossy'))",
+    )?;
+    let ids = stmt
+        .query_map([library.to_string_lossy()], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        if let Err(error) = discard(db, library, id) {
+            tracing::warn!(id, %error, "не удалось убрать часть завершённой загрузки");
+        }
+    }
     Ok(())
 }
 
@@ -102,21 +121,33 @@ impl Slot<'_> {
         })
     }
 
-    pub fn clear(&self) -> Result<()> {
+    pub fn clear(&self) -> Result<bool> {
         self.write(|| discard(self.db, self.library, self.ticket.id))
     }
 
-    pub fn reopen(&self, key: Fingerprint) -> Result<Option<Part>> {
+    pub fn reopen(
+        &self,
+        key: Fingerprint,
+        restart: impl FnOnce(&'static str),
+    ) -> Result<Option<Part>> {
         let Some(saved) = Checkpoint::read(self.db, self.ticket.id)? else {
+            if self.ticket.run > 1 {
+                restart("нет сохранённой части");
+            }
             return Ok(None);
         };
-        let part = (key == saved.object && saved.offset > 0 && saved.offset < saved.total)
-            .then(|| Part::verify(self.library, saved))
-            .flatten();
-        if part.is_none() {
-            self.clear()?;
-        }
-        Ok(part)
+        let reason = if saved.object != key {
+            "другой файл или формат"
+        } else if saved.offset == 0 || saved.offset >= saved.total {
+            "нет неполной передачи"
+        } else if let Some(part) = Part::verify(self.library, saved) {
+            return Ok(Some(part));
+        } else {
+            "часть не прошла проверку"
+        };
+        self.clear()?;
+        restart(reason);
+        Ok(None)
     }
 
     pub fn create(&self, key: Fingerprint, tag: Fingerprint, total: u64) -> Result<Part> {

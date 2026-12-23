@@ -89,15 +89,20 @@ pub(crate) async fn download(
     sink: &dyn ProgressSink,
 ) -> Result<Option<Quality>> {
     let Some(key) = object(candidate) else {
-        slot.clear()?;
+        if slot.clear()? || slot.ticket.run > 1 {
+            sink.on_restart("для источника нет докачки");
+        }
         return source.download_measured(candidate, dest, sink).await;
     };
     let Some(request) = source.http_request(candidate).await? else {
-        slot.clear()?;
+        if slot.clear()? || slot.ticket.run > 1 {
+            sink.on_restart("нет прямой ссылки");
+        }
         return source.download_measured(candidate, dest, sink).await;
     };
     let request = request.header(ACCEPT_ENCODING, "identity");
-    let full = if let Some(part) = slot.reopen(key)? {
+    let previous = slot.reopen(key, |reason| sink.on_restart(reason))?;
+    let full = if let Some(part) = previous {
         let range = request
             .try_clone()
             .context("не удалось повторить GET")?
@@ -105,17 +110,29 @@ pub(crate) async fn download(
         let response = send(range).await?;
         match response.status() {
             StatusCode::PARTIAL_CONTENT if exact_suffix(&response, &part) => {
-                sink.on_progress(part.offset(), Some(part.total()));
+                sink.on_resume(part.offset(), part.total());
                 stream(&slot, part, response, dest, sink).await?;
                 return Ok(None);
             }
             StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {
+                let reason = if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                    "диапазон недоступен"
+                } else if validator(&response) != Some(part.tag()) {
+                    "версия не подтверждена"
+                } else {
+                    "неверный диапазон"
+                };
+                sink.on_restart(reason);
                 drop(response);
                 drop(part);
                 slot.clear()?;
                 send(request).await?
             }
             StatusCode::OK => {
+                sink.on_restart(match validator(&response) {
+                    Some(tag) if tag != part.tag() => "файл изменился",
+                    _ => "сервер вернул весь файл",
+                });
                 drop(part);
                 slot.clear()?;
                 response

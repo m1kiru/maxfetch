@@ -127,7 +127,7 @@ impl Task {
             Operation::Cancel(_)
                 if matches!(
                     stage,
-                    Stage::Pending | Stage::Paused | Stage::Running | Stage::Waiting
+                    Stage::Pending | Stage::Paused | Stage::Running | Stage::Waiting | Stage::Failed
                 ) =>
             {
                 self.interrupt(pipeline, Stage::Cancelled)?;
@@ -303,6 +303,17 @@ impl Manager {
             anyhow::bail!("задание уже завершено или недоступно");
         };
         task.control(&self.pipeline, op, self.priority)?;
+        // The durable state has changed; the previous run can no longer append bytes.
+        if matches!(task.request.stage, Stage::Cancelled | Stage::Declined)
+            && let Some(id) = task.request.queue_id
+            && let Err(error) = self.pipeline.session.write(|| {
+                queue::partial::discard(self.pipeline.db(), &task.library, id)
+            })
+        {
+            self.events.push(WorkerEvent::Notice(format!(
+                "не удалось удалить часть файла: {error}"
+            )));
+        }
         self.events.push(task.status());
         if task.request.stage == Stage::Cancelled && task.active.is_none() {
             self.tasks.remove(&row);

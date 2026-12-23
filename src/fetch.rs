@@ -33,6 +33,13 @@ pub trait ProgressSink: Send + Sync {
     /// belong to `source` alone and never to the previous attempt.
     fn on_attempt(&self, _source: SourceId) {}
 
+    /// A verified prefix counts towards completion but not current network speed.
+    fn on_resume(&self, offset: u64, total: u64) {
+        self.on_progress(offset, Some(total));
+    }
+
+    fn on_restart(&self, _reason: &'static str) {}
+
     /// Called after every received chunk with the cumulative byte count and the
     /// advertised total size, when known.
     fn on_progress(&self, transferred: u64, total: Option<u64>);

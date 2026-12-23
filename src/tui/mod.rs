@@ -1884,15 +1884,18 @@ impl App {
         row.attempt = live.attempt;
         row.stage = Stage::Running;
         let item = &mut self.downloads[row.index];
-        item.detail = None;
         item.source = live.source;
         item.transferred = live.transferred;
         item.total = live.total;
         item.speed = live.speed;
         item.state = match live.phase {
-            Phase::Transferring => "загрузка".into(),
-            // The transfer is over, but the file is not verified yet.
             Phase::Finished => "проверка".into(),
+            _ => "загрузка".into(),
+        };
+        item.detail = match live.phase {
+            Phase::Resuming(offset) => Some(format!("докачка с {}", views::human_size(offset))),
+            Phase::Restarted(reason) => Some(format!("с нуля: {reason}")),
+            _ => None,
         };
         self.refresh_activity();
     }

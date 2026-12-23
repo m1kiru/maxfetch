@@ -165,7 +165,11 @@ fn details(item: &DownloadItem, row: Option<&DownloadRow>) -> Line<'static> {
         parts.push(format!("попытка {}", row.attempt));
     }
     if let Some(detail) = &item.detail {
-        parts.push(detail.clone());
+        if item.state == "загрузка" {
+            parts.insert(0, detail.clone());
+        } else {
+            parts.push(detail.clone());
+        }
     }
     Line::from(format!("  {}", parts.join(" · ")))
 }

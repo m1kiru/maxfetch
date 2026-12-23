@@ -238,9 +238,10 @@ pub(crate) fn restore(db: &Db, config: &Config) -> Result<Vec<Job>> {
     // A pending publication must be reconciled before the network queue is built.
     if let Some(root) = &root {
         publication::recover(db, config, root)?;
+        partial::clean_retired(db, root)?;
     }
     db.conn().execute(
-        "UPDATE download_queue SET state = 'pending', reason = 'передача начнётся заново'
+        "UPDATE download_queue SET state = 'pending', reason = 'повторный подбор файла'
          WHERE state IN ('running','waiting')",
         [],
     )?;
