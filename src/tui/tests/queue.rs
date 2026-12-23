@@ -324,3 +324,97 @@ async fn a_background_question_does_not_take_over_a_search_field() {
     h.until(|app| app.downloads[0].state == "пропущено").await;
     assert!(h.transfers.try_recv().is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reconnect_keeps_the_transfer_and_idle_releases_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut h = Harness::new(config_in(dir.path()), &path);
+    h.add(&["A"]);
+    let a = h.next().await;
+    h.until(|app| app.downloads[0].transferred == 25).await;
+    let (mut console, owner) = background::testing::Console::start(dir.path(), h.app, h.worker);
+    let user = async {
+        console.expect("25%").await;
+        console.check_busy().await;
+        console.detach().await;
+        console.check_reconnect().await;
+        console.expect("25%").await;
+        assert!(!a.finish.is_closed());
+        console.detach().await;
+        a.finish.send(Ok(())).unwrap();
+    };
+    let ((), result) = timeout(Duration::from_secs(5), async { tokio::join!(user, owner) })
+        .await
+        .unwrap();
+    result.unwrap();
+    assert!(h.transfers.try_recv().is_err());
+    let store = crate::queue::Store::open(&path).unwrap();
+    let receipt: (i64, String) = store
+        .db
+        .conn()
+        .query_row("SELECT run, state FROM download_queue", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(receipt, (1, "completed".into()));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn background_leaves_lossy_waiting_without_a_transfer_or_a_live_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut config = config_in(dir.path());
+    config.download.quality_policy = QualityPolicy::Ask;
+    config.download.max_concurrency = 1;
+    let mut h = Harness::new(config, &path);
+    h.add(&["A"]);
+    let a = h.next().await;
+    h.ranked("B", false);
+    let (mut console, owner) = background::testing::Console::start(dir.path(), h.app, h.worker);
+    let user = async {
+        console.detach().await;
+        a.finish.send(Ok(())).unwrap();
+    };
+    let ((), result) = timeout(Duration::from_secs(5), async { tokio::join!(user, owner) })
+        .await
+        .unwrap();
+    result.unwrap();
+    assert!(h.transfers.try_recv().is_err());
+    let store = crate::queue::Store::open(&path).unwrap();
+    let waiting: i64 = store
+        .db
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM download_queue WHERE state='waiting' AND approved=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(waiting, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pause_before_background_refuses_detach_and_preserves_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut h = Harness::new(config_in(dir.path()), &path);
+    h.add(&["A"]);
+    let _a = h.next().await;
+    let (mut console, owner) = background::testing::Console::start(dir.path(), h.app, h.worker);
+    let user = async {
+        console.key('P').await;
+        console.key('B').await;
+        console.expect("Нажмите P").await;
+        console.key('q').await;
+    };
+    let ((), result) = timeout(Duration::from_secs(5), async { tokio::join!(user, owner) })
+        .await
+        .unwrap();
+    result.unwrap();
+    let store = crate::queue::Store::open(&path).unwrap();
+    assert!(crate::queue::paused(&store.db).unwrap());
+}

@@ -91,8 +91,7 @@ impl Drop for Console {
     }
 }
 
-#[test]
-fn closing_the_terminal_keeps_only_explicit_background_work() {
+fn scheduled_retry() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().join("maxfetch");
     let mut config = Config::default();
@@ -109,6 +108,13 @@ fn closing_the_terminal_keeps_only_explicit_background_work() {
             [config.library.path.to_str().unwrap(), release],
         )
         .unwrap();
+    home
+}
+
+#[test]
+fn closing_the_terminal_keeps_only_explicit_background_work() {
+    let home = scheduled_retry();
+    let data = home.path().join("maxfetch");
     let mut first = Console::open(home.path());
     first.expect("Поиск");
     first.input.write_all(b"\t\t\t").unwrap();
@@ -120,4 +126,19 @@ fn closing_the_terminal_keeps_only_explicit_background_work() {
     second.expect("Night Train");
     second.exit(b"q");
     lock.try_lock().expect("q must release the queue");
+}
+
+#[test]
+fn losing_the_client_does_not_enable_background_downloads() {
+    let home = scheduled_retry();
+    let client = Console::open(home.path());
+    client.expect("Поиск");
+    let lock = File::open(home.path().join("maxfetch/state.queue.lock")).unwrap();
+    assert!(lock.try_lock().is_err());
+    drop(client);
+    let end = Instant::now() + Duration::from_secs(3);
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < end, "owner survived without permission");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

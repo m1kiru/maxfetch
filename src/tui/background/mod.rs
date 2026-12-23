@@ -2,6 +2,8 @@
 //! transfers until a normal exit or the last background job finishes.
 mod display;
 mod owner;
+#[cfg(test)]
+pub(super) mod testing;
 mod wire;
 
 use std::io::{ErrorKind, Write};
