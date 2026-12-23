@@ -418,3 +418,26 @@ async fn pause_before_background_refuses_detach_and_preserves_control() {
     let store = crate::queue::Store::open(&path).unwrap();
     assert!(crate::queue::paused(&store.db).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_late_background_approval_cannot_detach_after_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut h = Harness::new(config_in(dir.path()), &path);
+    h.add(&["A"]);
+    let _a = h.next().await;
+    h.key(0, 'B');
+    h.app.worker_failed("нет ответа от очереди".into());
+    // The manager replies to B before it sends the subsequent pause event.
+    h.worker.manage(Operation::ToggleAll).unwrap();
+    let (mut console, owner) = background::testing::Console::start(dir.path(), h.app, h.worker);
+    let user = async {
+        console.expect("P продолжить").await;
+        console.key('q').await;
+    };
+    let ((), result) = timeout(Duration::from_secs(5), async { tokio::join!(user, owner) })
+        .await
+        .unwrap();
+    result.unwrap();
+}
