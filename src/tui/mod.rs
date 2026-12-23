@@ -316,7 +316,7 @@ pub struct App {
     pub sources_selected: usize,
     pub should_quit: bool,
     #[cfg(target_os = "linux")]
-    detaching: bool,
+    detach: background::Detach,
     pub(crate) marked: BTreeSet<usize>,
     pub(crate) pending: Vec<Action>,
     pub(crate) editing: bool,
@@ -371,7 +371,7 @@ impl App {
             sources_selected: 0,
             should_quit: false,
             #[cfg(target_os = "linux")]
-            detaching: false,
+            detach: background::Detach::Attached,
             marked: BTreeSet::new(),
             pending: Vec::new(),
             editing: false,
@@ -471,8 +471,9 @@ impl App {
         }
 
         #[cfg(target_os = "linux")]
-        if self.detaching && key.code != KeyCode::Char('q') {
-            return Ok(());
+        match self.detach {
+            background::Detach::Checking(_) if key.code != KeyCode::Char('q') => return Ok(()),
+            _ => self.detach = background::Detach::Attached,
         }
 
         if let Some(prompt) = self.prompts.front() {
@@ -1169,6 +1170,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
     .join(" · ");
+    #[cfg(target_os = "linux")]
+    let status = match app.detach {
+        background::Detach::Checking(_) => "Проверяю очередь перед выходом в фон".into(),
+        background::Detach::Refused(reason) => reason.into(),
+        background::Detach::Attached => status,
+    };
     let footer = vec![
         Line::styled(hint, views::hint_style()),
         Line::styled(views::truncate_middle(&status, width), views::hint_style()),
@@ -1618,17 +1625,16 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             Some(Work::CheckSources)
         }
         Action::Manage(op) => {
-            match worker.manage(op) {
+            match (op, worker.manage(op)) {
                 #[cfg(target_os = "linux")]
-                Ok(()) if op == Operation::Background => {
-                    app.detaching = true;
-                    app.activity = "Проверяю очередь перед выходом в фон".into();
+                (Operation::Background(sent), Ok(())) => {
+                    app.detach = background::Detach::Checking(sent);
                 }
-                Ok(()) if matches!(op, Operation::Answer(..)) => {
+                (Operation::Answer(..), Ok(())) => {
                     app.prompts.pop_front();
                 }
-                Ok(()) => {}
-                Err(error) => app.apply_worker_event(WorkerEvent::Notice(error.to_string())),
+                (_, Ok(())) => {}
+                (_, Err(error)) => app.apply_worker_event(WorkerEvent::Notice(error.to_string())),
             }
             return;
         }
@@ -1974,7 +1980,7 @@ impl App {
     fn worker_failed(&mut self, error: String) {
         #[cfg(target_os = "linux")]
         {
-            self.detaching = false;
+            self.detach = background::Detach::Attached;
         }
         self.pending_download = None;
         self.prompts.clear();

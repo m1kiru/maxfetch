@@ -441,3 +441,26 @@ async fn a_late_background_approval_cannot_detach_after_an_error() {
         .unwrap();
     result.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_background_request_keeps_the_console_and_allows_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut h = Harness::new(config_in(dir.path()), &path);
+    h.add(&["A"]);
+    let a = h.next().await;
+    let sent = std::time::Instant::now() - Duration::from_secs(6);
+    let request = Action::Manage(Operation::Background(sent));
+    apply_action(&mut h.app, &h.worker, request);
+    let (mut console, owner) = background::testing::Console::start(dir.path(), h.app, h.worker);
+    let user = async {
+        console.expect("Нет ответа от очереди").await;
+        console.detach().await;
+        a.finish.send(Ok(())).unwrap();
+    };
+    let ((), result) = timeout(Duration::from_secs(5), async { tokio::join!(user, owner) })
+        .await
+        .unwrap();
+    result.unwrap();
+}

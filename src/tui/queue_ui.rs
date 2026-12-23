@@ -5,7 +5,7 @@ impl App {
     pub(super) fn queue_key(&mut self, key: char) {
         let op = match (key, self.downloads_selected.map(|row| row as u64)) {
             #[cfg(target_os = "linux")]
-            ('B', _) => Operation::Background,
+            ('B', _) => Operation::Background(std::time::Instant::now()),
             ('P', _) => Operation::ToggleAll,
             ('p', Some(row)) => Operation::Toggle(row),
             ('x', Some(row)) => Operation::Cancel(row),

@@ -13,7 +13,7 @@ use crate::queue::{Schedule, Ticket};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     #[cfg(target_os = "linux")]
-    Background,
+    Background(Instant),
     ToggleAll,
     Toggle(u64),
     Cancel(u64),
@@ -262,10 +262,11 @@ impl Manager {
     fn control(&mut self, op: Operation) -> Result<()> {
         let row = match op {
             #[cfg(target_os = "linux")]
-            Operation::Background => {
+            Operation::Background(sent) => {
                 // This decision is ordered after all earlier add/pause/cancel commands.
                 self.notify_idle = self.has_work();
-                self.events.push(WorkerEvent::Background(self.notify_idle));
+                self.events
+                    .push(WorkerEvent::Background(sent, self.notify_idle));
                 return Ok(());
             }
             Operation::ToggleAll => {

@@ -21,6 +21,23 @@ use wire::{MAX_FRAME, Open, Reply, VERSION, receive, send};
 pub const OWNER_ARG: &str = "--internal-tui-owner";
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Detach {
+    Attached,
+    Checking(std::time::Instant),
+    Refused(&'static str),
+}
+
+impl Detach {
+    fn expire(&mut self) {
+        if let Self::Checking(sent) = self
+            && sent.elapsed() >= LIMIT
+        {
+            *self = Self::Refused("Нет ответа от очереди. Повторите B.");
+        }
+    }
+}
+
 fn uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }

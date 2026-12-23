@@ -95,6 +95,7 @@ async fn attached(
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     let mut connected = true;
     while !app.should_quit {
+        app.detach.expire();
         let frame = display.draw(app)?;
         if !frame.is_empty() {
             send(&mut tx, &Reply::Draw(frame)).await?;
@@ -113,16 +114,21 @@ async fn attached(
                 _ => continue,
             },
             event = worker.events.recv(), if connected => match event {
-                Some(WorkerEvent::Background(allowed)) => {
-                    app.detaching = false;
+                Some(WorkerEvent::Background(sent, allowed)) => {
+                    app.detach.expire();
+                    if app.detach != Detach::Checking(sent) {
+                        continue;
+                    }
                     if allowed {
+                        app.detach = Detach::Attached;
                         return Ok(());
                     }
                     let reason = if app.queue_paused {
-                        "Очередь на паузе. Нажмите P для продолжения."
+                        "Очередь на паузе. Нажмите P."
                     } else {
-                        "Нет активных загрузок или повторов для фона."
+                        "Нет активных загрузок или повторов."
                     };
+                    app.detach = Detach::Refused(reason);
                     UiEvent::Worker(Some(WorkerEvent::Notice(reason.into())))
                 }
                 other => {

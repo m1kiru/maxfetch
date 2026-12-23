@@ -115,7 +115,7 @@ pub(super) enum WorkerEvent {
     Last(DownloadLive),
     Paused(bool),
     #[cfg(target_os = "linux")]
-    Background(bool),
+    Background(Instant, bool),
     #[cfg(target_os = "linux")]
     Idle,
     Notice(String),
