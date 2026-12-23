@@ -83,7 +83,7 @@ pub struct Db {
     conn: Connection,
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const TRACK_COLUMNS: &str = "id, isrc, match_key, title, artist, album, track_no, \
     duration_sec, lossless, container, bit_depth, sample_rate, bitrate_kbps, \
@@ -242,6 +242,10 @@ impl Db {
                reason      TEXT,
                intent      TEXT,
                track_id    INTEGER REFERENCES tracks(id) ON DELETE SET NULL
+             );
+             CREATE TABLE IF NOT EXISTS download_parts (
+               job_id INTEGER PRIMARY KEY REFERENCES download_queue(id) ON DELETE CASCADE,
+               checkpoint TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )

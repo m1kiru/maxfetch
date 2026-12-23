@@ -9,14 +9,12 @@
 //! `release_from_track`, `candidate_from_track`, `format_of_download`) and
 //! the network stays behind the HTTP client, so the tests never touch it.
 
-use std::path::Path;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::config::{JamendoConfig, JamendoCredentials};
-use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
 
@@ -423,15 +421,13 @@ impl Source for JamendoSource {
             .collect())
     }
 
-    async fn download(
+    async fn http_request(
         &self,
         candidate: &Candidate,
-        dest: &Path,
-        sink: &dyn ProgressSink,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
         let Locator::Jamendo { url, .. } = &candidate.locator else {
             anyhow::bail!("jamendo: кандидат без локатора Jamendo");
         };
-        crate::fetch::download_to_file(&self.client, url, dest, sink).await
+        Ok(Some(self.client.get(url)))
     }
 }

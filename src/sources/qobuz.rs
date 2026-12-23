@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::config::{Credentials, QobuzCredentials};
-use crate::fetch::{self, ProgressSink};
+use crate::fetch;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 
@@ -843,12 +843,10 @@ impl Source for QobuzSource {
         }])
     }
 
-    async fn download(
+    async fn http_request(
         &self,
         candidate: &Candidate,
-        dest: &Path,
-        sink: &dyn ProgressSink,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
         let Locator::Qobuz {
             track_id,
             format_id,
@@ -860,6 +858,6 @@ impl Source for QobuzSource {
             .ok_or_else(|| anyhow!("qobuz: неизвестный format_id {format_id}"))?;
         let session = self.session().await?;
         let url = self.client.stream_url(&session, track_id, format).await?;
-        fetch::download_to_file(&self.http, &url, dest, sink).await
+        Ok(Some(self.http.get(url)))
     }
 }

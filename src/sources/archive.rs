@@ -10,14 +10,12 @@
 //! stays behind the HTTP client, so the tests never touch it.
 
 use std::cmp::Ordering;
-use std::path::Path;
 
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::config::ArchiveConfig;
-use crate::fetch::ProgressSink;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
 
@@ -584,12 +582,10 @@ impl Source for ArchiveSource {
         Ok(vec![candidate])
     }
 
-    async fn download(
+    async fn http_request(
         &self,
         candidate: &Candidate,
-        dest: &Path,
-        sink: &dyn ProgressSink,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
         let Locator::Archive {
             identifier,
             file_name,
@@ -598,6 +594,6 @@ impl Source for ArchiveSource {
             bail!("Internet Archive: чужой локатор");
         };
         let url = download_url(identifier, file_name);
-        crate::fetch::download_to_file(&self.client, &url, dest, sink).await
+        Ok(Some(self.client.get(url)))
     }
 }

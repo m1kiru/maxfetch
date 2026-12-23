@@ -11,6 +11,7 @@ use crate::db::Db;
 use crate::model::{Release, SourceId};
 use crate::publication;
 
+pub(crate) mod partial;
 #[cfg(test)]
 pub(crate) mod tests;
 

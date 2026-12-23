@@ -622,7 +622,19 @@ impl Pipeline {
             // Sources that remux on the way in (YouTube) hand back a claim
             // measured from the finished file; everyone else keeps the claim
             // their candidate carried.
-            let claim = match source.download_measured(candidate, &tmp_path, sink).await {
+            let transfer = if let Some(ticket) = round.ticket {
+                let slot = crate::queue::partial::Slot {
+                    db: &self.db,
+                    session: &self.session,
+                    library: &self.config.library.path,
+                    ticket,
+                };
+                crate::fetch::resume::download(slot, source.as_ref(), candidate, &tmp_path, sink)
+                    .await
+            } else {
+                source.download_measured(candidate, &tmp_path, sink).await
+            };
+            let claim = match transfer {
                 Ok(measured) => measured.unwrap_or_else(|| candidate.quality.clone()),
                 Err(err) => {
                     if round.retry && transient(&err) {

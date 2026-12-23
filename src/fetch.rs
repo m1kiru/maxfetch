@@ -5,6 +5,8 @@
 //! after a complete transfer. An interrupted transfer never leaves a file
 //! under the destination name.
 
+pub(crate) mod resume;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -61,14 +63,27 @@ pub async fn download_to_file(
     dest: &Path,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<()> {
-    let response = client
-        .get(url)
+    download_request(client.get(url), dest, sink).await
+}
+
+pub(crate) async fn download_request(
+    request: reqwest::RequestBuilder,
+    dest: &Path,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<()> {
+    let response = request
         .send()
         .await
-        .with_context(|| format!("request failed for {url}"))?
-        .error_for_status()
-        .with_context(|| format!("server returned an error for {url}"))?;
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
+    write_response(response, dest, sink).await
+}
 
+async fn write_response(
+    response: reqwest::Response,
+    dest: &Path,
+    sink: &dyn ProgressSink,
+) -> anyhow::Result<()> {
     let total = response.content_length();
     let part = dest.with_extension("part");
 
@@ -87,7 +102,7 @@ pub async fn download_to_file(
     let mut transferred: u64 = 0;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.with_context(|| format!("failed to read body from {url}"))?;
+        let bytes = chunk.map_err(reqwest::Error::without_url)?;
         file.write_all(&bytes)
             .await
             .with_context(|| format!("failed to write {}", part.display()))?;

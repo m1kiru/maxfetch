@@ -194,6 +194,14 @@ pub trait Source: Send + Sync {
     /// Lists the downloadable candidates for `release`.
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>>;
 
+    /// Only opt in when the body is the final audio file, not an archive or a stream to remux.
+    async fn http_request(
+        &self,
+        _candidate: &Candidate,
+    ) -> anyhow::Result<Option<reqwest::RequestBuilder>> {
+        Ok(None)
+    }
+
     /// Downloads `candidate` into `dest`, reporting progress to `sink`.
     ///
     /// `dest` is the path already chosen by the caller; creating directories,
@@ -203,7 +211,13 @@ pub trait Source: Send + Sync {
         candidate: &Candidate,
         dest: &Path,
         sink: &dyn ProgressSink,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<()> {
+        let request = self
+            .http_request(candidate)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("источник не поддерживает загрузку"))?;
+        crate::fetch::download_request(request, dest, sink).await
+    }
 
     /// Downloads `candidate` into `dest` and reports the quality measured from
     /// the bytes on disk, when the source can measure them.
