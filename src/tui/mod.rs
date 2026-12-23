@@ -2266,6 +2266,7 @@ mod tests {
     use crate::pipeline::Pipeline;
     use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
+    mod adaptive;
     mod queue;
 
     /// The first candidate of the group fails, the second is accepted, so
