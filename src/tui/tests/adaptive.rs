@@ -300,3 +300,50 @@ fn pages_follow_the_current_viewport_and_reclaim_empty_queue_space() {
     assert!(!screen.contains("Загрузки"));
     assert_eq!(screen.matches("[ ] ").count(), 5);
 }
+
+#[test]
+fn compact_summary_keeps_the_slowest_source_and_remaining_count() {
+    let mut app = dashboard();
+    let now = Instant::now();
+    let progress = SourceId::ALL.into_iter().map(|source| {
+        let state = match source {
+            SourceId::SoundCloud => SearchState::Waiting(now - Duration::from_secs(125)),
+            SourceId::Jamendo | SourceId::Tidal => SearchState::Waiting(now),
+            _ => SearchState::Failed(Duration::from_secs(1)),
+        };
+        SearchProgress {
+            source,
+            state,
+            records: 0,
+        }
+    });
+    app.search_progress = Some(progress.collect());
+    let rows = render_rows(&app, 40, 12);
+    let summary = rows.iter().find(|s| s.contains("Ждём")).unwrap();
+    assert!(summary.contains("soundcloud"), "{summary}");
+    assert!(summary.contains("ошибок") && summary.contains("+2"), "{summary}");
+}
+
+#[test]
+fn disconnected_worker_stops_the_search_clock() {
+    let mut app = dashboard();
+    app.groups.clear();
+    app.apply_worker_event(WorkerEvent::Failed("исполнитель отключился".into()));
+    let frame = render_text(&app);
+    assert!(frame.contains("исполнитель отключился"));
+    assert!(!frame.to_lowercase().contains("ждём"));
+    assert!(!frame.contains("Уточните запрос"));
+}
+
+#[test]
+fn search_hint_only_advertises_quit_in_command_mode() {
+    let mut app = App::new(Config::default());
+    for width in [40, 80] {
+        let frame = render_rows(&app, width, 24).join("\n");
+        assert!(frame.contains("Esc") && !frame.contains("q выход"));
+        key(&mut app, KeyCode::Esc);
+        let commands = render_rows(&app, width, 24).join("\n");
+        assert!(commands.contains("q выход"));
+        key(&mut app, KeyCode::Char('/'));
+    }
+}
