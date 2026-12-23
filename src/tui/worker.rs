@@ -88,7 +88,11 @@ pub(super) struct DownloadLive {
 pub(super) enum WorkerEvent {
     Ready(Vec<SourceStatus>),
     Failed(String),
-    Search(JobId, Result<Vec<ReleaseGroup>, String>, Vec<SearchProgress>),
+    Search(
+        JobId,
+        Result<Vec<ReleaseGroup>, String>,
+        Vec<SearchProgress>,
+    ),
     SearchProgress(JobId, Vec<SearchProgress>),
     /// A full snapshot of the groups found so far, while the job still runs.
     ///
