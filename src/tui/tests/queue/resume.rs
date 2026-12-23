@@ -46,9 +46,15 @@ impl Source for Catalog {
 fn queue(server: &Server) -> Harness {
     let mut config = Config::default();
     config.library.path = server.root.path().into();
+    config.sources.enabled = vec![SourceId::Jamendo.as_str().into()];
     let path = server.root.path().join("state.db");
     let catalog = Catalog(server.candidate("test-private-url"));
-    Harness::with_source(config, &path, Box::new(catalog), mpsc::unbounded_channel().1)
+    Harness::with_source(
+        config,
+        &path,
+        Box::new(catalog),
+        mpsc::unbounded_channel().1,
+    )
 }
 
 #[tokio::test]
