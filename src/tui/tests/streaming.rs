@@ -71,7 +71,7 @@ impl Source for Catalog {
     }
 }
 
-fn catalogs() -> Pipeline {
+pub(super) fn catalogs() -> Pipeline {
     let mut cfg = Config::default();
     cfg.sources.enabled.clear();
     cfg.download.timeout_sec = 1;
