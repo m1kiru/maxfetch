@@ -8,15 +8,17 @@
 
 ## Установка
 
-Готовый бинарник для Linux x86_64 лежит в архиве очередного выпуска на
-странице [Releases](https://github.com/m1kiru/maxfetch/releases):
+Для Linux x86_64 скачайте архив и файл `.sha256` со страницы
+[Releases](https://github.com/m1kiru/maxfetch/releases). В каталоге загрузки выполните:
 
 ```sh
-tar -xzf maxfetch-v0.4.1-x86_64-unknown-linux-gnu.tar.gz
-install -m 755 maxfetch-v0.4.1-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
+sha256sum -c maxfetch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf maxfetch-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin
+install -m 755 maxfetch-v0.5.0-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
 ```
 
-Рядом с архивом публикуется контрольная сумма `.sha256`. Сборка из исходников:
+Сборка из исходников:
 
 ```sh
 cargo install --path .
