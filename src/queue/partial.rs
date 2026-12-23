@@ -33,7 +33,7 @@ fn identity(meta: &Metadata) -> (u64, u64) {
 }
 
 impl Checkpoint {
-    fn read(db: &Db, id: i64) -> Result<Option<Self>> {
+    fn read(db: &Db, id: i64) -> Result<Option<serde_json::Result<Self>>> {
         let data: Option<String> = db
             .conn()
             .query_row(
@@ -42,7 +42,7 @@ impl Checkpoint {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(data.and_then(|value| serde_json::from_str(&value).ok()))
+        Ok(data.map(|value| serde_json::from_str(&value)))
     }
 
     fn matches(&self, meta: &Metadata) -> bool {
@@ -71,11 +71,15 @@ impl Checkpoint {
 }
 
 pub(crate) fn discard(db: &Db, library: &Path, id: i64) -> Result<bool> {
-    if let Some(saved) = Checkpoint::read(db, id)?
+    if let Some(Ok(saved)) = Checkpoint::read(db, id)?
         && let Some(path) = saved.path(library)
     {
         fs::remove_file(path)?;
     }
+    forget(db, id)
+}
+
+fn forget(db: &Db, id: i64) -> Result<bool> {
     let removed = db
         .conn()
         .execute("DELETE FROM download_parts WHERE job_id = ?1", [id])?;
@@ -136,16 +140,26 @@ impl Slot<'_> {
             }
             return Ok(None);
         };
-        let reason = if saved.object != key {
-            "другой файл или формат"
-        } else if saved.offset == 0 || saved.offset >= saved.total {
-            "нет неполной передачи"
-        } else if let Some(part) = Part::verify(self.library, saved) {
-            return Ok(Some(part));
-        } else {
-            "часть не прошла проверку"
+        let reason = match saved {
+            Ok(saved) if saved.object != key => {
+                self.clear()?;
+                "другой файл или формат"
+            }
+            Ok(saved) if saved.offset == 0 || saved.offset >= saved.total => {
+                self.clear()?;
+                "нет подходящей части"
+            }
+            data => {
+                if let Ok(saved) = data
+                    && let Some(part) = Part::verify(self.library, saved)
+                {
+                    return Ok(Some(part));
+                }
+                // Unknown ownership: drop the receipt, never the file.
+                self.write(|| forget(self.db, self.ticket.id))?;
+                "часть не прошла проверку"
+            }
         };
-        self.clear()?;
         restart(reason);
         Ok(None)
     }
@@ -252,10 +266,7 @@ impl Part {
         slot.write(|| {
             let path = self.saved.path(slot.library).context("часть заменена")?;
             fs::rename(path, dest)?;
-            slot.db.conn().execute(
-                "DELETE FROM download_parts WHERE job_id = ?1",
-                [slot.ticket.id],
-            )?;
+            forget(slot.db, slot.ticket.id)?;
             Ok(())
         })
     }

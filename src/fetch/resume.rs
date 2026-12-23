@@ -172,40 +172,54 @@ async fn stream(
     let mut data = response.bytes_stream();
     let mut block = Vec::with_capacity(BLOCK);
     let total = part.total();
-    loop {
-        let deadline = Instant::now() + Duration::from_millis(100);
-        let mut ended = None;
-        while block.len() < BLOCK {
-            let chunk = if block.is_empty() {
-                data.next().await
-            } else if let Ok(next) = timeout_at(deadline, data.next()).await {
-                next
-            } else {
-                break;
-            };
-            match chunk {
-                Some(Ok(bytes)) => block.extend_from_slice(&bytes),
-                other => {
-                    ended = Some(other);
-                    break;
-                }
-            }
-        }
+    let mut deadline = Instant::now();
+    let save = |part: &mut Part, block: &mut Vec<u8>| -> Result<()> {
         if !block.is_empty() {
-            part.append(slot, &block)?;
+            part.append(slot, block)?;
             sink.on_progress(part.offset(), Some(total));
             block.clear();
         }
-        if let Some(end) = ended {
-            if let Some(Err(error)) = end {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    error.without_url(),
-                )
-                .into());
+        Ok(())
+    };
+    loop {
+        let next = if block.is_empty() {
+            data.next().await
+        } else if let Ok(next) = timeout_at(deadline, data.next()).await {
+            next
+        } else {
+            save(&mut part, &mut block)?;
+            continue;
+        };
+        match next {
+            Some(Ok(bytes)) => {
+                if block.is_empty() {
+                    deadline = Instant::now() + Duration::from_millis(100);
+                }
+                block.extend_from_slice(&bytes);
+                if block.len() >= BLOCK {
+                    save(&mut part, &mut block)?;
+                }
             }
-            break;
+            end => {
+                save(&mut part, &mut block)?;
+                if let Some(Err(error)) = end {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        error.without_url(),
+                    )
+                    .into());
+                }
+                break;
+            }
         }
+    }
+    // A close-delimited 206 can end normally before the advertised range is complete.
+    if part.offset() < total {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "соединение закрыто до конца диапазона",
+        )
+        .into());
     }
     part.finish(slot, dest)?;
     sink.on_finished(total);
