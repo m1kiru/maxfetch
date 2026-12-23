@@ -23,14 +23,14 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
+#[cfg(not(target_os = "linux"))]
+use ratatui::DefaultTerminal;
+use ratatui::Frame;
 use ratatui::crossterm::event::EventStream;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
-#[cfg(not(target_os = "linux"))]
-use ratatui::DefaultTerminal;
-use ratatui::Frame;
 
 use crate::config::{self, Config, Credentials, QualityPolicy};
 use crate::matching::{GroupKind, ReleaseGroup};

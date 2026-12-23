@@ -29,7 +29,12 @@ fn address() -> Result<String> {
     std::fs::create_dir_all(dir)?;
     let meta = dir.metadata()?;
     // Linux abstract sockets disappear with the process, including after a crash.
-    Ok(format!("\0maxfetch-{}-{}-{}", uid(), meta.dev(), meta.ino()))
+    Ok(format!(
+        "\0maxfetch-{}-{}-{}",
+        uid(),
+        meta.dev(),
+        meta.ino()
+    ))
 }
 
 fn same_user(stream: &UnixStream) -> Result<()> {
@@ -46,7 +51,11 @@ async fn dial() -> Result<UnixStream> {
                 same_user(&stream)?;
                 return Ok(stream);
             }
-            Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) => {}
             Err(err) => return Err(err.into()),
         }
         if let Some(owner) = &mut child {
@@ -92,7 +101,9 @@ pub(super) async fn connect(config: Config) -> Result<()> {
     ratatui::restore();
     drop(terminal);
     match outcome? {
-        Reply::Detached => eprintln!("Загрузки продолжатся в фоне. Для возврата запустите maxfetch."),
+        Reply::Detached => {
+            eprintln!("Загрузки продолжатся в фоне. Для возврата запустите maxfetch.")
+        }
         Reply::Stopped => {}
         _ => bail!("неожиданный ответ исполнителя"),
     }
@@ -112,7 +123,10 @@ async fn console(mut socket: UnixStream) -> Result<Reply> {
     };
     let output = async {
         loop {
-            match receive(&mut rx, MAX_FRAME).await.context("связь с очередью прервана")? {
+            match receive(&mut rx, MAX_FRAME)
+                .await
+                .context("связь с очередью прервана")?
+            {
                 Reply::Draw(text) => {
                     let mut stdout = std::io::stdout().lock();
                     stdout.write_all(text.as_bytes())?;
