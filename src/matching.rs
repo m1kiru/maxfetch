@@ -10,7 +10,7 @@ use crate::model::{Release, SourceId};
 /// An [`GroupKind::Album`] or [`GroupKind::Playlist`] group is a container: its
 /// tracks stay empty until the user expands it, so a search never pays for a
 /// metadata walk nobody asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GroupKind {
     /// A single recording; the primary release names it.
     #[default]

@@ -11,6 +11,7 @@ mod background;
 #[doc(hidden)]
 pub use background::{OWNER_ARG, run_owner};
 mod queue_ui;
+mod selection;
 mod views;
 mod worker;
 
@@ -101,7 +102,7 @@ impl Screen {
         match self {
             Screen::Search => "/ запрос · Enter искать · Tab экраны · ? справка · q выход",
             Screen::Results => {
-                "↑↓ выбор · Enter открыть · Space отметить · d скачать · a лучшее · Tab экраны"
+                "↑↓ выбор · Space метка · Enter открыть · d скачать · a лучшее · / запрос · ?"
             }
             Screen::Candidates => {
                 "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
@@ -322,6 +323,9 @@ pub struct App {
     pub(crate) editing: bool,
     /// Esc keeps Search in command mode until `/` explicitly resumes input.
     search_command_mode: bool,
+    results_query: String,
+    editing_results: bool,
+    selection_warning: Option<&'static str>,
     pub(crate) dirty: bool,
     pub(crate) help: bool,
     next_job: JobId,
@@ -376,6 +380,9 @@ impl App {
             pending: Vec::new(),
             editing: false,
             search_command_mode: false,
+            results_query: String::new(),
+            editing_results: false,
+            selection_warning: None,
             dirty: false,
             help: false,
             next_job: 0,
@@ -538,6 +545,10 @@ impl App {
                 KeyCode::Esc => {
                     self.editing = false;
                     self.search_command_mode = true;
+                    if self.editing_results {
+                        self.query.clone_from(&self.results_query);
+                        self.switch_screen(Screen::Results);
+                    }
                 }
                 KeyCode::Enter => self.commit_edit(),
                 _ => {}
@@ -571,10 +582,18 @@ impl App {
                 KeyCode::Backspace => {
                     self.query.pop();
                 }
-                KeyCode::Enter => self.pending.push(Action::Search),
+                KeyCode::Enter => self.commit_edit(),
                 _ => {}
             },
             Screen::Results => match key.code {
+                KeyCode::Char('/') => {
+                    self.switch_screen(Screen::Search);
+                    self.query.clone_from(&self.results_query);
+                    self.editing = true;
+                    self.editing_results = true;
+                }
+                KeyCode::Enter | KeyCode::Char('a') if self.search_job.is_some() => {}
+                KeyCode::Char('d' | 'a') if self.needs_reselection() => {}
                 KeyCode::Up => self.move_results_selection(-1),
                 KeyCode::Down => self.move_results_selection(1),
                 KeyCode::PageUp => {
@@ -801,6 +820,7 @@ impl App {
             self.pending.push(Action::SaveConfig);
         }
         self.editing = false;
+        self.editing_results = false;
         self.screen = screen;
         self.results_scroll.reset();
         self.downloads_scroll.reset();
@@ -824,8 +844,16 @@ impl App {
         self.downloads_scroll.offset = selected;
     }
 
+    fn needs_reselection(&self) -> bool {
+        self.selection_warning.is_some() && self.marked.is_empty()
+    }
+
     /// `Space` on the Results screen: mark or unmark the selected group.
     fn toggle_mark(&mut self) {
+        if self.selected >= self.groups.len() {
+            return;
+        }
+        self.selection_warning = None;
         if !self.marked.remove(&self.selected) {
             self.marked.insert(self.selected);
         }
@@ -947,13 +975,16 @@ impl App {
         self.results_scroll.scroll_by(0, self.groups.len());
     }
 
-    /// Ends the text-editing mode: commit on Settings, search everywhere else.
     fn commit_edit(&mut self) {
         self.editing = false;
         if self.screen == Screen::Search {
+            if self.query.trim().is_empty() {
+                self.editing = true;
+                return;
+            }
             self.search_command_mode = true;
-        }
-        if self.screen != Screen::Settings {
+            self.results_query.clone_from(&self.query);
+            self.switch_screen(Screen::Results);
             self.pending.push(Action::Search);
             return;
         }
@@ -989,7 +1020,11 @@ impl App {
 
     /// `Up`/`Down` on Results: moving the cursor forgets the opened release.
     fn move_results_selection(&mut self, delta: isize) {
+        let previous = self.selected;
         self.move_selection(self.groups.len(), delta);
+        if self.selected != previous {
+            self.selection_warning = None;
+        }
         self.expanded = None;
     }
 
@@ -1141,6 +1176,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     // The context hint names only the keys for this screen, so it fits 80
     // columns; the global line it replaces was 140 and clipped its tail.
     let hint = match (app.screen, width) {
+        (Screen::Results, _) if app.selection_warning.is_some() => {
+            app.selection_warning.unwrap_or_default()
+        }
+        (Screen::Results, _) if app.search_job.is_some() => {
+            "Enter и a после поиска · Space метка · d скачать · / запрос · ?"
+        }
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
         #[cfg(target_os = "linux")]
         (Screen::Downloads, 36..80) => "p пауза · B в фон · ? помощь · q выход",
@@ -1482,13 +1523,16 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             }
             app.search_job = Some(id);
             app.results_generation = id;
+            app.groups.clear();
+            app.marked.clear();
+            app.selection_warning = None;
+            app.selected = 0;
+            app.results_scroll.reset();
             app.expanded = None;
             app.expanded_container = None;
             app.candidates.clear();
             app.rejected.clear();
             app.pending_download = None;
-            // A fresh search starts its counter from nothing: the groups still
-            // on screen belong to the previous search, not to this progress.
             app.search_found = None;
             // A text query names no items: album and playlist containers arrive
             // with the search results as `GroupKind::Album`/`Playlist` groups
@@ -1786,13 +1830,7 @@ impl App {
             return;
         }
         let before = self.groups.len();
-        self.groups = groups;
-        // The snapshot replaces the list wholesale, so the inserted track rows
-        // no longer exist; the cursor is clamped to a row that still does.
-        self.expanded_container = None;
-        self.selected = self.selected.min(self.groups.len().saturating_sub(1));
-        self.marked.retain(|index| *index < self.groups.len());
-        self.results_scroll.scroll_by(0, self.groups.len());
+        self.replace_groups(groups);
         // The counter follows the snapshot, so the footer shows live progress.
         self.search_found = Some(self.groups.len());
         if self.groups.len() != before {
@@ -2087,15 +2125,7 @@ impl App {
             WorkerEvent::Failed(error) => self.worker_failed(error),
             WorkerEvent::Search(id, result) if self.search_job == Some(id) => match result {
                 Ok(groups) => {
-                    self.groups = groups;
-                    self.selected = 0;
-                    self.expanded = None;
-                    self.expanded_container = None;
-                    self.candidates.clear();
-                    self.rejected.clear();
-                    self.pending_download = None;
-                    self.marked.clear();
-                    self.results_scroll.reset();
+                    self.replace_groups(groups);
                     self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
                     self.finish_job(id, Terminal::Done);
                 }
@@ -2875,6 +2905,7 @@ mod tests {
         let config = Config::default();
         let (mut worker, entered, gate) = gated_worker(config.clone(), false);
         let mut app = App::new(config);
+        app.query = "first".into();
         step(
             &mut app,
             &worker,
@@ -2891,7 +2922,7 @@ mod tests {
         .unwrap();
         step(&mut app, &worker, UiEvent::Tick).unwrap();
         draw_test(&app);
-        assert_eq!(app.query, "x");
+        assert_eq!(app.query, "firstx");
         assert!(app.search_job.is_some());
         gate.notify_one();
         settle(&mut app, &mut worker).await;
