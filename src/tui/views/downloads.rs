@@ -88,6 +88,8 @@ pub(crate) fn help(frame: &mut Frame, area: Rect) {
         "r      повторить после ошибки",
         "Enter  ответить про lossy",
         "Tab    отложить ответ в диалоге",
+        #[cfg(target_os = "linux")]
+        "B      продолжить в фоне и выйти",
         "Esc    закрыть справку",
     ];
     let width = area.width.min(38);

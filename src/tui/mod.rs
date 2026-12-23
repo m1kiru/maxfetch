@@ -5,6 +5,11 @@
 //! needs the pipeline is expressed as an [`Action`] and performed by the
 //! [`run`] event loop, which dispatches to an isolated pipeline worker.
 
+#[cfg(target_os = "linux")]
+mod background;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use background::{OWNER_ARG, run_owner};
 mod queue_ui;
 mod views;
 mod worker;
@@ -23,7 +28,9 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
-use ratatui::{DefaultTerminal, Frame};
+#[cfg(not(target_os = "linux"))]
+use ratatui::DefaultTerminal;
+use ratatui::Frame;
 
 use crate::config::{self, Config, Credentials, QualityPolicy};
 use crate::matching::{GroupKind, ReleaseGroup};
@@ -99,6 +106,11 @@ impl Screen {
             Screen::Candidates => {
                 "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
             }
+            #[cfg(target_os = "linux")]
+            Screen::Downloads => {
+                "↑↓ трек · p пауза · P все · ! первым · x отмена · B в фон · ? помощь · q выход"
+            }
+            #[cfg(not(target_os = "linux"))]
             Screen::Downloads => {
                 "↑↓ трек · p пауза · P все · ! первым · x отмена · r повтор · ? помощь · q выход"
             }
@@ -303,6 +315,8 @@ pub struct App {
     /// Highlighted Sources row; the list is taller than a short terminal.
     pub sources_selected: usize,
     pub should_quit: bool,
+    #[cfg(target_os = "linux")]
+    detaching: bool,
     pub(crate) marked: BTreeSet<usize>,
     pub(crate) pending: Vec<Action>,
     pub(crate) editing: bool,
@@ -356,6 +370,8 @@ impl App {
             downloads_selected: None,
             sources_selected: 0,
             should_quit: false,
+            #[cfg(target_os = "linux")]
+            detaching: false,
             marked: BTreeSet::new(),
             pending: Vec::new(),
             editing: false,
@@ -451,6 +467,11 @@ impl App {
     /// Handles one key press; performs no I/O and no network access.
     pub fn on_key(&mut self, key: KeyEvent) -> Result<()> {
         if key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+
+        #[cfg(target_os = "linux")]
+        if self.detaching && key.code != KeyCode::Char('q') {
             return Ok(());
         }
 
@@ -1120,6 +1141,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     // columns; the global line it replaces was 140 and clipped its tail.
     let hint = match (app.screen, width) {
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
+        #[cfg(target_os = "linux")]
+        (Screen::Downloads, 36..80) => "p пауза · B в фон · ? помощь · q выход",
+        #[cfg(not(target_os = "linux"))]
         (Screen::Downloads, 36..80) => "p пауза · P все · ? помощь · q выход",
         _ => app.screen.footer_hint(),
     };
@@ -1206,6 +1230,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
         Line::from("Загрузки: p пауза/пуск, P вся очередь"),
         Line::from("! первым в очереди, x отмена, r повтор"),
+        #[cfg(target_os = "linux")]
+        Line::from("Загрузки: B продолжить в фоне и выйти"),
         Line::from("? — эта справка, q — выход"),
     ];
     frame.render_widget(Clear, card);
@@ -1217,6 +1243,20 @@ fn render_help(frame: &mut Frame, area: Rect) {
 
 /// Runs the shell; the UI never owns a Pipeline or awaits a network operation.
 pub async fn run(config: Config) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return background::connect(config).await;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut app, mut worker) = open_session(config)?;
+        let mut terminal = ratatui::try_init()?;
+        let outcome = event_loop(&mut terminal, &mut app, &mut worker).await;
+        ratatui::restore();
+        outcome
+    }
+}
+
+fn open_session(config: Config) -> Result<(App, WorkerHandle)> {
     let credentials = Credentials::load_from(&config::config_dir())?;
     // A user refresh token is what lets Spotify resolve playlists; client
     // credentials alone are enough for albums and single tracks.
@@ -1230,14 +1270,8 @@ pub async fn run(config: Config) -> Result<()> {
     worker.queue = Some(store);
     let mut app = App::new(config);
     app.spotify_user = spotify_user;
-    let mut terminal = ratatui::try_init()?;
-    let outcome = match restore_queue(&mut app, &worker, jobs) {
-        Ok(()) => event_loop(&mut terminal, &mut app, &mut worker).await,
-        Err(error) => Err(error),
-    };
-    ratatui::restore();
-    drop(worker);
-    outcome
+    restore_queue(&mut app, &worker, jobs)?;
+    Ok((app, worker))
 }
 
 fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::Job>) -> Result<()> {
@@ -1340,6 +1374,7 @@ enum UiEvent {
     Worker(Option<WorkerEvent>),
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 async fn select_event(
     input: impl std::future::Future<Output = Option<std::io::Result<Event>>>,
     tick: impl std::future::Future<Output = ()>,
@@ -1376,6 +1411,7 @@ fn step(app: &mut App, worker: &WorkerHandle, event: UiEvent) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -1583,6 +1619,11 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
         }
         Action::Manage(op) => {
             match worker.manage(op) {
+                #[cfg(target_os = "linux")]
+                Ok(()) if op == Operation::Background => {
+                    app.detaching = true;
+                    app.activity = "Проверяю очередь перед выходом в фон".into();
+                }
                 Ok(()) if matches!(op, Operation::Answer(..)) => {
                     app.prompts.pop_front();
                 }
@@ -1931,6 +1972,10 @@ impl App {
     }
 
     fn worker_failed(&mut self, error: String) {
+        #[cfg(target_os = "linux")]
+        {
+            self.detaching = false;
+        }
         self.pending_download = None;
         self.prompts.clear();
         self.deferred.clear();

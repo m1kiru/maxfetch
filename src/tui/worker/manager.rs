@@ -12,6 +12,8 @@ use crate::queue::{Schedule, Ticket};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
+    #[cfg(target_os = "linux")]
+    Background,
     ToggleAll,
     Toggle(u64),
     Cancel(u64),
@@ -173,6 +175,8 @@ struct Manager {
     paused: bool,
     priority: i64,
     events: Vec<WorkerEvent>,
+    #[cfg(target_os = "linux")]
+    notify_idle: bool,
 }
 
 pub(super) async fn run(
@@ -190,12 +194,19 @@ pub(super) async fn run(
         paused,
         priority: 0,
         events: Vec::new(),
+        #[cfg(target_os = "linux")]
+        notify_idle: false,
     };
     if paused {
         manager.events.push(WorkerEvent::Paused(true));
     }
     loop {
         let delay = manager.schedule()?;
+        #[cfg(target_os = "linux")]
+        if manager.notify_idle && !manager.has_work() {
+            manager.notify_idle = false;
+            manager.events.push(WorkerEvent::Idle);
+        }
         for event in manager.events.drain(..) {
             if tx.send(event).await.is_err() {
                 return Ok(());
@@ -239,8 +250,24 @@ impl Manager {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn has_work(&self) -> bool {
+        !self.paused
+            && self
+                .tasks
+                .values()
+                .any(|task| matches!(task.request.stage, Stage::Pending | Stage::Running))
+    }
+
     fn control(&mut self, op: Operation) -> Result<()> {
         let row = match op {
+            #[cfg(target_os = "linux")]
+            Operation::Background => {
+                // This decision is ordered after all earlier add/pause/cancel commands.
+                self.notify_idle = self.has_work();
+                self.events.push(WorkerEvent::Background(self.notify_idle));
+                return Ok(());
+            }
             Operation::ToggleAll => {
                 let paused = !self.paused;
                 self.pipeline

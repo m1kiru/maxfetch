@@ -114,6 +114,10 @@ pub(super) enum WorkerEvent {
     Queue(JobId, u64, Stage, queue::Schedule),
     Last(DownloadLive),
     Paused(bool),
+    #[cfg(target_os = "linux")]
+    Background(bool),
+    #[cfg(target_os = "linux")]
+    Idle,
     Notice(String),
     ConfirmLossy(JobId, LossyPrompt),
     Download {
