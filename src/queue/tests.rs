@@ -1,4 +1,4 @@
-mod http;
+pub(crate) mod http;
 
 use super::*;
 

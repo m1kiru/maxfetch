@@ -13,9 +13,9 @@ use crate::model::{Candidate, Container, Locator, Quality};
 use crate::pipeline::{Outcome, Pipeline, Round};
 use crate::sources::jamendo::JamendoSource;
 
-const CUT: usize = 4096;
-const TAG: &str = "\"original\"";
-const AUDIO: &[u8] = include_bytes!("../../../tests/fixtures/probe/sine_44100_s16.flac");
+pub(crate) const CUT: usize = 4096;
+pub(crate) const TAG: &str = "\"original\"";
+pub(crate) const AUDIO: &[u8] = include_bytes!("../../../tests/fixtures/probe/sine_44100_s16.flac");
 
 #[derive(Default)]
 struct Progress {
@@ -34,14 +34,14 @@ impl ProgressSink for Progress {
     fn on_finished(&self, _: u64) {}
 }
 
-struct Server {
-    root: tempfile::TempDir,
+pub(crate) struct Server {
+    pub(crate) root: tempfile::TempDir,
     listener: TcpListener,
     track: String,
 }
 
 impl Server {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
             listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -76,7 +76,7 @@ impl Server {
         (Pipeline::new(config, db, vec![Box::new(source)]), ticket)
     }
 
-    fn candidate(&self, token: &str) -> Candidate {
+    pub(crate) fn candidate(&self, token: &str) -> Candidate {
         let addr = self.listener.local_addr().unwrap();
         Candidate {
             source: SourceId::Jamendo,
@@ -98,8 +98,11 @@ impl Server {
         }
     }
 
-    async fn request(&self) -> (TcpStream, String) {
-        let (stream, _) = self.listener.accept().await.unwrap();
+    pub(crate) async fn request(&self) -> (TcpStream, String) {
+        let (stream, _) = timeout(Duration::from_secs(5), self.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
@@ -171,7 +174,7 @@ impl Server {
         (headers, sink)
     }
 
-    fn parts(&self) -> Vec<std::path::PathBuf> {
+    pub(crate) fn parts(&self) -> Vec<std::path::PathBuf> {
         fs::read_dir(self.root.path().join(".tmp"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -180,7 +183,13 @@ impl Server {
     }
 }
 
-async fn reply(stream: &mut TcpStream, code: u16, tag: &str, start: usize, payload: &[u8]) {
+pub(crate) async fn reply(
+    stream: &mut TcpStream,
+    code: u16,
+    tag: &str,
+    start: usize,
+    payload: &[u8],
+) {
     let n = AUDIO.len();
     let range = if code == 206 {
         format!("Content-Range: bytes {start}-{}/{n}\r\n", n - 1)
@@ -244,4 +253,49 @@ async fn corrupt_prefix_weak_validator_and_different_track_do_not_resume() {
         let (request, _) = server.finish(200, TAG, 0).await;
         assert!(!request.contains("range:"));
     }
+}
+
+#[tokio::test]
+async fn interrupted_suffix_retries_from_second_checkpoint_without_saving_urls() {
+    let server = Server::new().await;
+    server.interrupt(TAG).await;
+    let (pipeline, ticket) = server.open();
+    let candidates = [server.candidate("refreshed-private-link")];
+    let sink = Progress::default();
+    let round = Round {
+        ticket: Some(ticket),
+        retry: true,
+        ..Round::default()
+    };
+    let serving = async {
+        let (mut stream, request) = server.request().await;
+        assert!(request.contains("range: bytes=4096-"));
+        reply(&mut stream, 206, TAG, CUT, &AUDIO[CUT..2 * CUT]).await;
+    };
+    let download = pipeline.download_queued(&candidates, &sink, round);
+    let ((), result) = tokio::join!(serving, download);
+    assert!(matches!(result, Ok(Outcome::Retry(..))));
+    let data: String = pipeline
+        .db()
+        .conn()
+        .query_row("SELECT checkpoint FROM download_parts", [], |r| r.get(0))
+        .unwrap();
+    for secret in ["token", "private-link", "original", "http://"] {
+        assert!(!data.contains(secret));
+    }
+    drop(pipeline);
+    let (pipeline, ticket) = server.open();
+    let round = Round {
+        ticket: Some(ticket),
+        ..Round::default()
+    };
+    let serving = async {
+        let (mut stream, request) = server.request().await;
+        assert!(request.contains("range: bytes=8192-"));
+        reply(&mut stream, 206, TAG, 2 * CUT, &AUDIO[2 * CUT..]).await;
+    };
+    let download = pipeline.download_queued(&candidates, &sink, round);
+    let ((), result) = tokio::join!(serving, download);
+    assert!(matches!(result, Ok(Outcome::Done(done)) if done.path.is_file()));
+    assert!(server.parts().is_empty());
 }

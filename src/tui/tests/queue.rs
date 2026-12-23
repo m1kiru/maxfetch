@@ -1,3 +1,5 @@
+mod resume;
+
 use super::*;
 use std::io::ErrorKind;
 use tokio::sync::{mpsc, oneshot};
@@ -42,12 +44,20 @@ impl Harness {
             single: true,
             ..Flaky::new()
         };
+        Self::with_source(config, path, Box::new(source), transfers)
+    }
+
+    fn with_source(
+        config: Config,
+        path: &Path,
+        source: Box<dyn Source>,
+        transfers: mpsc::UnboundedReceiver<Transfer>,
+    ) -> Self {
         let db = Db::open(path).unwrap();
         let jobs = crate::queue::restore(&db, &config).unwrap();
         let initial = config.clone();
         let mut worker =
-            worker::start_with(move || Ok(Pipeline::new(initial, db, vec![Box::new(source)])))
-                .unwrap();
+            worker::start_with(move || Ok(Pipeline::new(initial, db, vec![source]))).unwrap();
         worker.queue = Some(crate::queue::Store::open(path).unwrap());
         let mut app = App::new(config);
         restore_queue(&mut app, &worker, jobs).unwrap();
