@@ -79,9 +79,12 @@ async fn dial() -> Result<UnixStream> {
 }
 
 pub(super) async fn connect(config: Config) -> Result<()> {
-    let terminal = ratatui::try_init()?;
+    let mut terminal = ratatui::try_init()?;
     let outcome = async {
+        // The owner draws the cursor commands. Track them locally for Terminal::drop.
+        terminal.hide_cursor()?;
         let size = terminal.size()?;
+        display::Display::validate(size.width, size.height)?;
         let mut socket = timeout(LIMIT, dial())
             .await
             .context("нет ответа от исполнителя очереди")??;

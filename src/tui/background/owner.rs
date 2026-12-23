@@ -13,7 +13,7 @@ pub(super) async fn accept(listener: &UnixListener) -> Result<(UnixStream, Open)
             send(&mut socket, &Reply::Ready(VERSION)).await?;
             let open: Open = receive(&mut socket, 1024 * 1024).await?;
             ensure!(open.version == VERSION, "несовместимая версия TUI");
-            ensure!(open.width > 0 && open.height > 0, "пустое окно TUI");
+            Display::validate(open.width, open.height)?;
             Ok::<_, anyhow::Error>(open)
         };
         // A failed handshake must not stop a detached queue.
@@ -106,7 +106,7 @@ async fn attached(
             }
             input = input.next() => match input.context("терминал отключился")?? {
                 Event::Key(key) => UiEvent::Key(key),
-                Event::Resize(w, h) if w > 0 && h > 0 => {
+                Event::Resize(w, h) if Display::validate(w, h).is_ok() => {
                     display = Display::new(w, h)?;
                     UiEvent::Tick
                 }

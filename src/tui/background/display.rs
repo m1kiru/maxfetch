@@ -31,9 +31,14 @@ pub(super) struct Display {
 }
 
 impl Display {
-    pub fn new(width: u16, height: u16) -> Result<Self> {
+    pub fn validate(width: u16, height: u16) -> Result<()> {
         let cells = u32::from(width) * u32::from(height);
         ensure!((1..=262144).contains(&cells), "неверный размер окна TUI");
+        Ok(())
+    }
+
+    pub fn new(width: u16, height: u16) -> Result<Self> {
+        Self::validate(width, height)?;
         let mut output = Output::default();
         output.queue(Clear(ClearType::All))?;
         // Terminal::resize would query the owner's nonexistent TTY when clearing.
