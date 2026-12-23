@@ -37,7 +37,7 @@ use crate::config::{self, Config, Credentials, QualityPolicy};
 use crate::matching::{GroupKind, ReleaseGroup};
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::DownloadResult;
-use crate::sources::{AuthState, Query, SourceStatus, spotify};
+use crate::sources::{AuthState, Query, SearchProgress, SearchState, SourceStatus, spotify};
 use worker::{
     DownloadLive, DownloadRequest, JobId, Operation, Phase, Stage, Work, WorkerEvent, WorkerHandle,
 };
@@ -330,6 +330,7 @@ pub struct App {
     pub(crate) help: bool,
     next_job: JobId,
     search_job: Option<JobId>,
+    search_progress: Option<Vec<SearchProgress>>,
     /// Groups the last search partial held, while a search is running; the
     /// footer counter reads it.
     search_found: Option<usize>,
@@ -387,6 +388,7 @@ impl App {
             help: false,
             next_job: 0,
             search_job: None,
+            search_progress: None,
             search_found: None,
             expand_job: None,
             container_job: None,
@@ -1522,6 +1524,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 worker.cancel(old);
             }
             app.search_job = Some(id);
+            app.search_progress = None;
             app.results_generation = id;
             app.groups.clear();
             app.marked.clear();
@@ -1821,6 +1824,22 @@ impl App {
         } else {
             phases.join(" · ")
         };
+    }
+
+    fn record_progress(&mut self, progress: Vec<SearchProgress>) {
+        let previous = self.search_progress.take().unwrap_or_default();
+        for source in &progress {
+            if previous.contains(source) {
+                continue;
+            }
+            let reason = match source.state {
+                SearchState::Failed(_) => "ошибка поиска",
+                SearchState::Timeout(_) => "таймаут поиска",
+                _ => continue,
+            };
+            self.log_line("источник", format!("{}: {reason}", source.source.as_str()));
+        }
+        self.search_progress = Some(progress);
     }
 
     /// Applies a partial search snapshot; only the job that still owns the
@@ -2123,14 +2142,20 @@ impl App {
         match event {
             WorkerEvent::Ready(statuses) => self.status = statuses,
             WorkerEvent::Failed(error) => self.worker_failed(error),
-            WorkerEvent::Search(id, result) if self.search_job == Some(id) => match result {
-                Ok(groups) => {
-                    self.replace_groups(groups);
-                    self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
-                    self.finish_job(id, Terminal::Done);
+            WorkerEvent::SearchProgress(id, progress) if self.search_job == Some(id) => {
+                self.record_progress(progress);
+            }
+            WorkerEvent::Search(id, result, progress) if self.search_job == Some(id) => {
+                self.record_progress(progress);
+                match result {
+                    Ok(groups) => {
+                        self.replace_groups(groups);
+                        self.log_line("поиск", format!("найдено групп: {}", self.groups.len()));
+                        self.finish_job(id, Terminal::Done);
+                    }
+                    Err(err) => self.finish_job(id, Terminal::Failed(err)),
                 }
-                Err(err) => self.finish_job(id, Terminal::Failed(err)),
-            },
+            }
             WorkerEvent::SearchPartial(id, groups) => self.apply_partial(id, groups),
             WorkerEvent::ExpandPartial {
                 job,
@@ -2807,7 +2832,8 @@ mod tests {
         let old = app.search_job.unwrap();
         apply_action(&mut app, &worker, Action::Search);
         let current = app.search_job.unwrap();
-        app.apply_worker_event(WorkerEvent::Search(old, Ok(vec![group("stale")])));
+        let stale = Ok(vec![group("stale")]);
+        app.apply_worker_event(WorkerEvent::Search(old, stale, vec![]));
         app.apply_worker_event(WorkerEvent::Finished(old));
         assert!(app.groups.is_empty());
         assert_eq!(app.search_job, Some(current));
@@ -2867,7 +2893,7 @@ mod tests {
         .unwrap();
         assert!(app.should_quit);
         drop(worker); // no join and no source gate release
-        app.apply_worker_event(WorkerEvent::Search(1, Ok(vec![group("late")])));
+        app.apply_worker_event(WorkerEvent::Search(1, Ok(vec![group("late")]), vec![]));
         assert!(app.groups.is_empty());
     }
 

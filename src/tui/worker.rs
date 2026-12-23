@@ -18,7 +18,9 @@ use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, SourceId};
 use crate::pipeline::{CandidateReport, DownloadResult, Pipeline};
 use crate::queue::{self, Store};
-use crate::sources::{self, CandidateObserver, Query, SearchObserver, SourceStatus};
+use crate::sources::{
+    self, CandidateObserver, Query, SearchObserver, SearchProgress, SourceStatus,
+};
 
 pub(super) type JobId = u64;
 
@@ -86,7 +88,8 @@ pub(super) struct DownloadLive {
 pub(super) enum WorkerEvent {
     Ready(Vec<SourceStatus>),
     Failed(String),
-    Search(JobId, Result<Vec<ReleaseGroup>, String>),
+    Search(JobId, Result<Vec<ReleaseGroup>, String>, Vec<SearchProgress>),
+    SearchProgress(JobId, Vec<SearchProgress>),
     /// A full snapshot of the groups found so far, while the job still runs.
     ///
     /// Always a snapshot, never a delta: the newest one replaces the list.
@@ -516,11 +519,20 @@ impl ProgressSink for LiveSink {
 struct SearchStream {
     job: JobId,
     tx: mpsc::Sender<WorkerEvent>,
+    progress: Mutex<Vec<SearchProgress>>,
 }
 
 impl SearchStream {
     fn new(job: JobId, tx: mpsc::Sender<WorkerEvent>) -> Self {
-        SearchStream { job, tx }
+        Self {
+            job,
+            tx,
+            progress: Mutex::default(),
+        }
+    }
+
+    fn finish(self, result: Result<Vec<ReleaseGroup>, String>) -> WorkerEvent {
+        WorkerEvent::Search(self.job, result, self.progress.into_inner().unwrap())
     }
 }
 
@@ -532,12 +544,10 @@ impl SearchObserver for SearchStream {
             .try_send(WorkerEvent::SearchPartial(self.job, groups.to_vec()));
     }
 
-    fn on_source_error(&self, source: SourceId, error: &str) {
-        // One failed source does not fail the search; journal it instead.
-        let _ = self.tx.try_send(WorkerEvent::Log(format!(
-            "источник {}: поиск не удался: {error}",
-            source.as_str()
-        )));
+    fn on_progress(&self, sources: &[SearchProgress]) {
+        *self.progress.lock().unwrap() = sources.to_vec();
+        let update = WorkerEvent::SearchProgress(self.job, sources.to_vec());
+        let _ = self.tx.try_send(update);
     }
 }
 
@@ -581,13 +591,11 @@ async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Send
     let event = match work {
         Work::Search(query) => {
             let observer = SearchStream::new(id, tx.clone());
-            WorkerEvent::Search(
-                id,
-                pipeline
-                    .search_observed(&query, &observer)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )
+            let result = pipeline
+                .search_observed(&query, &observer)
+                .await
+                .map_err(|_| "Не удалось сохранить результаты поиска".to_owned());
+            observer.finish(result)
         }
         Work::Expand(group, policy) => {
             pipeline.set_quality_policy(policy);
@@ -761,7 +769,7 @@ mod tests {
         offered.expect("the observer task must not panic");
 
         // The terminal still waits for capacity and arrives.
-        let terminal = tx.send(WorkerEvent::Search(5, Ok(Vec::new())));
+        let terminal = tx.send(WorkerEvent::Search(5, Ok(Vec::new()), vec![]));
         tokio::pin!(terminal);
         assert!(
             futures_util::poll!(&mut terminal).is_pending(),
@@ -771,7 +779,7 @@ mod tests {
         terminal.await.unwrap();
         assert!(matches!(
             rx.recv().await,
-            Some(WorkerEvent::Search(5, Ok(_)))
+            Some(WorkerEvent::Search(5, Ok(_), _))
         ));
         assert!(
             rx.try_recv().is_err(),
@@ -779,20 +787,24 @@ mod tests {
         );
     }
 
-    /// A failed source is journaled rather than failing the whole search.
     #[tokio::test]
-    async fn search_stream_journals_a_source_error() {
-        let (tx, mut rx) = mpsc::channel(4);
-        let stream = SearchStream::new(9, tx);
-        stream.on_source_error(SourceId::Qobuz, "connection refused");
-
-        match rx.recv().await {
-            Some(WorkerEvent::Log(message)) => {
-                assert!(message.contains("qobuz"), "{message}");
-                assert!(message.contains("connection refused"), "{message}");
-            }
-            other => panic!("expected a log event, got {other:?}"),
-        }
+    async fn search_terminal_recovers_dropped_progress() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WorkerEvent::Ready(Vec::new())).unwrap();
+        let stream = SearchStream::new(9, tx.clone());
+        let failed = SearchProgress {
+            source: SourceId::Qobuz,
+            state: sources::SearchState::Timeout(std::time::Duration::from_secs(1)),
+            records: 0,
+        };
+        stream.on_progress(&[failed]);
+        let event = stream.finish(Ok(vec![]));
+        assert!(matches!(rx.recv().await, Some(WorkerEvent::Ready(_))));
+        tx.send(event).await.unwrap();
+        let Some(WorkerEvent::Search(9, Ok(_), progress)) = rx.recv().await else {
+            panic!("missing terminal search report");
+        };
+        assert_eq!(progress, [failed]);
     }
 
     /// Every candidate snapshot becomes one `ExpandPartial` carrying the job

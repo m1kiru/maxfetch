@@ -31,7 +31,7 @@ fn late_answer_keeps_cursor_and_marks() {
     assert_eq!(app.pending.pop(), Some(Action::DownloadMarked));
     app.screen = Screen::Downloads;
     let final_groups = vec![group("b"), merged("c", "d"), group("x")];
-    app.apply_worker_event(WorkerEvent::Search(1, Ok(final_groups)));
+    app.apply_worker_event(WorkerEvent::Search(1, Ok(final_groups), vec![]));
     assert_eq!(app.screen, Screen::Downloads);
     assert_eq!(app.selected, 1);
     assert_eq!(app.marked, BTreeSet::from([1]));
@@ -44,7 +44,7 @@ fn split_or_missing_marks_block_download() {
     app.apply_worker_event(WorkerEvent::SearchPartial(1, vec![merged("b", "a")]));
     assert_eq!(app.marked, BTreeSet::from([0]));
     let split = vec![group("b"), group("a")];
-    app.apply_worker_event(WorkerEvent::Search(1, Ok(split)));
+    app.apply_worker_event(WorkerEvent::Search(1, Ok(split), vec![]));
     assert!(app.marked.is_empty());
     assert!(render_text(&app).contains("Отметка снята. Выберите трек заново"));
     for width in [40, 120] {
@@ -77,7 +77,7 @@ fn titles_blank_ids_and_ambiguous_ids_do_not_prove_identity() {
     ] {
         let mut app = searching(before);
         key(&mut app, KeyCode::Char(' '));
-        app.apply_worker_event(WorkerEvent::Search(1, Ok(after)));
+        app.apply_worker_event(WorkerEvent::Search(1, Ok(after), vec![]));
         key(&mut app, KeyCode::Char('d'));
         assert!(app.pending.is_empty());
         key(&mut app, KeyCode::Char(' '));
@@ -108,7 +108,7 @@ fn search_keys_preserve_focus() {
     key(&mut app, KeyCode::Char('q'));
     assert_eq!(app.screen, Screen::Search);
     assert_eq!(app.query, " qq");
-    app.apply_worker_event(WorkerEvent::Search(1, Ok(vec![group("final")])));
+    app.apply_worker_event(WorkerEvent::Search(1, Ok(vec![group("final")]), vec![]));
     assert_eq!(app.screen, Screen::Search);
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.screen, Screen::Results);

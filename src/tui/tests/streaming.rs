@@ -114,3 +114,43 @@ async fn streaming_replaces_only_its_own_results() {
     assert!(snapshots.iter().any(|s| s == &combined));
     assert_eq!(snapshots.last().unwrap(), &["alpha", "beta"]);
 }
+
+#[tokio::test]
+async fn only_runnable_sources_finish_once_and_old_reports_are_ignored() {
+    let mut worker = worker::start_with(|| Ok(catalogs())).unwrap();
+    let mut app = App::new(Config::default());
+    app.query = "song".into();
+    apply_action(&mut app, &worker, Action::Search);
+    let id = app.search_job.unwrap();
+    let mut completed = 0;
+    while app.search_job.is_some() {
+        let event = tokio::time::timeout(Duration::from_secs(5), worker.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.apply_worker_event(event);
+        if let Some(progress) = &app.search_progress {
+            assert_eq!(progress.len(), 5);
+            let done = progress
+                .iter()
+                .filter(|p| !matches!(p.state, SearchState::Waiting(_)))
+                .count();
+            assert!(done >= completed);
+            completed = done;
+        }
+    }
+    assert_eq!(completed, 5);
+    let report = app.search_progress.clone().unwrap();
+    let status = |id| report.iter().find(|p| p.source == id).unwrap();
+    assert_eq!(status(SourceId::Jamendo).records, 0);
+    assert_eq!(status(SourceId::Soulseek).records, 1);
+    let timeout = status(SourceId::Qobuz);
+    assert!(matches!(timeout.state, SearchState::Timeout(_)));
+    let failed = status(SourceId::Deezer);
+    assert!(matches!(failed.state, SearchState::Failed(_)));
+    assert!(app.log.iter().any(|line| line.message.contains("qobuz")));
+    assert!(!app.log.iter().any(|line| line.message.contains("private")));
+    app.search_job = Some(id + 1);
+    app.apply_worker_event(WorkerEvent::SearchProgress(id, Vec::new()));
+    assert_eq!(app.search_progress.as_ref(), Some(&report));
+}

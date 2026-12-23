@@ -25,6 +25,7 @@ pub mod youtube;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -105,6 +106,22 @@ pub struct SourceStatus {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchState {
+    Waiting(Instant),
+    Done(Duration),
+    Failed(Duration),
+    Timeout(Duration),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchProgress {
+    pub source: SourceId,
+    pub state: SearchState,
+    /// Number of records in this source's latest answer, before grouping.
+    pub records: usize,
+}
+
 /// Receives results while a search is still running.
 ///
 /// Every method has an empty default body, so an observer that only cares about
@@ -115,8 +132,10 @@ pub struct SourceStatus {
 /// source's `#[async_trait]` method returns, and lets a source call back from
 /// its own worker thread.
 pub trait SearchObserver: Send + Sync {
-    /// The full snapshot of everything found so far, after one more source
-    /// answered. Later calls never shrink the set.
+    /// Only sources actually queried, including those yet to answer.
+    fn on_progress(&self, _sources: &[SearchProgress]) {}
+
+    /// A replacement snapshot. A failed source can lose its provisional rows.
     fn on_partial(&self, _groups: &[ReleaseGroup]) {}
 
     /// One source failed; the rest of the search continues.

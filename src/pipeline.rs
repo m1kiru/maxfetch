@@ -13,6 +13,8 @@
 //! * nothing here transcodes or re-containerises: the measured file is moved
 //!   into the library as-is.
 
+mod search;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -263,43 +265,34 @@ impl Pipeline {
         let by_text = q.text.is_some();
         let sources = self.runnable_sources();
         let tolerance = self.config.matching.duration_tolerance_sec as f64;
+        let search = search::Search::new(&sources, observer, tolerance);
 
         // `FuturesUnordered` is what makes the streaming possible: `join_all`
         // would hand back the answers only after the last source finished.
         let mut pending: FuturesUnordered<_> = sources
             .iter()
-            .map(|source| async move {
-                let id = source.id();
-                let outcome = source_request(self.config.download.timeout_sec, async {
-                    if by_text {
-                        source.search_observed(q, observer).await
-                    } else {
-                        source.resolve(q).await
-                    }
-                })
-                .await;
-                (id, outcome)
+            .enumerate()
+            .map(|(index, source)| {
+                let stream = search.source(index);
+                async move {
+                    let outcome = source_request(self.config.download.timeout_sec, async {
+                        if by_text {
+                            source.search_observed(q, &stream).await
+                        } else {
+                            source.resolve(q).await
+                        }
+                    })
+                    .await;
+                    (index, outcome)
+                }
             })
             .collect();
 
-        let mut releases = Vec::new();
-        while let Some((id, outcome)) = pending.next().await {
-            match outcome {
-                Ok(found) => {
-                    releases.extend(found);
-                    sort_releases(&mut releases);
-                    let groups = group_releases(releases.clone(), tolerance);
-                    observer.on_partial(&groups);
-                }
-                Err(err) => {
-                    tracing::warn!(source = %id.as_str(), error = %err, "source search failed");
-                    observer.on_source_error(id, &format!("{err:#}"));
-                }
-            }
+        while let Some((index, outcome)) = pending.next().await {
+            search.finish(index, outcome);
         }
 
-        sort_releases(&mut releases);
-        let groups = group_releases(releases, tolerance);
+        let groups = search.results();
 
         for group in &groups {
             self.db.upsert_release(&group.primary)?;
