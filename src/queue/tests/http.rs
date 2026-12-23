@@ -299,3 +299,78 @@ async fn interrupted_suffix_retries_from_second_checkpoint_without_saving_urls()
     assert!(matches!(result, Ok(Outcome::Done(done)) if done.path.is_file()));
     assert!(server.parts().is_empty());
 }
+
+#[tokio::test]
+async fn torn_checkpoint_falls_back_without_claiming_untracked_bytes() {
+    let server = Server::new().await;
+    server.interrupt(TAG).await;
+    let original = server.parts().pop().unwrap();
+    server
+        .db()
+        .conn()
+        .execute("UPDATE download_parts SET checkpoint = '{'", [])
+        .unwrap();
+    let (request, _) = server.finish(200, TAG, 0).await;
+    assert!(!request.contains("range:"));
+    assert_eq!(fs::read(original).unwrap(), AUDIO[..CUT]);
+}
+
+#[tokio::test]
+async fn restore_finishes_cancellation_without_deleting_a_replacement() {
+    for replaced in [false, true] {
+        let server = Server::new().await;
+        server.interrupt(TAG).await;
+        let path = server.parts().pop().unwrap();
+        if replaced {
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"somebody else's file").unwrap();
+        }
+        let db = server.db();
+        db.conn()
+            .execute("UPDATE download_queue SET state = 'cancelled'", [])
+            .unwrap();
+        let mut config = Config::default();
+        config.library.path = server.root.path().into();
+        restore(&db, &config).unwrap();
+        if replaced {
+            assert_eq!(fs::read(path).unwrap(), b"somebody else's file");
+        } else {
+            assert!(!path.exists());
+        }
+        let rows: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM download_parts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
+#[tokio::test]
+async fn short_suffix_without_a_length_is_retryable_not_complete() {
+    let server = Server::new().await;
+    server.interrupt(TAG).await;
+    let (pipeline, ticket) = server.open();
+    let candidates = [server.candidate("second")];
+    let sink = Progress::default();
+    let round = Round {
+        ticket: Some(ticket),
+        retry: true,
+        ..Round::default()
+    };
+    let serving = async {
+        let (mut stream, request) = server.request().await;
+        assert!(request.contains("range: bytes=4096-"));
+        let total = AUDIO.len();
+        let head = format!(
+            "HTTP/1.1 206 OK\r\nConnection: close\r\nETag: {TAG}\r\nContent-Range: bytes {CUT}-{}/{total}\r\n\r\n",
+            total - 1
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&AUDIO[CUT..2 * CUT]).await.unwrap();
+    };
+    let download = pipeline.download_queued(&candidates, &sink, round);
+    let ((), result) = tokio::join!(serving, download);
+    assert!(matches!(result, Ok(Outcome::Retry(..))));
+    assert_eq!(fs::read(&server.parts()[0]).unwrap(), AUDIO[..2 * CUT]);
+    assert!(pipeline.db().all_tracks().unwrap().is_empty());
+}

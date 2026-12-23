@@ -124,3 +124,28 @@ fn pausing_preserves_the_retry_budget_deadline_and_consent() {
     config.download.max_concurrency = 0;
     assert!(restore(&db, &config).is_err());
 }
+
+#[test]
+fn upgrading_v3_creates_empty_checkpoints_without_replacing_a_paused_job() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch("DROP TABLE download_parts; UPDATE schema_version SET version = 3;")
+        .unwrap();
+    let job = release();
+    let id = enqueue(&db, Path::new("music"), [(&job, QualityPolicy::Best)]).unwrap()[0];
+    Schedule::default().save(&db, id, "paused", None).unwrap();
+    db.migrate().unwrap();
+    db.migrate().unwrap();
+    let result: (String, i64, i64) = db
+        .conn()
+        .query_row(
+            "SELECT state, (SELECT count(*) FROM download_parts),
+             (SELECT version FROM schema_version) FROM download_queue WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(result.0, "paused");
+    assert_eq!(result.1, 0);
+    assert!(result.2 >= 4);
+}
