@@ -55,6 +55,7 @@ impl App {
             self.prompts.retain(|prompt| prompt.row != row);
         }
         entry.stage = stage;
+        entry.transfer_at = None;
         entry.schedule = schedule;
         entry.done = matches!(stage, Stage::Failed | Stage::Cancelled | Stage::Declined);
         let item = &mut self.downloads[entry.index];

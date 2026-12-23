@@ -82,6 +82,7 @@ pub(super) struct DownloadLive {
     pub total: Option<u64>,
     /// Bytes per second, only from measured deltas of this attempt.
     pub speed: Option<u64>,
+    pub measured_at: Instant,
 }
 
 #[derive(Debug)]
@@ -439,6 +440,7 @@ impl LiveSink {
             transferred: state.transferred,
             total: state.total,
             speed: state.speed,
+            measured_at: state.last_at,
         };
         self.live.send_modify(|rows| {
             rows.insert(self.row, snapshot);

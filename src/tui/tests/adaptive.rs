@@ -255,7 +255,7 @@ fn narrow_cells_and_tiny_terminals() {
     for (width, height) in [(1, 1), (24, 7), (39, 11), (40, 12), (80, 20)] {
         let rows = render_rows(&app, width, height);
         if width >= 40 {
-            assert!(rows.iter().any(|line| line.contains("夜の")));
+            assert!(rows.iter().any(|line| line.contains('夜')));
         }
     }
     assert_eq!(views::truncate("夜の曲名", 5), "夜の…");
@@ -263,4 +263,40 @@ fn narrow_cells_and_tiny_terminals() {
     assert!(folded.ends_with("末尾") && Line::from(folded).width() <= 9);
     key(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit);
+}
+
+#[test]
+fn replayed_progress_never_renews_a_speed_sample() {
+    let mut app = dashboard();
+    let stale = DownloadLive {
+        phase: Phase::Transferring,
+        measured_at: Instant::now() - Duration::from_secs(30),
+        speed: Some(2048),
+        ..finished_live(42, 1, 1)
+    };
+    for _ in 0..2 {
+        app.apply_live(Some(stale));
+        let screen = render_text(&app);
+        assert!(screen.contains("скорость неизвестна"));
+        assert!(!screen.contains("КиБ/с"));
+    }
+}
+
+#[test]
+fn pages_follow_the_current_viewport_and_reclaim_empty_queue_space() {
+    let mut app = dashboard();
+    for (width, height, step) in [(120, 30, 9), (80, 24, 8), (40, 12, 5), (120, 30, 9)] {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_live(f, &mut app)).unwrap();
+        assert_eq!(app.selected, 10);
+        key(&mut app, KeyCode::PageDown);
+        assert_eq!(app.selected, 10 + step);
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(app.selected, 10);
+    }
+    app.download_rows.clear();
+    let screen = render_rows(&app, 40, 12).join("\n");
+    assert!(!screen.contains("Загрузки"));
+    assert_eq!(screen.matches("[ ] ").count(), 5);
 }

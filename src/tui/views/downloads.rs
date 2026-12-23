@@ -199,7 +199,7 @@ fn progress_ratio(item: &DownloadItem) -> f64 {
 /// claim knowledge the transfer does not have. A finished row prints its
 /// outcome instead of a fraction, because the final file size is not the
 /// transferred size.
-fn progress_label(item: &DownloadItem) -> String {
+pub(super) fn progress_label(item: &DownloadItem) -> String {
     if !matches!(item.state.as_str(), "загрузка" | "проверка") {
         return item.state.clone();
     }

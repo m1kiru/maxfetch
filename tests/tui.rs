@@ -435,15 +435,14 @@ fn the_downloads_gauge_survives_a_transfer_above_the_total() {
 
 #[test]
 fn the_results_scrollbar_appears_for_two_line_rows() {
-    // Four groups are eight rows: on a five-row panel the list is clipped even
-    // though the group count alone fits the height.
+    // Standard mode: seven groups need fourteen rows, the list has eleven.
     let mut app = App::new(Config::default());
     app.screen = Screen::Results;
-    app.groups = (0..4)
+    app.groups = (0..7)
         .map(|index| release_group(&format!("группа {index}")))
         .collect();
 
-    let text = draw_text(&app, 80, 10);
+    let text = draw_text(&app, 80, 18);
 
     assert!(
         text.contains('▲') || text.contains('█') || text.contains('║'),

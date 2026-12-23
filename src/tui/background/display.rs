@@ -9,7 +9,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
-use super::super::{App, render};
+use super::super::{App, render_live};
 
 #[derive(Clone, Default)]
 struct Output(Rc<RefCell<Vec<u8>>>);
@@ -27,7 +27,6 @@ impl Write for Output {
 pub(super) struct Display {
     terminal: Terminal<CrosstermBackend<Output>>,
     output: Output,
-    height: u16,
 }
 
 impl Display {
@@ -45,18 +44,11 @@ impl Display {
         let viewport = Viewport::Fixed(Rect::new(0, 0, width, height));
         let backend = CrosstermBackend::new(output.clone());
         let terminal = Terminal::with_options(backend, TerminalOptions { viewport })?;
-        Ok(Self {
-            terminal,
-            output,
-            height,
-        })
+        Ok(Self { terminal, output })
     }
 
     pub fn draw(&mut self, app: &mut App) -> Result<String> {
-        let viewport = self.height.saturating_sub(3) as usize;
-        app.results_scroll.viewport = viewport;
-        app.downloads_scroll.viewport = viewport;
-        self.terminal.draw(|frame| render(frame, app))?;
+        self.terminal.draw(|frame| render_live(frame, app))?;
         Ok(String::from_utf8(self.output.0.take())?)
     }
 }

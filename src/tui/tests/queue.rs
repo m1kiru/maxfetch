@@ -299,6 +299,7 @@ fn pending_row_ignores_a_snapshot_from_the_interrupted_transfer() {
         transferred: 25,
         total: Some(100),
         speed: Some(15),
+        measured_at: std::time::Instant::now(),
     };
     app.apply_live(Some(old));
     app.queue_status(1, row, Stage::Paused, Default::default());

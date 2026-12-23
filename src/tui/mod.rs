@@ -19,7 +19,7 @@ pub use views::downloads::transfer_line;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -248,6 +248,8 @@ struct DownloadRow {
     index: usize,
     /// Attempt applied last; older attempts are stale and must not paint.
     attempt: u64,
+    /// Set only during a transfer. Reading the watch channel again must not renew it.
+    transfer_at: Option<Instant>,
     /// A terminal outcome was applied; live snapshots are ignored afterwards.
     done: bool,
 }
@@ -1030,9 +1032,10 @@ impl App {
         self.expanded = None;
     }
 
-    /// Rows per `PageUp`/`PageDown`: one screen less an overlap row, else ten.
     fn page_step(&self) -> isize {
         match self.results_scroll.viewport {
+            0 => 10,
+            viewport if self.screen == Screen::Results => viewport as isize,
             viewport if viewport > 1 => (viewport - 1) as isize,
             _ => 10,
         }
@@ -1125,6 +1128,15 @@ fn plural_ru<'a>(count: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a
 
 /// Draws the tabs, the current screen, the footer and the help overlay.
 pub fn render(frame: &mut Frame, app: &App) {
+    render_frame(frame, app);
+}
+
+fn render_live(frame: &mut Frame, app: &mut App) {
+    app.downloads_scroll.viewport = frame.area().height.saturating_sub(3).into();
+    app.results_scroll.viewport = render_frame(frame, app);
+}
+
+fn render_frame(frame: &mut Frame, app: &App) -> usize {
     let area = frame.area();
     let [tabs_area, body, footer_area] = Layout::vertical([
         Constraint::Length(1),
@@ -1136,9 +1148,6 @@ pub fn render(frame: &mut Frame, app: &App) {
     let titles: Vec<Line> = Screen::ALL
         .iter()
         .map(|screen| {
-            // The current tab is marked with brackets, not colour alone, so it
-            // survives a monochrome or theme-reversed terminal. Bare titles keep
-            // the whole row inside 80 columns; the old padded variant overflowed.
             let title = screen.title();
             if *screen == app.screen {
                 Line::from(format!("[{title}]"))
@@ -1147,26 +1156,31 @@ pub fn render(frame: &mut Frame, app: &App) {
             }
         })
         .collect();
-    let tabs = Tabs::new(titles)
-        .select(app.screen.ordinal())
-        .divider(" ")
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_widget(tabs, tabs_area);
+    let tab_width = titles.iter().map(Line::width).sum::<usize>() + 3 * titles.len() - 1;
+    let active = Style::new().add_modifier(Modifier::REVERSED);
+    if tab_width <= usize::from(tabs_area.width) {
+        let tabs = Tabs::new(titles)
+            .select(app.screen.ordinal())
+            .divider(" ")
+            .highlight_style(active);
+        frame.render_widget(tabs, tabs_area);
+    } else {
+        let current = format!(
+            "[{}] {}/{}",
+            app.screen.title(),
+            app.screen.ordinal() + 1,
+            Screen::ALL.len()
+        );
+        frame.render_widget(Line::styled(current, active), tabs_area);
+    }
 
+    let mut viewport = usize::from(body.height);
     match app.screen {
-        Screen::Search => {
-            let [input_area, rest] =
-                Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(body);
-            let field = if app.editing {
-                format!("Запрос: {}_", app.query)
-            } else {
-                format!("Запрос: {}", app.query)
-            };
-            let input = Paragraph::new(field).block(Block::bordered().title("Поиск"));
-            frame.render_widget(input, input_area);
-            views::search::render(frame, rest, app);
+        Screen::Search | Screen::Results if area.width < 36 || area.height < 9 => {
+            frame.render_widget(Paragraph::new("Увеличьте окно до 40×12"), body);
         }
-        Screen::Results => views::results::render(frame, body, app),
+        Screen::Search => views::search::render(frame, body, app),
+        Screen::Results => viewport = views::results::render(frame, body, app),
         Screen::Candidates => views::candidates::render(frame, body, app),
         Screen::Downloads => views::downloads::render(frame, body, app),
         Screen::Sources => views::sources::render(frame, body, app),
@@ -1178,12 +1192,15 @@ pub fn render(frame: &mut Frame, app: &App) {
     // The context hint names only the keys for this screen, so it fits 80
     // columns; the global line it replaces was 140 and clipped its tail.
     let hint = match (app.screen, width) {
+        (Screen::Search, 0..60) => "Enter поиск · Esc отмена · Tab экраны",
         (Screen::Results, _) if app.selection_warning.is_some() => {
             app.selection_warning.unwrap_or_default()
         }
+        (Screen::Results, 0..64) if app.search_job.is_some() => "d скачать · Enter и a после поиска",
         (Screen::Results, _) if app.search_job.is_some() => {
             "Enter и a после поиска · Space метка · d скачать · / запрос · ?"
         }
+        (Screen::Results, 0..76) => "↑↓ выбор · Space метка · Enter трек · ?",
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
         #[cfg(target_os = "linux")]
         (Screen::Downloads, 36..80) => "p пауза · B в фон · ? помощь · q выход",
@@ -1194,15 +1211,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     let hint = views::truncate(hint, width);
     // Middle-elide keeps the live activity (always last) visible when the
     // library path is long: cutting the centre preserves both edges.
+    let count = views::search::enabled(app).len();
     let sources = format!(
         "{} {}",
-        app.config.sources.enabled.len(),
-        plural_ru(
-            app.config.sources.enabled.len(),
-            "источник",
-            "источника",
-            "источников"
-        ),
+        count,
+        plural_ru(count, "источник", "источника", "источников"),
     );
     let status = [
         format!("библиотека {}", app.config.library.path.display()),
@@ -1254,6 +1267,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         frame.render_widget(Clear, card);
         frame.render_widget(Paragraph::new(lines).block(block), card);
     }
+    viewport
 }
 
 /// The `?` overlay: every key on one card.
@@ -1472,10 +1486,7 @@ async fn event_loop(
     let mut live = worker.live.clone();
     let mut connected = true;
     while !app.should_quit {
-        terminal.draw(|frame| render(frame, app))?;
-        let viewport = terminal.size()?.height.saturating_sub(3) as usize;
-        app.results_scroll.viewport = viewport;
-        app.downloads_scroll.viewport = viewport;
+        terminal.draw(|frame| render_live(frame, app))?;
         let event = tokio::select! {
             event = select_event(
                 events.next(),
@@ -1777,6 +1788,7 @@ fn stage_row(app: &mut App, job: JobId, group: &ReleaseGroup) -> (u64, String, S
         row,
         index: row as usize,
         attempt: 0,
+        transfer_at: None,
         done: false,
     });
     (row, title, source)
@@ -1940,6 +1952,7 @@ impl App {
         }
         row.attempt = live.attempt;
         row.stage = Stage::Running;
+        row.transfer_at = (live.phase != Phase::Finished).then_some(live.measured_at);
         let item = &mut self.downloads[row.index];
         item.source = live.source;
         item.transferred = live.transferred;
@@ -2644,6 +2657,7 @@ mod tests {
             transferred: 100,
             total: Some(100),
             speed: None,
+            measured_at: Instant::now(),
         }
     }
 
@@ -3488,6 +3502,7 @@ mod tests {
             transferred: 90,
             total: Some(100),
             speed: Some(10),
+            measured_at: Instant::now(),
         }));
         assert_eq!(app.downloads[0].transferred, 90);
 
@@ -3501,6 +3516,7 @@ mod tests {
             transferred: 0,
             total: None,
             speed: None,
+            measured_at: Instant::now(),
         }));
         assert_eq!(app.downloads[0].transferred, 0, "bytes reset per attempt");
         assert_eq!(app.downloads[0].total, None, "total resets per attempt");
@@ -3517,6 +3533,7 @@ mod tests {
             transferred: 95,
             total: Some(100),
             speed: Some(10),
+            measured_at: Instant::now(),
         }));
         assert_eq!(app.downloads[0].transferred, 0, "stale attempt ignored");
         assert_eq!(app.downloads[0].source, SourceId::Qobuz);
@@ -3531,6 +3548,7 @@ mod tests {
             transferred: 150,
             total: Some(100),
             speed: None,
+            measured_at: Instant::now(),
         }));
         let text = render_text(&app);
         assert!(text.contains("100%"), "overshoot clamps to 100%: {text:?}");

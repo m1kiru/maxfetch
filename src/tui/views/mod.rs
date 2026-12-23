@@ -1,6 +1,7 @@
 //! One module per screen; each exposes `render(frame, area, app)`.
 
 pub mod candidates;
+mod dashboard;
 pub mod downloads;
 pub mod log;
 pub mod results;
@@ -11,6 +12,7 @@ pub mod sources;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::Span;
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget};
 
 use crate::model::{Candidate, Container, Quality};
@@ -190,38 +192,49 @@ pub(crate) fn rejection_summary(reasons: &[String]) -> Option<String> {
     Some(format!("отброшено: {}", localized.join("; ")))
 }
 
-/// Cuts `text` to `width` display columns, appending `…` when it was cut.
-///
-/// The shell renders Cyrillic, ASCII paths, and single-column glyphs (`↑↓ · …`)
-/// only, so one character is one column and counting characters is exact here.
 pub(crate) fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    kept.push('…');
-    kept
+    elide(text, width, 0)
 }
 
-/// Keeps the head and tail of `text`, folding the middle into `…`.
-///
-/// Used for the status row so a long library path cannot push the live activity
-/// text off the right edge of a narrow terminal.
 pub(crate) fn truncate_middle(text: &str, width: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width {
+    elide(text, width, width.saturating_sub(1) / 2)
+}
+
+fn elide(text: &str, width: usize, tail: usize) -> String {
+    let span = Span::raw(text);
+    let total = span.width();
+    if total <= width {
         return text.to_string();
     }
     if width <= 1 {
         return "…".repeat(width);
     }
-    let head = width / 2;
-    let tail = width - head - 1;
-    let mut out: String = chars[..head].iter().collect();
-    out.push('…');
-    out.extend(chars[chars.len() - tail..].iter());
+    let head = width - 1 - tail;
+    let mut out = String::new();
+    let mut column = 0;
+    for glyph in span.styled_graphemes(Style::default()) {
+        let end = column + Span::raw(glyph.symbol).width();
+        if end <= head || column >= total - tail {
+            out.push_str(glyph.symbol);
+        } else if column <= head {
+            out.push('…');
+            if tail == 0 {
+                break;
+            }
+        }
+        column = end;
+    }
     out
+}
+
+fn columns(left: &str, right: &str, width: u16) -> String {
+    let width = usize::from(width);
+    let right_width = Span::raw(right).width();
+    if right_width >= width {
+        return truncate(right, width);
+    }
+    let gap = usize::from(!right.is_empty());
+    let left = truncate(left, width - right_width - gap);
+    let padding = width.saturating_sub(Span::raw(&left).width() + right_width);
+    format!("{left}{}{right}", " ".repeat(padding))
 }
