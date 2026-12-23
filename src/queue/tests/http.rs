@@ -233,7 +233,10 @@ async fn corrupt_prefix_weak_validator_and_different_track_do_not_resume() {
         let tag = if case == "weak" { "W/\"weak\"" } else { TAG };
         server.interrupt(tag).await;
         if case == "corrupt" {
-            let mut file = File::options().write(true).open(&server.parts()[0]).unwrap();
+            let mut file = File::options()
+                .write(true)
+                .open(&server.parts()[0])
+                .unwrap();
             file.write_all(b"bad").unwrap();
         } else if case == "other" {
             server.track = "6".into();
