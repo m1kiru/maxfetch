@@ -1,0 +1,244 @@
+use std::io::Write;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+use super::*;
+use crate::config::JamendoCredentials;
+use crate::fetch::ProgressSink;
+use crate::model::{Candidate, Container, Locator, Quality};
+use crate::pipeline::{Outcome, Pipeline, Round};
+use crate::sources::jamendo::JamendoSource;
+
+const CUT: usize = 4096;
+const TAG: &str = "\"original\"";
+const AUDIO: &[u8] = include_bytes!("../../../tests/fixtures/probe/sine_44100_s16.flac");
+
+#[derive(Default)]
+struct Progress {
+    received: Mutex<Vec<(u64, Option<u64>)>>,
+    ready: Notify,
+}
+
+impl ProgressSink for Progress {
+    fn on_progress(&self, amount: u64, total: Option<u64>) {
+        self.received.lock().unwrap().push((amount, total));
+        if amount >= CUT as u64 {
+            self.ready.notify_one();
+        }
+    }
+
+    fn on_finished(&self, _: u64) {}
+}
+
+struct Server {
+    root: tempfile::TempDir,
+    listener: TcpListener,
+    track: String,
+}
+
+impl Server {
+    async fn new() -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            track: "5".into(),
+        }
+    }
+
+    fn db(&self) -> Db {
+        Db::open(&self.root.path().join("state.db")).unwrap()
+    }
+
+    fn open(&self) -> (Pipeline, Ticket) {
+        let db = self.db();
+        let mut config = Config::default();
+        config.library.path = self.root.path().canonicalize().unwrap();
+        let jobs = restore(&db, &config).unwrap();
+        let id = match jobs.first() {
+            Some(job) => job.id,
+            None => {
+                let candidate = self.candidate("first");
+                let batch = [(&candidate.release, QualityPolicy::Best)];
+                enqueue(&db, &config.library.path, batch).unwrap()[0]
+            }
+        };
+        let ticket = begin(&db, id).unwrap();
+        let source = JamendoSource::new(
+            Some(JamendoCredentials {
+                client_id: "local-test".into(),
+            }),
+            &config.jamendo,
+        );
+        (Pipeline::new(config, db, vec![Box::new(source)]), ticket)
+    }
+
+    fn candidate(&self, token: &str) -> Candidate {
+        let addr = self.listener.local_addr().unwrap();
+        Candidate {
+            source: SourceId::Jamendo,
+            release: Release {
+                source: SourceId::Jamendo,
+                source_item_id: self.track.clone(),
+                ..release()
+            },
+            quality: Quality {
+                container: Container::Flac,
+                lossless: true,
+                ..Quality::default()
+            },
+            size_bytes: None,
+            locator: Locator::Jamendo {
+                track_id: self.track.clone(),
+                url: format!("http://{addr}/track?token={token}"),
+            },
+        }
+    }
+
+    async fn request(&self) -> (TcpStream, String) {
+        let (stream, _) = self.listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+        }
+        (reader.into_inner(), headers.to_lowercase())
+    }
+
+    async fn interrupt(&self, tag: &str) {
+        let (pipeline, ticket) = self.open();
+        let candidates = [self.candidate("old-private-link")];
+        let sink = Progress::default();
+        let round = Round {
+            ticket: Some(ticket),
+            ..Round::default()
+        };
+        let serving = async {
+            let (mut stream, headers) = self.request().await;
+            assert!(!headers.contains("range:"));
+            reply(&mut stream, 200, tag, 0, &AUDIO[..CUT]).await;
+            sink.ready.notified().await;
+        };
+        let download = pipeline.download_queued(&candidates, &sink, round);
+        tokio::select! {
+            result = timeout(Duration::from_secs(5), serving) => {
+                result.unwrap();
+                assert_eq!(sink.received.lock().unwrap().last().unwrap().0, CUT as u64);
+                pipeline.session.close();
+            }
+            _ = download => panic!("transfer ended before interruption"),
+        }
+    }
+
+    async fn finish(&self, code: u16, tag: &str, start: usize) -> (String, Progress) {
+        let (pipeline, ticket) = self.open();
+        let candidates = [self.candidate("fresh-private-link")];
+        let sink = Progress::default();
+        let round = Round {
+            ticket: Some(ticket),
+            ..Round::default()
+        };
+        let serving = async {
+            let (mut stream, headers) = self.request().await;
+            assert!(headers.contains("token=fresh-private-link"));
+            if code == 206 && tag == TAG && start == CUT {
+                assert!(headers.contains(&format!("\r\nrange: bytes={CUT}-\r\n")));
+                assert!(headers.contains("accept-encoding: identity"));
+            }
+            reply(&mut stream, code, tag, start, &AUDIO[start..]).await;
+            drop(stream);
+            if code == 416 || (code == 206 && (start != CUT || tag != TAG)) {
+                let (mut fresh, second) = self.request().await;
+                assert!(!second.contains("range:"));
+                reply(&mut fresh, 200, TAG, 0, AUDIO).await;
+            }
+            headers
+        };
+        let download = pipeline.download_queued(&candidates, &sink, round);
+        let (headers, outcome) = timeout(Duration::from_secs(5), async {
+            tokio::join!(serving, download)
+        })
+        .await
+        .unwrap();
+        let Ok(Outcome::Done(result)) = outcome else {
+            panic!("missing completed download");
+        };
+        assert!(result.path.is_file(), "{:?}", result.rejected_reasons);
+        assert_eq!(pipeline.db().all_tracks().unwrap().len(), 1);
+        (headers, sink)
+    }
+
+    fn parts(&self) -> Vec<std::path::PathBuf> {
+        fs::read_dir(self.root.path().join(".tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect()
+    }
+}
+
+async fn reply(stream: &mut TcpStream, code: u16, tag: &str, start: usize, payload: &[u8]) {
+    let n = AUDIO.len();
+    let range = if code == 206 {
+        format!("Content-Range: bytes {start}-{}/{n}\r\n", n - 1)
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "HTTP/1.1 {code} Test\r\n{range}ETag: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        n - start
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(payload).await.unwrap();
+}
+
+#[tokio::test]
+async fn reopened_queue_requests_only_the_missing_flac_suffix() {
+    let server = Server::new().await;
+    server.interrupt(TAG).await;
+    let (_, progress) = server.finish(206, TAG, CUT).await;
+    let samples = progress.received.lock().unwrap();
+    assert_eq!(samples[0], (CUT as u64, Some(AUDIO.len() as u64)));
+    assert_eq!(samples.last().unwrap().0, AUDIO.len() as u64);
+    assert!(server.parts().is_empty());
+}
+
+#[tokio::test]
+async fn wrong_range_changed_object_and_416_require_a_fresh_request() {
+    for (code, tag, start) in [(206, TAG, CUT + 1), (206, "\"v2\"", CUT), (416, TAG, 0)] {
+        let server = Server::new().await;
+        server.interrupt(TAG).await;
+        let (request, _) = server.finish(code, tag, start).await;
+        assert!(request.contains("range: bytes=4096-"));
+        assert!(server.parts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn full_response_replaces_the_prefix_without_a_third_request() {
+    let server = Server::new().await;
+    server.interrupt(TAG).await;
+    let (request, _) = server.finish(200, "\"v2\"", 0).await;
+    assert!(request.contains("range: bytes=4096-"));
+    assert!(server.parts().is_empty());
+}
+
+#[tokio::test]
+async fn corrupt_prefix_weak_validator_and_different_track_do_not_resume() {
+    for case in ["corrupt", "weak", "other"] {
+        let mut server = Server::new().await;
+        let tag = if case == "weak" { "W/\"weak\"" } else { TAG };
+        server.interrupt(tag).await;
+        if case == "corrupt" {
+            let mut file = File::options().write(true).open(&server.parts()[0]).unwrap();
+            file.write_all(b"bad").unwrap();
+        } else if case == "other" {
+            server.track = "6".into();
+        }
+        let (request, _) = server.finish(200, TAG, 0).await;
+        assert!(!request.contains("range:"));
+    }
+}
