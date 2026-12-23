@@ -67,7 +67,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from("Проверьте вкладку «Источники»"));
     }
     if !unavailable.is_empty() {
-        lines.push(Line::from(format!("Нужен вход: {}", unavailable.join(", "))));
+        lines.push(Line::from(format!(
+            "Нужен вход: {}",
+            unavailable.join(", ")
+        )));
     }
     let panel = Paragraph::new(lines)
         .block(Block::bordered().title(title))

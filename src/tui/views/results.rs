@@ -34,7 +34,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
         SearchState::Done(time) => (2, Reverse(time)),
     });
     let status = summary(app, &sources, compact, now);
-    frame.render_widget(Line::from(truncate(&status, progress.width.into())), progress);
+    frame.render_widget(
+        Line::from(truncate(&status, progress.width.into())),
+        progress,
+    );
 
     let list = if mode == Mode::Wide {
         let [list, aside] =
@@ -72,12 +75,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
 fn draw_list(frame: &mut Frame, area: Rect, app: &App, page: usize, height: u16) {
     let count = app.groups.len();
     let selected = app.selected.min(count - 1);
-    let first = selected.saturating_sub(page / 2).min(count.saturating_sub(page));
+    let first = selected
+        .saturating_sub(page / 2)
+        .min(count.saturating_sub(page));
     let width = area.width.saturating_sub(u16::from(page < count));
     let mut lines = Vec::with_capacity(area.height.into());
     for (index, group) in app.groups.iter().enumerate().skip(first).take(page) {
         let cursor = if selected == index { '>' } else { ' ' };
-        let mark = if app.marked.contains(&index) { 'x' } else { ' ' };
+        let mark = if app.marked.contains(&index) {
+            'x'
+        } else {
+            ' '
+        };
         let nested = app
             .expanded_container
             .is_some_and(|(start, n)| index > start && index <= start + n);
@@ -168,7 +177,10 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
             line.push_str(&format!(" +{}", waiting - 1));
         }
     } else if errors > 0 {
-        if sources.iter().any(|p| matches!(p.state, SearchState::Timeout(_))) {
+        if sources
+            .iter()
+            .any(|p| matches!(p.state, SearchState::Timeout(_)))
+        {
             line.push_str(" · таймаут");
         } else {
             line.push_str(" · сбой поиска");
@@ -178,7 +190,10 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
 }
 
 fn failed(source: &SearchProgress) -> bool {
-    matches!(source.state, SearchState::Failed(_) | SearchState::Timeout(_))
+    matches!(
+        source.state,
+        SearchState::Failed(_) | SearchState::Timeout(_)
+    )
 }
 
 fn empty_message(app: &App, sources: &[SearchProgress]) -> &'static str {

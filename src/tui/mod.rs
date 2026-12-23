@@ -1196,7 +1196,9 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         (Screen::Results, _) if app.selection_warning.is_some() => {
             app.selection_warning.unwrap_or_default()
         }
-        (Screen::Results, 0..64) if app.search_job.is_some() => "d скачать · Enter и a после поиска",
+        (Screen::Results, 0..64) if app.search_job.is_some() => {
+            "d скачать · Enter и a после поиска"
+        }
         (Screen::Results, _) if app.search_job.is_some() => {
             "Enter и a после поиска · Space метка · d скачать · / запрос · ?"
         }
