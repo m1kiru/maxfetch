@@ -80,7 +80,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     // Three columns do not fit in the compact table, so it drops size first.
     let wide = area.width >= 100;
     let header = if wide {
-        Row::new(vec!["№", "источник", "качество", "размер", "мотив", "бейджи"])
+        Row::new(vec![
+            "№",
+            "источник",
+            "качество",
+            "размер",
+            "мотив",
+            "бейджи",
+        ])
     } else {
         Row::new(vec!["источник", "качество", "бейджи"])
     }
@@ -98,8 +105,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 badges.push("конфликт");
             }
             let chosen = index == 0;
-            let size =
-                || Cell::from(candidate.size_bytes.map_or_else(|| "?".to_string(), human_size_ru));
+            let size = || {
+                Cell::from(
+                    candidate
+                        .size_bytes
+                        .map_or_else(|| "?".to_string(), human_size_ru),
+                )
+            };
             let cells = if wide {
                 vec![
                     Cell::from(candidate.source.as_str()),
