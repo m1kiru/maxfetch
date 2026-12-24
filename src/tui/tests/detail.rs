@@ -54,7 +54,10 @@ fn candidates_show_rank_decision_and_original_size() {
     }
     assert!(wide.contains("порядок: 24/96 FLAC"), "{wide}");
     let narrow = render_rows(&app, 40, 12).join("\n");
-    assert!(narrow.contains("выбран") && !narrow.contains("мотив"), "{narrow}");
+    assert!(
+        narrow.contains("выбран") && !narrow.contains("мотив"),
+        "{narrow}"
+    );
     assert!(wide.contains("lossless-фильтром"), "{wide}");
 }
 
@@ -72,6 +75,11 @@ fn stages_are_named_and_waiting_rows_explain_themselves() {
     }));
     let text = render_rows(&app, 100, 30).join("\n");
     assert!(text.contains("проверка"), "{text}");
+    app.config.download.max_concurrency = 1;
+    app.apply_live(Some(DownloadLive {
+        phase: Phase::Transferring,
+        ..finished_live(7, 0, 1)
+    }));
     app.queue_status(7, 1, Stage::Pending, Default::default());
     let text = render_rows(&app, 100, 30).join("\n");
     assert!(text.contains("ждёт слота"), "{text}");
@@ -86,12 +94,14 @@ fn a_live_stage_keeps_the_measured_speed_of_its_own_snapshot() {
         phase: Phase::Transferring,
         transferred: 512 * 1024,
         total: Some(4 * 1024 * 1024),
-        speed: Some(256 * 1024),
+        speed: Some(1024 * 1024 + 512 * 1024),
         ..finished_live(9, 0, 1)
     }));
-    app.downloads[0].speed = None;
     let text = render_rows(&app, 100, 30).join("\n");
-    assert!(text.contains("256,0 КиБ/с"), "own measurement must paint:\n{text}");
+    assert!(
+        text.contains("1.5 МиБ/с"),
+        "own measurement must paint:\n{text}"
+    );
 }
 
 #[test]

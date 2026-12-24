@@ -64,6 +64,14 @@ pub(crate) fn human_size(bytes: u64) -> String {
     format!("{:.2} ГиБ", value / (KIB * KIB * KIB))
 }
 
+/// A byte count with a fixed decimal comma, for the candidate table.
+///
+/// The spec asks for `23,4 МиБ`; the shared [`human_size`] keeps a dot so the
+/// download rows and their tests stay as they are.
+pub(crate) fn human_size_ru(bytes: u64) -> String {
+    human_size(bytes).replace('.', ",")
+}
+
 /// Formats a transition speed as `КиБ/с` or `МиБ/с`.
 pub(crate) fn human_speed(bytes_per_sec: u64) -> String {
     const KIB: f64 = 1024.0;

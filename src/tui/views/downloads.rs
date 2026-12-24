@@ -6,9 +6,28 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Paragraph};
 
+use std::time::{Duration, Instant};
+
 use crate::sources::soulseek::PeerCandidate;
-use crate::tui::views::{hint_style, human_size, human_speed, render_scrollbar};
+use crate::tui::views::{hint_style, human_size, render_scrollbar};
 use crate::tui::{App, DownloadItem, DownloadRow, worker};
+
+/// A speed sample older than this no longer describes the transfer.
+const SPEED_FRESH: Duration = Duration::from_secs(3);
+
+fn fresh_speed(app: &App, item: &DownloadItem, row: Option<&DownloadRow>) -> Option<u64> {
+    let speed = item.speed.filter(|speed| *speed > 0)?;
+    if app.queue_paused || item.state != "загрузка" {
+        return None;
+    }
+    if let Some(row) = row
+        && let Some(at) = row.transfer_at
+        && Instant::now().saturating_duration_since(at) > SPEED_FRESH
+    {
+        return None;
+    }
+    Some(speed)
+}
 
 /// Draws the download queue.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -62,7 +81,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .map(|(index, item)| {
             let row = rows.next_if(|r| r.index == index);
             let main = headline(item, row, usize::from(list_area.width.saturating_sub(1)));
-            ListItem::new(vec![main, details(item, row)])
+            ListItem::new(vec![main, details(item, row, fresh_speed(app, item, row))])
         })
         .collect();
     let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
@@ -125,14 +144,14 @@ fn headline(item: &DownloadItem, row: Option<&DownloadRow>, width: usize) -> Lin
     if let Some(row) = row
         && !row.done
     {
-        if row.schedule.retry_at > 0 && status == "повтор" {
+        if row.schedule.retry_at > 0 && item.state == "повтор" {
             let left = (row.schedule.retry_at - worker::now_ms()).max(0);
             status = format!(
                 "повтор {} через {} с",
                 row.schedule.retries,
                 (left + 999) / 1000
             );
-        } else if row.schedule.priority > 0 && status == "ожидание" {
+        } else if row.schedule.priority > 0 && item.state == "ожидание" {
             status = "приоритет".into();
         }
     }
@@ -145,15 +164,15 @@ fn headline(item: &DownloadItem, row: Option<&DownloadRow>, width: usize) -> Lin
     Line::from(super::truncate(&label, width))
 }
 
-fn details(item: &DownloadItem, row: Option<&DownloadRow>) -> Line<'static> {
+fn details(item: &DownloadItem, row: Option<&DownloadRow>, speed: Option<u64>) -> Line<'static> {
     let mut parts: Vec<String> = Vec::new();
     if matches!(item.state.as_str(), "загрузка" | "проверка") {
         parts.push(progress_label(item));
     } else if item.state == "готово" && item.transferred > 0 {
         parts.push(human_size(item.transferred));
     }
-    if let Some(speed) = item.speed.filter(|speed| *speed > 0) {
-        parts.push(human_speed(speed));
+    if let Some(speed) = speed {
+        parts.push(format!("{}/с", human_size(speed)));
     }
     if let Some(eta) = eta_secs(item) {
         parts.push(format!("~{eta} с"));
