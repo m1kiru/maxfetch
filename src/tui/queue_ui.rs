@@ -16,16 +16,6 @@ impl App {
         self.pending.push(Action::Manage(op));
     }
 
-    /// Every configured slot is held by a running transfer.
-    fn busy_slots(&self) -> bool {
-        let busy = self
-            .download_rows
-            .iter()
-            .filter(|r| !r.done && (r.transfer_at.is_some() || r.stage == Stage::Running))
-            .count();
-        busy >= self.config.download.max_concurrency.max(1)
-    }
-
     pub(super) fn active_download(&self) -> Option<JobId> {
         self.download_rows
             .iter()
@@ -53,8 +43,6 @@ impl App {
     }
 
     pub(super) fn queue_status(&mut self, job: JobId, row: u64, stage: Stage, schedule: Schedule) {
-        // Asked before the row borrows `download_rows` mutably below.
-        let busy = self.busy_slots();
         let Some(entry) = self
             .download_rows
             .iter_mut()
@@ -80,7 +68,6 @@ impl App {
         let (state, reason) = match stage {
             Stage::Pending if self.queue_paused => ("общая пауза", None),
             Stage::Pending if schedule.retry_at > 0 => ("повтор", Some("временная ошибка сети")),
-            Stage::Pending if busy => ("ждёт слота", None),
             Stage::Pending => ("ожидание", None),
             Stage::Running => ("подбор", None),
             Stage::Waiting => ("ждёт подтверждения", Some("Enter: разрешить lossy?")),

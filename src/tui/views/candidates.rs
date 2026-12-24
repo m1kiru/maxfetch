@@ -9,26 +9,16 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 
 use crate::tui::App;
 use crate::tui::views::{
-    has_conflict, hint_style, human_size_ru, localized_reason, quality_label, render_scrollbar,
+    has_conflict, hint_style, human_size, localized_reason, quality_label, render_scrollbar,
     truncate,
 };
 
-/// Rank, source, quality, size and the remaining columns.
-const WIDE: [Constraint; 6] = [
-    Constraint::Length(3),
-    Constraint::Length(11),
-    Constraint::Length(16),
-    Constraint::Length(11),
-    Constraint::Length(8),
+/// Column widths: источник, качество, размер, бейджи.
+const WIDTHS: [Constraint; 4] = [
+    Constraint::Length(12),
+    Constraint::Length(18),
+    Constraint::Length(12),
     Constraint::Min(10),
-];
-
-/// Narrow screens keep source, quality and badges, folding the decision into
-/// the badges column.
-const COMPACT: [Constraint; 3] = [
-    Constraint::Length(11),
-    Constraint::Length(16),
-    Constraint::Min(8),
 ];
 
 /// At most this many rejection lines stay visible; the strip counts the rest.
@@ -63,7 +53,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let inner = block.inner(table_area);
-    let width = usize::from(inner.width.saturating_sub(1));
     frame.render_widget(block, table_area);
 
     if app.candidates.is_empty() {
@@ -77,26 +66,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // Three columns do not fit in the compact table, so it drops size first.
-    let wide = area.width >= 100;
-    let header = if wide {
-        Row::new(vec![
-            "№",
-            "источник",
-            "качество",
-            "размер",
-            "мотив",
-            "бейджи",
-        ])
-    } else {
-        Row::new(vec!["источник", "качество", "бейджи"])
-    }
-    .style(Style::new().add_modifier(Modifier::BOLD));
+    let header = Row::new(vec!["источник", "качество", "размер", "бейджи"])
+        .style(Style::new().add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = app
         .candidates
         .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
+        .map(|candidate| {
             let mut badges: Vec<&str> = Vec::new();
             if let Some(badge) = app.candidate_badge(candidate, None) {
                 badges.push(badge);
@@ -104,55 +79,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             if has_conflict(candidate, &app.candidates) {
                 badges.push("конфликт");
             }
-            let chosen = index == 0;
-            let size = || {
+            Row::new(vec![
+                Cell::from(candidate.source.as_str()),
+                Cell::from(quality_label(&candidate.quality)),
                 Cell::from(
                     candidate
                         .size_bytes
-                        .map_or_else(|| "?".to_string(), human_size_ru),
-                )
-            };
-            let cells = if wide {
-                vec![
-                    Cell::from(candidate.source.as_str()),
-                    Cell::from(quality_label(&candidate.quality)),
-                    size(),
-                    Cell::from(if chosen { "выбран" } else { "" }),
-                    Cell::from(badges.join(" ")),
-                ]
-            } else {
-                if chosen {
-                    badges.insert(0, "выбран");
-                }
-                vec![
-                    Cell::from(candidate.source.as_str()),
-                    Cell::from(quality_label(&candidate.quality)),
-                    Cell::from(badges.join(" ")),
-                ]
-            };
-            if wide {
-                let mut cells = cells;
-                cells.insert(0, Cell::from((index + 1).to_string()));
-                Row::new(cells)
-            } else {
-                Row::new(cells)
-            }
+                        .map_or_else(|| "?".to_string(), human_size),
+                ),
+                Cell::from(badges.join(" ")),
+            ])
         })
         .collect();
 
-    let reading = format!(
-        "порядок: {}",
-        app.candidates
-            .first()
-            .map_or_else(|| "?".to_string(), |c| quality_label(&c.quality))
-    );
-    let reading = Line::styled(truncate(&reading, width), hint_style());
-    let [reading_area, table_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(inner);
-    frame.render_widget(reading, reading_area);
-    let inner = table_area;
-
-    let table = Table::new(rows, if wide { &WIDE[..] } else { &COMPACT[..] })
+    let table = Table::new(rows, WIDTHS)
         .header(header)
         .column_spacing(1)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
