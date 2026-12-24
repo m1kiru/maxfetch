@@ -350,3 +350,78 @@ fn search_hint_only_advertises_quit_in_command_mode() {
         key(&mut app, KeyCode::Char('/'));
     }
 }
+
+#[test]
+fn background_search_moves_only_the_results_cursor() {
+    let mut app = searching(vec![group("a"), group("b"), group("c")]);
+    app.selected = 2;
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Down);
+    let source = app.selected;
+    let partial = vec![group("x"), group("a"), group("b"), group("c")];
+    app.apply_worker_event(WorkerEvent::SearchPartial(1, partial));
+    assert_eq!(app.selected, source);
+    let groups = vec![group("c"), group("b"), group("a")];
+    app.apply_worker_event(WorkerEvent::Search(1, Ok(groups), vec![]));
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(app.selected, source);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.screen, Screen::Log);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.screen, Screen::Results);
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.marked, BTreeSet::from([0]));
+}
+
+#[test]
+fn leaving_candidates_restores_the_expanded_track() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![group("a"), group("b"), group("c")];
+    app.selected = 2;
+    app.expand_job = Some((7, app.results_generation, 2, app.groups[2].clone()));
+    let report = CandidateReport {
+        candidates: vec![
+            candidate(&release("c"), "one.flac", 24, 96000),
+            candidate(&release("c"), "two.flac", 16, 44100),
+        ],
+        ..CandidateReport::default()
+    };
+    app.apply_worker_event(WorkerEvent::Expand(7, Ok(report)));
+    assert_eq!(app.screen, Screen::Candidates);
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.selected, 1);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::Results);
+    assert_eq!(app.selected, 2);
+    key(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.pending_download, Some(2));
+}
+
+#[test]
+fn late_ranking_does_not_reopen_dismissed_candidates() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![group("a"), group("b")];
+    app.selected = 1;
+    app.expand_job = Some((7, app.results_generation, 1, app.groups[1].clone()));
+    let partial = || WorkerEvent::ExpandPartial {
+        job: 7,
+        source: SourceId::Soulseek,
+        found: vec![candidate(&release("b"), "one.flac", 16, 44100)],
+        total: 2,
+    };
+    app.apply_worker_event(partial());
+    assert_eq!(app.screen, Screen::Candidates);
+    key(&mut app, KeyCode::Esc);
+    app.apply_worker_event(partial());
+    assert_eq!(app.screen, Screen::Results);
+    app.apply_worker_event(WorkerEvent::Expand(7, Ok(CandidateReport::default())));
+    assert_eq!(app.screen, Screen::Results);
+    assert_eq!(app.selected, 1);
+    assert!(app.expanded.is_none());
+    assert!(app.expand_job.is_none());
+}
