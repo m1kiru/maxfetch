@@ -2349,6 +2349,7 @@ mod tests {
     use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
     mod adaptive;
+    mod detail;
     mod queue;
     mod streaming;
 
