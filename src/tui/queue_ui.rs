@@ -53,6 +53,8 @@ impl App {
     }
 
     pub(super) fn queue_status(&mut self, job: JobId, row: u64, stage: Stage, schedule: Schedule) {
+        // Asked before the row borrows `download_rows` mutably below.
+        let busy = self.busy_slots();
         let Some(entry) = self
             .download_rows
             .iter_mut()
@@ -78,7 +80,7 @@ impl App {
         let (state, reason) = match stage {
             Stage::Pending if self.queue_paused => ("общая пауза", None),
             Stage::Pending if schedule.retry_at > 0 => ("повтор", Some("временная ошибка сети")),
-            Stage::Pending if self.busy_slots() => ("ждёт слота", None),
+            Stage::Pending if busy => ("ждёт слота", None),
             Stage::Pending => ("ожидание", None),
             Stage::Running => ("подбор", None),
             Stage::Waiting => ("ждёт подтверждения", Some("Enter: разрешить lossy?")),
