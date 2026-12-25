@@ -54,7 +54,7 @@ pub(in crate::tui) async fn serve(
         };
         socket = next;
         size = (open.width, open.height);
-        app.screen = Screen::Downloads;
+        app.focus(Screen::Downloads);
         step(&mut app, &worker, UiEvent::Tick)?;
     }
 }

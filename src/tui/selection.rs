@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::{App, GroupKind, ReleaseGroup, SourceId};
+use super::{App, GroupKind, ReleaseGroup, Screen, SourceId};
 
 type Key<'a> = (GroupKind, SourceId, &'a str);
 
@@ -31,6 +31,7 @@ fn owners(groups: &[ReleaseGroup]) -> HashMap<Key<'_>, Option<usize>> {
 
 impl App {
     pub(super) fn replace_groups(&mut self, groups: Vec<ReleaseGroup>) {
+        let selected = *self.cursor(Screen::Results);
         let before = owners(&self.groups);
         let after = owners(&groups);
         let locate = |row: usize| {
@@ -40,8 +41,8 @@ impl App {
             let first = matches.next()?;
             matches.all(|next| next == first).then_some(first)
         };
-        let nearest = self.selected.min(groups.len().saturating_sub(1));
-        self.selected = locate(self.selected).unwrap_or(nearest);
+        let nearest = selected.min(groups.len().saturating_sub(1));
+        let next_selected = locate(selected).unwrap_or(nearest);
         let mut lost = false;
         self.marked = self
             .marked
@@ -61,6 +62,7 @@ impl App {
             self.selection_warning = Some(warning);
             self.log_line("поиск", warning);
         }
+        *self.cursor(Screen::Results) = next_selected;
         self.groups = groups;
         self.expanded_container = None;
         self.results_scroll.scroll_by(0, self.groups.len());

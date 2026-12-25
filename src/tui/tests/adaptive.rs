@@ -425,3 +425,71 @@ fn late_ranking_does_not_reopen_dismissed_candidates() {
     assert!(app.expanded.is_none());
     assert!(app.expand_job.is_none());
 }
+
+#[test]
+fn switching_tabs_keeps_ranking_in_the_background() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![group("a"), group("b")];
+    app.selected = 1;
+    app.expand_job = Some((7, app.results_generation, 1, app.groups[1].clone()));
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Down);
+    let best = candidate(&release("b"), "best.flac", 24, 96000);
+    app.apply_worker_event(WorkerEvent::ExpandPartial {
+        job: 7,
+        source: SourceId::Soulseek,
+        found: vec![best.clone()],
+        total: 2,
+    });
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(app.selected, 1);
+    let report = CandidateReport {
+        candidates: vec![best.clone()],
+        ..CandidateReport::default()
+    };
+    app.apply_worker_event(WorkerEvent::Expand(7, Ok(report)));
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(app.selected, 1);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::BackTab);
+    }
+    assert_eq!(app.screen, Screen::Candidates);
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.expanded, Some(1));
+    assert_eq!(app.candidates, vec![best]);
+}
+
+#[test]
+fn leaving_candidates_keeps_an_already_requested_download() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    app.groups = vec![group("a"), group("b")];
+    app.selected = 1;
+    app.expand_job = Some((7, app.results_generation, 1, app.groups[1].clone()));
+    app.apply_worker_event(WorkerEvent::ExpandPartial {
+        job: 7,
+        source: SourceId::Soulseek,
+        found: vec![candidate(&release("b"), "one.flac", 16, 44100)],
+        total: 2,
+    });
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Up);
+    let best = candidate(&release("b"), "best.flac", 24, 96000);
+    let report = CandidateReport {
+        candidates: vec![best.clone()],
+        ..CandidateReport::default()
+    };
+    app.apply_worker_event(WorkerEvent::Expand(7, Ok(report)));
+    assert_eq!(app.screen, Screen::Results);
+    assert_eq!(app.selected, 0);
+    assert!(app.candidates.is_empty());
+    assert_eq!(
+        app.pending,
+        vec![Action::DownloadRanked {
+            index: 1,
+            candidates: vec![best],
+        }]
+    );
+}

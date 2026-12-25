@@ -128,6 +128,14 @@ impl Screen {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
     }
 
+    // Search has no list cursor; Downloads and Sources have their own highlights.
+    fn cursor_slot(self) -> usize {
+        match self {
+            Self::Candidates | Self::Settings | Self::Log => self.ordinal(),
+            _ => Self::Results.ordinal(),
+        }
+    }
+
     /// Next screen, wrapping around (the `Tab` order).
     pub fn next(self) -> Screen {
         Self::ALL[(self.ordinal() + 1) % Self::ALL.len()]
@@ -205,6 +213,7 @@ pub struct LogEntry {
 pub(crate) enum Action {
     Search,
     Expand,
+    CancelExpand(JobId),
     CheckSources,
     DownloadMarked,
     DownloadBest,
@@ -283,6 +292,7 @@ pub struct App {
     pub query: String,
     pub groups: Vec<ReleaseGroup>,
     pub selected: usize,
+    saved_cursors: [usize; Screen::ALL.len()],
     /// Index into `groups` of the release shown on the Candidates screen.
     ///
     /// `selected` is the candidate cursor while Candidates is on screen, so the
@@ -343,6 +353,7 @@ pub struct App {
     /// Candidates the last expand partial held, while an expand is running;
     /// the footer counter reads it.
     expand_found: Option<usize>,
+    expand_in_background: bool,
     results_generation: JobId,
     queue_paused: bool,
     prompts: VecDeque<worker::LossyPrompt>,
@@ -362,6 +373,7 @@ impl App {
             query: String::new(),
             groups: Vec::new(),
             selected: 0,
+            saved_cursors: [0; Screen::ALL.len()],
             expanded: None,
             spotify_user: false,
             expanded_container: None,
@@ -395,6 +407,7 @@ impl App {
             expand_job: None,
             container_job: None,
             expand_found: None,
+            expand_in_background: false,
             results_generation: 0,
             queue_paused: false,
             prompts: VecDeque::new(),
@@ -672,8 +685,16 @@ impl App {
                     }
                 }
                 KeyCode::Esc => {
-                    // Collapsing forgets which release was open.
+                    if self.pending_download.is_none()
+                        && let Some((job, ..)) = self.expand_job.take()
+                    {
+                        self.pending.push(Action::CancelExpand(job));
+                        self.expand_found = None;
+                        self.refresh_activity();
+                    }
                     self.expanded = None;
+                    self.candidates.clear();
+                    self.rejected.clear();
                     self.switch_screen(Screen::Results);
                 }
                 _ => {}
@@ -818,6 +839,21 @@ impl App {
         self.log.truncate(LOG_LIMIT);
     }
 
+    fn cursor(&mut self, screen: Screen) -> &mut usize {
+        let slot = screen.cursor_slot();
+        if slot == self.screen.cursor_slot() {
+            &mut self.selected
+        } else {
+            &mut self.saved_cursors[slot]
+        }
+    }
+
+    fn focus(&mut self, screen: Screen) {
+        self.saved_cursors[self.screen.cursor_slot()] = self.selected;
+        self.screen = screen;
+        self.selected = self.saved_cursors[screen.cursor_slot()];
+    }
+
     /// Changes the screen and starts both panels from the top.
     fn switch_screen(&mut self, screen: Screen) {
         if self.screen == Screen::Settings && screen != Screen::Settings && self.dirty {
@@ -825,7 +861,10 @@ impl App {
         }
         self.editing = false;
         self.editing_results = false;
-        self.screen = screen;
+        if self.expand_job.is_some() {
+            self.expand_in_background = true;
+        }
+        self.focus(screen);
         self.results_scroll.reset();
         self.downloads_scroll.reset();
         // Both panels start from the top; the Downloads highlight follows the
@@ -928,10 +967,11 @@ impl App {
                 }
             })
             .collect();
-        if self.selected >= end {
-            self.selected -= removed;
-        } else if self.selected >= start {
-            self.selected = index;
+        let selected = self.cursor(Screen::Results);
+        if *selected >= end {
+            *selected -= removed;
+        } else if *selected >= start {
+            *selected = index;
         }
         if let Some(expanded) = self.expanded {
             self.expanded = if expanded < start {
@@ -961,8 +1001,9 @@ impl App {
             .iter()
             .map(|mark| if *mark >= start { *mark + count } else { *mark })
             .collect();
-        if self.selected >= start {
-            self.selected += count;
+        let selected = self.cursor(Screen::Results);
+        if *selected >= start {
+            *selected += count;
         }
         if let Some(expanded) = self.expanded
             && expanded >= start
@@ -1545,7 +1586,8 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             app.groups.clear();
             app.marked.clear();
             app.selection_warning = None;
-            app.selected = 0;
+            *app.cursor(Screen::Results) = 0;
+            *app.cursor(Screen::Candidates) = 0;
             app.results_scroll.reset();
             app.expanded = None;
             app.expanded_container = None;
@@ -1568,6 +1610,10 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             // An explicit Expand answers to the user, not to a pending download.
             app.pending_download = None;
             expand_work(app, worker, id)
+        }
+        Action::CancelExpand(job) => {
+            worker.cancel(job);
+            return;
         }
         Action::DownloadBest if app.screen == Screen::Results => {
             // The intent was armed in `on_key`; the Expand it starts is consumed
@@ -1764,6 +1810,8 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
             // A new expand counts from nothing; the footer must not carry the
             // previous expansion's counter.
             app.expand_found = None;
+            app.expand_in_background = false;
+            *app.cursor(Screen::Candidates) = 0;
             Some(Work::Expand(group, app.config.download.quality_policy))
         }
     }
@@ -1878,14 +1926,20 @@ impl App {
         self.refresh_activity();
     }
 
+    fn show_candidates(&mut self, index: usize) {
+        self.expanded = Some(index);
+        if !self.expand_in_background {
+            self.focus(Screen::Candidates);
+        }
+    }
+
     /// Applies a partial Expand snapshot: one more source answered.
     ///
     /// A stale or superseded expand paints nothing; its terminal event cleans
     /// up. With a download intent armed (`a` on Results) the intent owns the
     /// outcome: only the footer counter moves, the screen stays put and the
-    /// ranked list is left to the terminal event. Otherwise the partial list
-    /// is shown live: the screen moves to Candidates, the way the terminal
-    /// event would, and every snapshot replaces the provisional list.
+    /// ranked list is left to the terminal event. Switching tabs lets the
+    /// provisional list update in the background without taking focus.
     fn apply_expand_partial(
         &mut self,
         id: JobId,
@@ -1926,9 +1980,10 @@ impl App {
         self.candidates = found;
         // Provisional: the ranking's rejects arrive with the terminal event.
         self.rejected.clear();
-        self.expanded = Some(index);
-        self.selected = self.selected.min(self.candidates.len().saturating_sub(1));
-        self.screen = Screen::Candidates;
+        self.show_candidates(index);
+        let last = self.candidates.len().saturating_sub(1);
+        let selected = self.cursor(Screen::Candidates);
+        *selected = (*selected).min(last);
         self.refresh_activity();
     }
 
@@ -2210,7 +2265,8 @@ impl App {
                         self.log_line("треки", format!("треков: {count}"));
                         // The cursor lands on the first track, so Up/Down walk
                         // the list instead of re-selecting the container.
-                        self.selected = (index + 1).min(self.groups.len().saturating_sub(1));
+                        let first = (index + 1).min(self.groups.len().saturating_sub(1));
+                        *self.cursor(Screen::Results) = first;
                         self.finish_job(id, Terminal::Done);
                     }
                     Err(err) => {
@@ -2244,32 +2300,30 @@ impl App {
                 };
                 match result {
                     Ok(report) => {
-                        let absence = report.absence_reason();
-                        self.candidates = report.candidates;
-                        self.rejected = report.rejected;
-                        self.log_line(
-                            "кандидаты",
-                            format!("кандидатов: {}", self.candidates.len()),
-                        );
+                        let count = report.candidates.len();
+                        self.log_line("кандидаты", format!("кандидатов: {count}"));
                         if intent.is_some() {
-                            if self.candidates.is_empty() {
-                                // Nothing ranked to download; say why instead of
-                                // staging a row that can only fail.
+                            if self.expanded == Some(index) {
+                                self.candidates.clone_from(&report.candidates);
+                                self.rejected.clone_from(&report.rejected);
+                            }
+                            if report.candidates.is_empty() {
+                                let absence = report.absence_reason();
                                 self.log_line("ошибка", format!("кандидатов нет: {absence}"));
                             } else {
-                                // The intent wins over the screen: the download
-                                // starts from the ranked list right away and the
-                                // user stays where they are.
                                 self.pending.push(Action::DownloadRanked {
                                     index,
-                                    candidates: self.candidates.clone(),
+                                    candidates: report.candidates,
                                 });
                             }
                         } else {
-                            self.expanded = Some(index);
-                            self.selected = 0;
-                            self.results_scroll.reset();
-                            self.screen = Screen::Candidates;
+                            self.candidates = report.candidates;
+                            self.rejected = report.rejected;
+                            self.show_candidates(index);
+                            *self.cursor(Screen::Candidates) = 0;
+                            if self.screen == Screen::Candidates {
+                                self.results_scroll.reset();
+                            }
                         }
                         self.finish_job(id, Terminal::Done);
                     }
