@@ -26,12 +26,40 @@ impl Mode {
     }
 }
 
-fn speed(app: &App, row: &DownloadRow, now: Instant) -> Option<u64> {
+pub(super) fn speed(app: &App, row: &DownloadRow, now: Instant) -> Option<u64> {
     let sample = row.transfer_at?;
-    if now.saturating_duration_since(sample) > Duration::from_secs(3) || app.queue_paused {
+    if row.done || app.queue_paused || row.stage != Stage::Running {
         return None;
     }
-    app.downloads[row.index].speed
+    if now.saturating_duration_since(sample) > Duration::from_secs(3) {
+        return None;
+    }
+    app.downloads[row.index].speed.filter(|&rate| rate > 0)
+}
+
+pub(super) fn total_speed(app: &App, now: Instant) -> String {
+    if app.queue_paused {
+        return "общая пауза".into();
+    }
+    let mut active = 0;
+    let mut measured = 0;
+    let mut sum = 0u64;
+    for row in &app.download_rows {
+        if row.done || row.transfer_at.is_none() {
+            continue;
+        }
+        active += 1;
+        if let Some(rate) = speed(app, row, now) {
+            sum = sum.saturating_add(rate);
+            measured += 1;
+        }
+    }
+    match measured {
+        0 if active == 0 => String::new(),
+        0 => "скорость неизвестна".into(),
+        n if n < active => format!("{} (частично)", human_speed(sum)),
+        _ => human_speed(sum),
+    }
 }
 
 pub(super) fn with_queue(frame: &mut Frame, area: Rect, app: &App) -> (Mode, Rect) {
@@ -41,25 +69,7 @@ pub(super) fn with_queue(frame: &mut Frame, area: Rect, app: &App) -> (Mode, Rec
         return (mode, area);
     }
     let now = Instant::now();
-    let mut active = 0;
-    let mut measured = 0;
-    let mut sum = 0u64;
-    for row in &rows {
-        if row.transfer_at.is_some() && !app.queue_paused {
-            active += 1;
-            if let Some(rate) = speed(app, row, now) {
-                sum = sum.saturating_add(rate);
-                measured += 1;
-            }
-        }
-    }
-    let total = match measured {
-        _ if app.queue_paused => "общая пауза".into(),
-        0 if active == 0 => String::new(),
-        0 => "скорость неизвестна".into(),
-        n if n < active => format!("{} (частично)", human_speed(sum)),
-        _ => human_speed(sum),
-    };
+    let total = total_speed(app, now);
     let visible = rows.len().min(3);
     let height = if mode == Mode::Wide {
         visible as u16 + 2
@@ -96,7 +106,7 @@ pub(super) fn with_queue(frame: &mut Frame, area: Rect, app: &App) -> (Mode, Rec
         .map(|row| {
             let item = &app.downloads[row.index];
             let left = format!("{} · {}", item.title, item.source.as_str());
-            let mut right = downloads::progress_label(item);
+            let mut right = downloads::progress_label(item, false);
             if let Some(rate) = speed(app, row, now) {
                 right.push_str(&format!(" · {}", human_speed(rate)));
             }

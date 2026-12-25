@@ -120,7 +120,7 @@ fn narrow_queue_keeps_progress_and_rate_for_each_transfer() {
         ..transfer(1, 2 * MIB)
     }));
     let rows = render_rows(&app, 40, 12);
-    for (percent, speed) in [("25%", "1.0 МиБ/с"), ("75%", "2.0 МиБ/с")] {
+    for (percent, speed) in [("25%", "1.0 МиБ/с · ~3 с"), ("75%", "2.0 МиБ/с · ~1 с")] {
         let line = rows.iter().find(|line| line.contains(percent)).unwrap();
         assert!(line.contains(speed), "{line}");
     }
