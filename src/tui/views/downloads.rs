@@ -72,7 +72,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 _ => item.state.clone(),
             };
             if index == selected {
-                let label = if matches!(item.state.as_str(), "загрузка" | "проверка") {
+                let label = if matches!(item.state.as_str(), "загрузка" | "проверка")
+                {
                     progress_label(item, false)
                 } else {
                     status.clone()
