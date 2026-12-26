@@ -105,7 +105,7 @@ impl Screen {
                 "↑↓ выбор · Space метка · Enter открыть · d скачать · a лучшее · / запрос · ?"
             }
             Screen::Candidates => {
-                "↑↓ выбор · Enter скачать · Esc назад · Tab экраны · ? справка · q выход"
+                "↑↓ сравнить · Enter скачать по порядку · Esc назад · Tab экраны · ? справка"
             }
             #[cfg(target_os = "linux")]
             Screen::Downloads => {
@@ -680,7 +680,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('d') => {
                     if self.expand_job.is_some() {
                         self.pending_download = self.expanded;
-                    } else {
+                    } else if !self.candidates.is_empty() {
                         self.pending.push(Action::DownloadMarked);
                     }
                 }
@@ -1076,7 +1076,7 @@ impl App {
     fn page_step(&self) -> isize {
         match self.results_scroll.viewport {
             0 => 10,
-            viewport if self.screen == Screen::Results => viewport as isize,
+            viewport if self.screen != Screen::Downloads => viewport as isize,
             viewport if viewport > 1 => (viewport - 1) as isize,
             _ => 10,
         }
@@ -1222,7 +1222,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         }
         Screen::Search => views::search::render(frame, body, app),
         Screen::Results => viewport = views::results::render(frame, body, app),
-        Screen::Candidates => views::candidates::render(frame, body, app),
+        Screen::Candidates => viewport = views::candidates::render(frame, body, app),
         Screen::Downloads => views::downloads::render(frame, body, app),
         Screen::Sources => views::sources::render(frame, body, app),
         Screen::Settings => views::settings::render(frame, body, app),
@@ -1247,6 +1247,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
             "Enter и a после поиска · Space метка · d скачать · / запрос · ?"
         }
         (Screen::Results, 0..76) => "↑↓ выбор · Space метка · Enter трек · ?",
+        (Screen::Candidates, 0..76) => "↑↓ сравнить · Enter скачать · Esc назад",
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
         #[cfg(target_os = "linux")]
         (Screen::Downloads, 36..80) => "p пауза · B в фон · ? помощь · q выход",
@@ -2048,6 +2049,12 @@ impl App {
             matched = true;
         }
         if self.expand_job.as_ref().is_some_and(|job| job.0 == id) {
+            if failure.is_some() {
+                self.candidates.clear();
+                self.rejected.clear();
+                self.expanded = None;
+                self.pending_download = None;
+            }
             self.expand_job = None;
             self.expand_found = None;
             matched = true;

@@ -125,3 +125,35 @@ fn compact_table_keeps_two_choices_and_a_rejection_visible() {
         render_rows(&app, width, height);
     }
 }
+
+#[test]
+fn failed_ranking_cannot_turn_a_preview_into_a_download() {
+    let mut app = ranked(&[]);
+    app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+    app.apply_worker_event(WorkerEvent::ExpandPartial {
+        job: 7,
+        source: SourceId::Soulseek,
+        found: vec![mp3(128)],
+        total: 2,
+    });
+    app.apply_worker_event(WorkerEvent::Expand(7, Err("сбой подбора".into())));
+    assert!(app.candidates.is_empty());
+    assert!(!render_text(&app).contains("первый"));
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending.is_empty());
+}
+
+#[test]
+fn page_down_uses_the_number_of_visible_attempts() {
+    let mut app = ranked(&vec![flac(24, 96000); 15]);
+    app.rejected = vec![(mp3(128), "lossless_only".into()); 4];
+    let backend = ratatui::backend::TestBackend::new(40, 12);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| render_live(f, &mut app)).unwrap();
+    app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.selected, 2);
+    let text = render_rows(&app, 40, 12).join("\n");
+    assert!(text.contains("> 3"), "{text}");
+}

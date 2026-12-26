@@ -11,28 +11,36 @@ use crate::model::{Candidate, Quality};
 /// metadata is rounded the same way. One kbps covers both.
 pub const BITRATE_TOLERANCE_KBPS: u32 = 1;
 
-pub fn compare_quality(a: &Candidate, b: &Candidate) -> Ordering {
-    match (a.quality.lossless, b.quality.lossless) {
-        (true, false) => return Ordering::Greater,
-        (false, true) => return Ordering::Less,
-        _ => {}
-    }
-    if a.quality.lossless {
-        cmp_opt_desc(a.quality.bit_depth, b.quality.bit_depth)
-            .then_with(|| cmp_opt_desc(a.quality.sample_rate, b.quality.sample_rate))
-    } else {
-        cmp_opt_desc(a.quality.bitrate_kbps, b.quality.bitrate_kbps)
-            .then_with(|| cmp_opt_desc(a.quality.sample_rate, b.quality.sample_rate))
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Criterion {
+    Lossless,
+    BitDepth,
+    Bitrate,
+    SampleRate,
+    Tie,
 }
 
-fn cmp_opt_desc<T: Ord>(a: Option<T>, b: Option<T>) -> Ordering {
-    match (a, b) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => Ordering::Equal,
+pub fn compare_quality(a: &Candidate, b: &Candidate) -> Ordering {
+    quality_decision(&a.quality, &b.quality).0
+}
+
+pub(crate) fn quality_decision(a: &Quality, b: &Quality) -> (Ordering, Criterion) {
+    if a.lossless != b.lossless {
+        return (a.lossless.cmp(&b.lossless), Criterion::Lossless);
     }
+    // Option orders a known value above an unknown one.
+    let primary = if a.lossless {
+        (a.bit_depth.cmp(&b.bit_depth), Criterion::BitDepth)
+    } else {
+        (a.bitrate_kbps.cmp(&b.bitrate_kbps), Criterion::Bitrate)
+    };
+    if primary.0 != Ordering::Equal {
+        return primary;
+    }
+    if a.sample_rate != b.sample_rate {
+        return (a.sample_rate.cmp(&b.sample_rate), Criterion::SampleRate);
+    }
+    (Ordering::Equal, Criterion::Tie)
 }
 
 /// Whether a measured file falls short of the quality a source claimed.
