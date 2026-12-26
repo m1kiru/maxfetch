@@ -10,6 +10,7 @@ mod background;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use background::{OWNER_ARG, run_owner};
+mod journal;
 mod queue_ui;
 mod selection;
 mod views;
@@ -119,7 +120,9 @@ impl Screen {
             Screen::Settings => {
                 "↑↓ выбор · Space источник · p качество · e путь · Tab сохранить · q выход"
             }
-            Screen::Log => "↑↓ просмотр · PgUp/PgDn страница · Tab экраны · q выход",
+            Screen::Log => {
+                "f категория · / фильтр · Esc сброс · ↑↓ PgUp/PgDn · Tab экраны · q выход"
+            }
         }
     }
 
@@ -319,6 +322,7 @@ pub struct App {
     pub pending_download: Option<usize>,
     pub downloads: Vec<DownloadItem>,
     pub log: Vec<LogEntry>,
+    journal: journal::JournalFilter,
     pub config: Config,
     pub status: Vec<SourceStatus>,
     pub results_scroll: ScrollState,
@@ -382,6 +386,7 @@ impl App {
             pending_download: None,
             downloads: Vec::new(),
             log: Vec::new(),
+            journal: journal::JournalFilter::default(),
             config,
             status: Vec::new(),
             results_scroll: ScrollState::new(),
@@ -528,7 +533,10 @@ impl App {
             self.help = false;
             return Ok(());
         }
-        if self.help && self.screen == Screen::Downloads && key.code != KeyCode::Char('q') {
+        if self.help
+            && matches!(self.screen, Screen::Downloads | Screen::Log)
+            && key.code != KeyCode::Char('q')
+        {
             return Ok(());
         }
 
@@ -549,6 +557,10 @@ impl App {
             _ => {}
         }
 
+        if self.screen == Screen::Log && self.editing {
+            self.edit_journal(key.code);
+            return Ok(());
+        }
         if self.editing || (self.screen == Screen::Search && !self.search_command_mode) {
             match key.code {
                 KeyCode::Char('/') if !self.editing => self.editing = true,
@@ -775,11 +787,7 @@ impl App {
                 KeyCode::Char(' ') => self.toggle_source(),
                 _ => {}
             },
-            Screen::Log => match key.code {
-                KeyCode::Up => self.move_selection(self.log.len(), -1),
-                KeyCode::Down => self.move_selection(self.log.len(), 1),
-                _ => {}
-            },
+            Screen::Log => self.journal_key(key.code),
         }
 
         Ok(())
@@ -825,18 +833,6 @@ impl App {
         // The gauge and the scrollbar follow the highlight rather than their own
         // offset, so both stay on the row the user is looking at.
         self.downloads_scroll.offset = next;
-    }
-
-    /// Records a journal line; the newest entry stays first.
-    pub(crate) fn log_line(&mut self, level: &str, message: impl Into<String>) {
-        self.log.insert(
-            0,
-            LogEntry {
-                level: level.to_string(),
-                message: message.into(),
-            },
-        );
-        self.log.truncate(LOG_LIMIT);
     }
 
     fn cursor(&mut self, screen: Screen) -> &mut usize {
@@ -1226,7 +1222,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         Screen::Downloads => views::downloads::render(frame, body, app),
         Screen::Sources => views::sources::render(frame, body, app),
         Screen::Settings => views::settings::render(frame, body, app),
-        Screen::Log => views::log::render(frame, body, app),
+        Screen::Log => viewport = views::log::render(frame, body, app),
     }
 
     let width = usize::from(footer_area.width);
@@ -1248,6 +1244,8 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         }
         (Screen::Results, 0..76) => "↑↓ выбор · Space метка · Enter трек · ?",
         (Screen::Candidates, 0..76) => "↑↓ сравнить · Enter скачать · Esc назад",
+        (Screen::Log, _) if app.editing => "Enter применить · Esc отменить",
+        (Screen::Log, 0..74) => "f категория · / фильтр · Esc сброс",
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
         #[cfg(target_os = "linux")]
         (Screen::Downloads, 36..80) => "p пауза · B в фон · ? помощь · q выход",
@@ -1278,6 +1276,11 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         background::Detach::Checking(_) => "Проверяю очередь перед выходом в фон".into(),
         background::Detach::Refused(reason) => reason.into(),
         background::Detach::Attached => status,
+    };
+    let status = if app.screen == Screen::Log {
+        app.journal_status()
+    } else {
+        status
     };
     let footer = vec![
         Line::styled(hint, views::hint_style()),
@@ -1339,6 +1342,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("a — скачать лучшее, c — проверить источники"),
         Line::from("e — правка пути библиотеки, s — настройки"),
         Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
+        Line::from("Журнал: f категория, / фильтр, Esc сброс"),
         Line::from("Загрузки: p пауза/пуск, P вся очередь"),
         Line::from("! первым в очереди, x отмена, r повтор"),
         #[cfg(target_os = "linux")]
@@ -2220,7 +2224,12 @@ impl App {
             item.detail.as_deref().unwrap_or("")
         );
         self.note = message.clone();
-        self.log_line("загрузка", message);
+        let level = if item.state == "готово" {
+            "загрузка"
+        } else {
+            "сбой загрузки"
+        };
+        self.log_line(level, message);
         self.refresh_activity();
     }
 

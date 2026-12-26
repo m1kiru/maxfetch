@@ -4,33 +4,41 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState};
 
 use crate::tui::App;
-use crate::tui::views::hint_style;
+use crate::tui::views::{hint_style, render_scrollbar, truncate};
 
-/// Draws `app.log` with the newest line on top.
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::bordered().title(format!("Журнал ({})", app.log.len()));
+pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
+    let entries: Vec<_> = app.journal_entries().collect();
+    let count = entries.len();
+    let total = app.log.len();
+    let category = app.journal.label();
+    let title = format!("Журнал · {category} ({count}/{total})");
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    if app.log.is_empty() {
-        let empty = Paragraph::new(Line::styled(
-            "записей нет: журнал появится после поиска или скачивания",
-            hint_style(),
-        ));
-        frame.render_widget(empty, inner);
-        return;
+    let height = usize::from(inner.height);
+    if count == 0 {
+        let message = if total == 0 {
+            "Записей пока нет"
+        } else {
+            "Нет совпадений · Esc сбросить фильтры"
+        };
+        frame.render_widget(Line::styled(message, hint_style()), inner);
+        return height;
     }
 
-    let items: Vec<ListItem> = app
-        .log
-        .iter()
-        .map(|entry| ListItem::new(Line::from(format!("{} {}", entry.level, entry.message))))
-        .collect();
+    let selected = app.selected.min(count - 1);
+    let width = usize::from(inner.width).saturating_sub(usize::from(count > height));
+    let items = entries.into_iter().enumerate().map(|(index, entry)| {
+        let marker = if index == selected { ">" } else { " " };
+        let label = format!("{marker} {} {}", entry.level, entry.message);
+        ListItem::new(Line::from(truncate(&label, width)))
+    });
     let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    let mut state =
-        ListState::default().with_selected(Some(app.selected.min(app.log.len().saturating_sub(1))));
+    let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, inner, &mut state);
+    render_scrollbar(frame, inner, count, state.offset() as u16, 1);
+    height
 }

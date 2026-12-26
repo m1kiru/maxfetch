@@ -108,3 +108,42 @@ fn journal_pages_skip_hidden_entries_and_keep_the_reading_position() {
     assert_eq!(app.selected, 0);
     assert!(render_text(&app).contains("> ошибка самая новая"));
 }
+
+#[test]
+fn hidden_events_can_evict_the_last_filtered_entry() {
+    let mut app = journal();
+    app.log_line("ошибка", "первая");
+    app.log_line("ошибка", "вторая");
+    for _ in 2..LOG_LIMIT {
+        app.log_line("поиск", "скрыто");
+    }
+    type_text(&mut app, "f");
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.selected, 1);
+    app.log_line("поиск", "третья");
+    assert_eq!(app.selected, 0);
+    app.log_line("поиск", "четвёртая");
+    assert_eq!(app.log.len(), LOG_LIMIT);
+    assert!(render_text(&app).contains("Нет совпадений"));
+    app.log_line("ошибка", "новая");
+    assert!(render_text(&app).contains("> ошибка новая"));
+}
+
+#[test]
+fn typing_in_the_journal_defers_a_lossy_prompt() {
+    let mut app = journal();
+    stage_row(&mut app, 7, &group("song"));
+    type_text(&mut app, "/loss");
+    let prompt = worker::LossyPrompt {
+        track: "song".into(),
+        reason: "нет lossless".into(),
+        offer: "mp3".into(),
+        row: 0,
+        generation: 1,
+    };
+    app.apply_worker_event(WorkerEvent::ConfirmLossy(7, prompt));
+    type_text(&mut app, "y");
+    assert!(app.deferred.contains_key(&0));
+    assert!(app.pending.is_empty());
+    assert!(render_text(&app).contains("Фильтр: lossy"));
+}
