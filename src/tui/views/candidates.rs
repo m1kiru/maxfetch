@@ -31,20 +31,12 @@ fn difference<T: std::fmt::Display>(
 fn comparison(first: &Quality, other: &Quality, rank: usize) -> String {
     let reason = match quality_decision(first, other).1 {
         Criterion::Lossless => "lossless перед lossy".into(),
-        Criterion::BitDepth => difference(
-            first.bit_depth,
-            other.bit_depth,
-            "бит",
-            "разрядность",
-            rank,
-        ),
-        Criterion::SampleRate => difference(
-            first.sample_rate,
-            other.sample_rate,
-            "Гц",
-            "частота",
-            rank,
-        ),
+        Criterion::BitDepth => {
+            difference(first.bit_depth, other.bit_depth, "бит", "разрядность", rank)
+        }
+        Criterion::SampleRate => {
+            difference(first.sample_rate, other.sample_rate, "Гц", "частота", rank)
+        }
         Criterion::Bitrate => difference(
             first.bitrate_kbps,
             other.bitrate_kbps,
@@ -158,7 +150,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
         }
         let mut badges = Vec::new();
         if ranked && wide {
-            badges.push(if index == 0 { "первый" } else { "резерв" });
+            badges.push(if index == 0 {
+                "первый"
+            } else {
+                "резерв"
+            });
         }
         if let Some(badge) = app.candidate_badge(candidate, None) {
             badges.push(badge);
