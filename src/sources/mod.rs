@@ -210,6 +210,14 @@ pub trait Source: Send + Sync {
     /// Resolves an explicit request into the releases it refers to.
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>>;
 
+    /// Can look up a recording by metadata when this source has no ID in the group.
+    fn supports_cross_source_lookup(&self) -> bool {
+        matches!(
+            self.id(),
+            SourceId::Soulseek | SourceId::Telegram | SourceId::Torrent
+        )
+    }
+
     /// Lists the downloadable candidates for `release`.
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>>;
 

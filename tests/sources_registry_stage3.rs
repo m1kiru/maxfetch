@@ -103,3 +103,15 @@ fn metadata_only_sources_never_advertise_audio_files() {
         assert_eq!(caps.audio, !catalog, "{:?}", source.id());
     }
 }
+
+#[test]
+fn only_metadata_lookup_sources_accept_another_catalogues_record() {
+    let sources = registry(&Config::default(), &Credentials::default());
+    let ids: Vec<_> = sources
+        .iter()
+        .filter(|source| source.supports_cross_source_lookup())
+        .map(|source| source.id())
+        .collect();
+    let expected = [SourceId::Soulseek, SourceId::Torrent, SourceId::Telegram];
+    assert_eq!(ids, expected);
+}

@@ -26,6 +26,10 @@ impl Source for Catalog {
         unreachable!()
     }
 
+    fn supports_cross_source_lookup(&self) -> bool {
+        true
+    }
+
     async fn candidates(&self, release: &Release) -> Result<Vec<Candidate>> {
         let mut file = self.0.clone();
         file.release.title.clone_from(&release.title);

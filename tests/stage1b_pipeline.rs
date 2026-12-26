@@ -145,6 +145,14 @@ async fn merged_releases_use_the_local_catalogue_id_or_skip_the_source() {
     let mut cfg = Config::default();
     cfg.sources.enabled = vec!["soundcloud".into()];
     let source = SoundCloudSource::with_api_base(&server.base_url(), dir.path(), "yt-dlp");
+    let foreign = Query {
+        items: vec![QueryItem::Track {
+            source: SourceId::Spotify,
+            id: "foreign-42".into(),
+        }],
+        ..Query::default()
+    };
+    assert!(source.resolve(&foreign).await.unwrap().is_empty());
     let pipeline = Pipeline::new(cfg, Db::open_in_memory().unwrap(), vec![Box::new(source)]);
     let local = soundcloud_track();
     let mut primary = local.clone();

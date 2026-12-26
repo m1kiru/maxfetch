@@ -1125,10 +1125,15 @@ impl SoundCloudSource {
         let mut releases = Vec::new();
         for item in &q.items {
             match item {
-                QueryItem::Track { id, .. } => releases.push(self.fetch_track(id).await?),
-                QueryItem::Album { id, .. } | QueryItem::Playlist { id, .. } => {
+                QueryItem::Track { source, id } if *source == self.id() => {
+                    releases.push(self.fetch_track(id).await?);
+                }
+                QueryItem::Album { source, id } | QueryItem::Playlist { source, id }
+                    if *source == self.id() =>
+                {
                     releases.extend(self.fetch_ytdlp_ids(id).await?);
                 }
+                _ => {}
             }
         }
         if let Some(url) = &q.url {

@@ -152,6 +152,21 @@ pub(crate) fn transient(error: &anyhow::Error) -> bool {
         })
 }
 
+fn candidate_release<'a>(source: &dyn Source, group: &'a ReleaseGroup) -> Option<&'a Release> {
+    let caps = source.capabilities();
+    if !caps.audio || caps.metadata_only {
+        return None;
+    }
+    let id = source.id();
+    let local = std::iter::once(&group.primary)
+        .chain(&group.members)
+        .find(|release| release.source == id && !release.source_item_id.is_empty());
+    if local.is_none() && source.supports_cross_source_lookup() {
+        return Some(&group.primary);
+    }
+    local
+}
+
 const LOSSLESS_FILTER_REASON: &str = "lossless_only: загрузка lossy запрещена";
 
 async fn source_request<T>(
@@ -363,10 +378,9 @@ impl Pipeline {
 
     /// Collects candidates for `group` from every runnable source and ranks them.
     ///
-    /// The group's primary release is the one handed to the sources. A source
-    /// switched off in the config is not queried; one without credentials is
-    /// skipped with the Russian reason from [`skip_reason`]. A source that fails
-    /// is reported and skipped.
+    /// Each catalogue receives its own record. Only sources that can search by
+    /// metadata receive another catalogue's record. Disabled or unauthorised
+    /// sources are skipped. A failing source is reported and skipped.
     ///
     /// The failures are printed to stderr: no tracing subscriber is installed
     /// by this binary, so a `tracing::warn!` here would be invisible to the
@@ -392,12 +406,9 @@ impl Pipeline {
     /// Same collection as [`Self::candidates_reporting`], reporting each
     /// source as soon as it answers.
     ///
-    /// Mirrors [`Self::search_observed`]: every runnable source is asked in
-    /// parallel, and after one completes the observer receives the candidates
-    /// accumulated so far, so a caller can render while slower sources are
-    /// still working. A failing source does not fail the collection: it is
-    /// handed to the observer and skipped. The group's primary release is the
-    /// one handed to the sources — nothing beyond it is queried.
+    /// Eligible sources run in parallel. After each answer the observer receives
+    /// the accumulated candidates. An error is reported without stopping the
+    /// remaining sources.
     ///
     /// The returned report is identical to
     /// [`Self::candidates_reporting`]: candidates are assembled in source
@@ -408,20 +419,23 @@ impl Pipeline {
         group: &ReleaseGroup,
         observer: &dyn CandidateObserver,
     ) -> CandidateReport {
-        let sources = self.runnable_sources();
-        let primary = &group.primary;
-        let total = sources.len();
-        let mut pending: FuturesUnordered<_> = sources
-            .iter()
+        let mut pending: FuturesUnordered<_> = self
+            .runnable_sources()
+            .into_iter()
             .enumerate()
-            .map(|(position, source)| async move {
+            .filter_map(|(position, source)| {
+                let release = candidate_release(source, group)?;
+                Some((position, source, release))
+            })
+            .map(|(position, source, release)| async move {
                 let id = source.id();
-                let request = source.candidates(primary);
+                let request = source.candidates(release);
                 let result = source_request(self.config.download.timeout_sec, request).await;
                 (position, id, result)
             })
             .collect();
 
+        let total = pending.len();
         let mut accumulated: Vec<Candidate> = Vec::new();
         let mut answered: Vec<(usize, SourceId, anyhow::Result<Vec<Candidate>>)> = Vec::new();
         while let Some((position, id, outcome)) = pending.next().await {

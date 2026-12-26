@@ -90,8 +90,8 @@ fn locator(source: SourceId) -> Locator {
 fn group(source: SourceId) -> ReleaseGroup {
     ReleaseGroup {
         primary: rel(source),
-        members: Vec::new(),
-        sources: vec![source],
+        members: vec![rel(SourceId::Soulseek), rel(SourceId::Qobuz)],
+        sources: vec![SourceId::Qobuz, SourceId::Soulseek],
         kind: GroupKind::Release,
     }
 }
