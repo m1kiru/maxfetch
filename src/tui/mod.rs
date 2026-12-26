@@ -2412,6 +2412,7 @@ mod tests {
     mod adaptive;
     mod candidates;
     mod downloads;
+    mod journal;
     mod queue;
     mod streaming;
 
