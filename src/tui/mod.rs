@@ -2403,6 +2403,7 @@ mod tests {
     use crate::sources::{AuthState, Capabilities, SearchObserver, Source};
 
     mod adaptive;
+    mod candidates;
     mod downloads;
     mod queue;
     mod streaming;
