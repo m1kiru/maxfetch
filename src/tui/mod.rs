@@ -2423,6 +2423,7 @@ mod tests {
     mod downloads;
     mod journal;
     mod queue;
+    mod source_controls;
     mod streaming;
 
     /// The first candidate of the group fails, the second is accepted, so
