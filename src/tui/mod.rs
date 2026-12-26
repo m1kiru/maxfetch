@@ -540,7 +540,10 @@ impl App {
             return Ok(());
         }
         if self.help
-            && matches!(self.screen, Screen::Downloads | Screen::Log | Screen::Sources)
+            && matches!(
+                self.screen,
+                Screen::Downloads | Screen::Log | Screen::Sources
+            )
             && key.code != KeyCode::Char('q')
         {
             return Ok(());
