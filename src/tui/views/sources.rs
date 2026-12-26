@@ -1,93 +1,88 @@
-//! Sources screen: what the registry reports, one row per source.
+//! Registry diagnostics are local, not a connectivity probe.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::sources::{AuthState, SourceStatus};
 use crate::tui::App;
-use crate::tui::views::{hint_style, render_scrollbar};
+use crate::tui::views::{hint_style, render_scrollbar, search, truncate};
 
-/// Draws `app.status`; the screen itself loads nothing.
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let block =
-        Block::bordered().title(format!("Источники ({}) · c — проверить", app.status.len()));
+pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
+    let enabled = search::enabled(app);
+    let total = app.status.len();
+    let on = if total == 0 { 0 } else { enabled.len() };
+    let title = format!("Источники · включено {on}/{total}");
+    let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    if app.status.is_empty() {
-        let empty = Paragraph::new(Line::styled(
-            "источников нет: нажмите c, чтобы проверить подключение",
-            hint_style(),
-        ));
-        frame.render_widget(empty, inner);
-        return;
+    if total == 0 {
+        let message = "Нет данных · c обновить статус";
+        frame.render_widget(Line::styled(message, hint_style()), inner);
+        return 0;
     }
 
-    let rows = app.source_rows();
-    let items: Vec<ListItem> = app
-        .status
-        .iter()
-        .zip(rows)
-        .enumerate()
-        .map(|(index, (status, row))| item(status, row, index == app.sources_selected))
-        .collect();
-    // No explicit offset: `List` derives the first visible row from `selected`,
-    // so the highlight keeps the lower sources reachable on a short terminal.
-    let mut state = ListState::default().with_selected(Some(
-        app.sources_selected.min(app.status.len().saturating_sub(1)),
-    ));
-    frame.render_stateful_widget(List::new(items), inner, &mut state);
-    render_scrollbar(frame, inner, app.status.len(), state.offset() as u16, 2);
+    let selected = app.sources_selected.min(total - 1);
+    let current = &app.status[selected];
+    let detail_height = match inner.height {
+        0..=4 => 0,
+        5..=8 => inner.height - 4,
+        _ => 3,
+    };
+    let [list, details] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(inner);
+    let viewport = usize::from(list.height / 2).max(1);
+    let width = usize::from(list.width).saturating_sub(usize::from(total > viewport));
+    let items = app.status.iter().enumerate().map(|(i, status)| {
+        let cursor = if i == selected { "›" } else { " " };
+        let mark = if enabled.contains(&status.id) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let auth = match status.auth {
+            AuthState::Ok => "вход выполнен",
+            AuthState::NotNeeded => "вход не нужен",
+            AuthState::Missing => "нет авторизации",
+            AuthState::Expired => "войдите снова",
+        };
+        let name = status.id.as_str();
+        let title = format!("{cursor} {mark} {name} · {auth}");
+        let mut headline = Line::from(truncate(&title, width));
+        if i == selected {
+            headline = headline.style(Style::new().add_modifier(Modifier::REVERSED));
+        }
+        let caps = format!("    {}", capabilities(status));
+        ListItem::new(vec![
+            headline,
+            Line::styled(truncate(&caps, width), hint_style()),
+        ])
+    });
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(List::new(items), list, &mut state);
+    render_scrollbar(frame, list, total, state.offset() as u16, 2);
+
+    let description = current.detail.as_deref().unwrap_or(match current.auth {
+        AuthState::Missing => "Проверьте настройки входа в credentials.toml",
+        AuthState::Expired => "Обновите данные для входа",
+        _ => "Локальный статус · сеть не проверялась",
+    });
+    let detail = Paragraph::new(description).wrap(Wrap { trim: true });
+    frame.render_widget(detail, details);
+    viewport
 }
 
-fn item(status: &SourceStatus, headline: String, selected: bool) -> ListItem<'static> {
-    // The selected row carries a marker and not only a colour: the row of a
-    // source without credentials already uses the reversed style for itself.
-    let headline = if selected {
-        format!("› {headline}")
+fn capabilities(status: &SourceStatus) -> &'static str {
+    let caps = &status.capabilities;
+    if caps.metadata_only {
+        "только метаданные"
+    } else if caps.audio && caps.lossless {
+        "аудио · lossless"
+    } else if caps.audio {
+        "аудио"
     } else {
-        headline
-    };
-    let headline = if emphasises_auth(status) {
-        Line::styled(headline, Style::new().add_modifier(Modifier::REVERSED))
-    } else {
-        Line::from(headline)
-    };
-    let capabilities = capabilities_label(status);
-    let detail = match (status.detail.as_deref(), capabilities.is_empty()) {
-        (Some(detail), false) => format!("{detail} · {capabilities}"),
-        (Some(detail), true) => detail.to_string(),
-        (None, false) => capabilities,
-        (None, true) => "подробностей нет".to_string(),
-    };
-    ListItem::new(vec![
-        headline,
-        Line::styled(format!("    {detail}"), hint_style()),
-    ])
-}
-
-/// Missing credentials of a source that cannot work without them deserve the
-/// loudest row on the screen.
-fn emphasises_auth(status: &SourceStatus) -> bool {
-    status.auth == AuthState::Missing && status.capabilities.needs_auth
-}
-
-fn capabilities_label(status: &SourceStatus) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if status.capabilities.audio {
-        parts.push("аудио");
+        "нет аудио"
     }
-    if status.capabilities.metadata_only {
-        parts.push("только метаданные");
-    }
-    if status.capabilities.lossless {
-        parts.push("lossless");
-    }
-    if status.capabilities.needs_auth {
-        parts.push("нужна авторизация");
-    }
-    parts.join(", ")
 }

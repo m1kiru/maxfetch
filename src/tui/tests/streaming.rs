@@ -119,6 +119,7 @@ async fn streaming_replaces_only_its_own_results() {
 async fn only_runnable_sources_finish_once_and_old_reports_are_ignored() {
     let mut worker = worker::start_with(|| Ok(catalogs())).unwrap();
     let mut app = App::new(Config::default());
+    app.config.sources.enabled.clear();
     app.query = "song".into();
     apply_action(&mut app, &worker, Action::Search);
     let id = app.search_job.unwrap();

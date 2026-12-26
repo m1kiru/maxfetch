@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Result, anyhow};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::config::{self, Config, Credentials, QualityPolicy};
+use crate::config::{self, Config, Credentials, QualityPolicy, SourcesConfig};
 use crate::db::Db;
 use crate::fetch::ProgressSink;
 use crate::matching::ReleaseGroup;
@@ -31,6 +31,7 @@ pub(super) struct DownloadRequest {
     pub queue_id: Option<i64>,
     pub restored: bool,
     pub policy: QualityPolicy,
+    pub sources: SourcesConfig,
     pub row: u64,
     pub title: String,
     pub source: SourceId,
@@ -49,10 +50,10 @@ pub(super) struct LossyPrompt {
 
 #[derive(Debug)]
 pub(super) enum Work {
-    Search(Query),
-    Expand(ReleaseGroup, QualityPolicy),
+    Search(Query, SourcesConfig),
+    Expand(ReleaseGroup, QualityPolicy, SourcesConfig),
     /// Resolves the track list of an album or playlist container.
-    ExpandContainer(ReleaseGroup),
+    ExpandContainer(ReleaseGroup, SourcesConfig),
     Downloads(Vec<DownloadRequest>, PathBuf),
     CheckSources,
 }
@@ -595,7 +596,8 @@ impl CandidateObserver for ExpandStream {
 
 async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Sender<WorkerEvent>) {
     let event = match work {
-        Work::Search(query) => {
+        Work::Search(query, sources) => {
+            pipeline.set_sources(sources);
             let observer = SearchStream::new(id, tx.clone());
             let result = pipeline
                 .search_observed(&query, &observer)
@@ -603,7 +605,8 @@ async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Send
                 .map_err(|_| "Не удалось сохранить результаты поиска".to_owned());
             observer.finish(result)
         }
-        Work::Expand(group, policy) => {
+        Work::Expand(group, policy, sources) => {
+            pipeline.set_sources(sources);
             pipeline.set_quality_policy(policy);
             // The sources answer one by one; each answer is offered as a
             // partial (same try_send pattern as the search snapshots), so the
@@ -621,7 +624,8 @@ async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Send
             };
             WorkerEvent::Expand(id, outcome)
         }
-        Work::ExpandContainer(group) => {
+        Work::ExpandContainer(group, sources) => {
+            pipeline.set_sources(sources);
             // One source answers with the whole list: there is no per-source
             // streaming to mirror the candidate partials, and the terminal
             // event carries either the tracks or the reason there are none.

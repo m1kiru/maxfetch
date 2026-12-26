@@ -52,7 +52,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let items: Vec<ListItem> = names
         .iter()
         .map(|name| {
-            let mark = if app.config.sources.enabled.iter().any(|e| e == name) {
+            let enabled = &app.config.sources.enabled;
+            let mark = if enabled.is_empty() || enabled.contains(name) {
                 "[x]"
             } else {
                 "[ ]"

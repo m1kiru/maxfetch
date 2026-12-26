@@ -23,7 +23,7 @@ use anyhow::Context;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 
-use crate::config::{Config, QualityPolicy};
+use crate::config::{Config, QualityPolicy, SourcesConfig};
 use crate::db::Db;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
@@ -189,6 +189,10 @@ impl Pipeline {
     /// The library database, for callers that record or read tracks.
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    pub(crate) fn set_sources(&mut self, sources: SourcesConfig) {
+        self.config.sources = sources;
     }
 
     pub(crate) fn set_quality_policy(&mut self, policy: QualityPolicy) {

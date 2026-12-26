@@ -121,3 +121,44 @@ async fn disabled_source_is_not_queried_by_expand_or_new_queue_rows() {
     assert_eq!(app.downloads.len(), 1);
     assert_eq!(*calls.lock().unwrap(), 0);
 }
+
+#[test]
+fn a_switch_discards_obsolete_candidates_but_keeps_confirmed_work() {
+    for confirmed in [false, true] {
+        let mut app = sources();
+        app.groups.push(group("track"));
+        app.expand_job = Some((7, app.results_generation, 0, app.groups[0].clone()));
+        app.expanded = Some(0);
+        app.candidates = vec![candidate(&release("track"), "a.flac", 16, 44100)];
+        let report = CandidateReport {
+            candidates: app.candidates.clone(),
+            ..CandidateReport::default()
+        };
+        app.pending_download = confirmed.then_some(0);
+        key(&mut app, KeyCode::Char(' '));
+        app.apply_worker_event(WorkerEvent::Expand(7, Ok(report)));
+        assert!(app.expanded.is_none() && app.candidates.is_empty());
+        if confirmed {
+            assert!(matches!(app.pending[..], [Action::DownloadRanked { .. }]));
+        } else {
+            assert_eq!(app.pending, [Action::CancelExpand(7)]);
+        }
+    }
+}
+
+#[test]
+fn source_pages_use_only_visible_rows_and_help_blocks_toggles() {
+    let mut app = sources();
+    let backend = ratatui::backend::TestBackend::new(40, 12);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| render_live(f, &mut app)).unwrap();
+    key(&mut app, KeyCode::PageDown);
+    assert_eq!(app.sources_selected, 2);
+    key(&mut app, KeyCode::Char('?'));
+    key(&mut app, KeyCode::Char(' '));
+    assert!(!app.dirty);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::End);
+    let text = render_rows(&app, 40, 12).join("\n");
+    assert!(text.contains("› [x] deezer"), "{text}");
+}

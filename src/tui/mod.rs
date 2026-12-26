@@ -116,7 +116,9 @@ impl Screen {
             Screen::Downloads => {
                 "↑↓ трек · p пауза · P все · ! первым · x отмена · r повтор · ? помощь · q выход"
             }
-            Screen::Sources => "↑↓ выбор · c проверить · Tab экраны · ? справка · q выход",
+            Screen::Sources => {
+                "↑↓ выбор · Space вкл/выкл · c обновить статус · Tab сохранить · ? справка"
+            }
             Screen::Settings => {
                 "↑↓ выбор · Space источник · p качество · e путь · Tab сохранить · q выход"
             }
@@ -439,6 +441,10 @@ impl App {
 
     /// Replaces the status list, keeping the caller's order.
     pub fn set_statuses(&mut self, statuses: Vec<SourceStatus>) {
+        let selected = self.status.get(self.sources_selected).map(|s| s.id);
+        self.sources_selected = selected
+            .and_then(|id| statuses.iter().position(|s| s.id == id))
+            .unwrap_or_else(|| self.sources_selected.min(statuses.len().saturating_sub(1)));
         self.status = statuses;
     }
 
@@ -534,7 +540,7 @@ impl App {
             return Ok(());
         }
         if self.help
-            && matches!(self.screen, Screen::Downloads | Screen::Log)
+            && matches!(self.screen, Screen::Downloads | Screen::Log | Screen::Sources)
             && key.code != KeyCode::Char('q')
         {
             return Ok(());
@@ -742,14 +748,19 @@ impl App {
                 _ => {}
             },
             Screen::Sources => match key.code {
+                KeyCode::Char(' ') => {
+                    if let Some(status) = self.status.get(self.sources_selected) {
+                        self.toggle_source(status.id.as_str().to_owned());
+                    }
+                }
                 KeyCode::Up => self.scroll_sources(-1),
                 KeyCode::Down => self.scroll_sources(1),
                 KeyCode::PageUp => {
-                    let step = self.source_page_step();
+                    let step = self.page_step();
                     self.scroll_sources(-step);
                 }
                 KeyCode::PageDown => {
-                    let step = self.source_page_step();
+                    let step = self.page_step();
                     self.scroll_sources(step);
                 }
                 KeyCode::Home => {
@@ -784,7 +795,12 @@ impl App {
                     self.rejected.clear();
                     self.dirty = true;
                 }
-                KeyCode::Char(' ') => self.toggle_source(),
+                KeyCode::Char(' ') => {
+                    let names = source_names(&self.config);
+                    if let Some(name) = names.get(self.selected) {
+                        self.toggle_source(name.clone());
+                    }
+                }
                 _ => {}
             },
             Screen::Log => self.journal_key(key.code),
@@ -852,7 +868,10 @@ impl App {
 
     /// Changes the screen and starts both panels from the top.
     fn switch_screen(&mut self, screen: Screen) {
-        if self.screen == Screen::Settings && screen != Screen::Settings && self.dirty {
+        if self.dirty
+            && self.screen != screen
+            && matches!(self.screen, Screen::Settings | Screen::Sources)
+        {
             self.pending.push(Action::SaveConfig);
         }
         self.editing = false;
@@ -1097,35 +1116,41 @@ impl App {
         self.sources_selected = next.min(len - 1);
     }
 
-    /// Sources per `PageUp`/`PageDown`: a source row takes two lines.
-    ///
-    /// The viewport is the height the event loop measured for the body.
-    fn source_page_step(&self) -> isize {
-        match self.results_scroll.viewport {
-            viewport if viewport > 2 => (viewport / 2) as isize,
-            _ => 5,
-        }
-    }
-
     /// Moves the Settings selection over the source toggles.
     fn move_settings_selection(&mut self, delta: isize) {
         let len = source_names(&self.config).len();
         self.move_selection(len, delta);
     }
 
-    /// `Space` on the Settings screen: flip one source in `config.sources.enabled`.
-    fn toggle_source(&mut self) {
-        let names = source_names(&self.config);
-        let Some(name) = names.get(self.selected).cloned() else {
-            return;
+    fn toggle_source(&mut self, name: String) {
+        let mut enabled = if self.config.sources.enabled.is_empty() {
+            source_names(&self.config)
+        } else {
+            self.config.sources.enabled.clone()
         };
-        match self.config.sources.enabled.iter().position(|n| *n == name) {
-            Some(index) => {
-                self.config.sources.enabled.remove(index);
+        if enabled.contains(&name) {
+            enabled.retain(|entry| *entry != name);
+            if !enabled.iter().any(|id| SourceId::from_str(id).is_some()) {
+                self.note = "Нельзя отключить последний источник".into();
+                self.refresh_activity();
+                return;
             }
-            None => self.config.sources.enabled.push(name),
+        } else {
+            enabled.push(name);
         }
+        self.config.sources.enabled = enabled;
         self.dirty = true;
+        self.note = "Источники изменены · Tab сохранить".into();
+        if self.pending_download.is_none()
+            && let Some((job, ..)) = self.expand_job.take()
+        {
+            self.pending.push(Action::CancelExpand(job));
+            self.expand_found = None;
+        }
+        self.expanded = None;
+        self.candidates.clear();
+        self.rejected.clear();
+        self.refresh_activity();
     }
 }
 
@@ -1220,7 +1245,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         Screen::Results => viewport = views::results::render(frame, body, app),
         Screen::Candidates => viewport = views::candidates::render(frame, body, app),
         Screen::Downloads => views::downloads::render(frame, body, app),
-        Screen::Sources => views::sources::render(frame, body, app),
+        Screen::Sources => viewport = views::sources::render(frame, body, app),
         Screen::Settings => views::settings::render(frame, body, app),
         Screen::Log => viewport = views::log::render(frame, body, app),
     }
@@ -1244,6 +1269,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         }
         (Screen::Results, 0..76) => "↑↓ выбор · Space метка · Enter трек · ?",
         (Screen::Candidates, 0..76) => "↑↓ сравнить · Enter скачать · Esc назад",
+        (Screen::Sources, 0..74) => "Space вкл · c статус · Tab сохранить",
         (Screen::Log, _) if app.editing => "Enter применить · Esc отменить",
         (Screen::Log, 0..74) => "f категория · / фильтр · Esc сброс",
         (Screen::Downloads, 0..36) => "p пауза · ? помощь",
@@ -1342,6 +1368,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("a — скачать лучшее, c — проверить источники"),
         Line::from("e — правка пути библиотеки, s — настройки"),
         Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
+        Line::from("Источники: Space вкл/выкл, c статус"),
         Line::from("Журнал: f категория, / фильтр, Esc сброс"),
         Line::from("Загрузки: p пауза/пуск, P вся очередь"),
         Line::from("! первым в очереди, x отмена, r повтор"),
@@ -1437,6 +1464,7 @@ fn restore_queue(app: &mut App, worker: &WorkerHandle, jobs: Vec<crate::queue::J
                 queue_id: Some(saved.id),
                 restored: true,
                 policy: saved.policy,
+                sources: app.config.sources.clone(),
                 row,
                 title,
                 source,
@@ -1604,12 +1632,11 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             // with the search results as `GroupKind::Album`/`Playlist` groups
             // (see `SpotifySource::search_groups`), and their tracks are
             // resolved on Enter, never here.
-            Some(Work::Search(Query {
+            let query = Query {
                 text: Some(app.query.clone()),
-                url: None,
-                items: Vec::new(),
-                isrc: None,
-            }))
+                ..Query::default()
+            };
+            Some(Work::Search(query, app.config.sources.clone()))
         }
         Action::Expand => {
             // An explicit Expand answers to the user, not to a pending download.
@@ -1681,6 +1708,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                     queue_id: None,
                     restored: false,
                     policy: app.config.download.quality_policy,
+                    sources: app.config.sources.clone(),
                     row,
                     title,
                     source,
@@ -1719,6 +1747,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
                 queue_id: None,
                 restored: false,
                 policy: app.config.download.quality_policy,
+                sources: app.config.sources.clone(),
                 row,
                 title,
                 source,
@@ -1756,10 +1785,15 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             match app.config.save_to(&config::config_dir()) {
                 Ok(()) => {
                     app.dirty = false;
+                    app.note = "Конфигурация сохранена".into();
                     app.log_line("настройки", "конфигурация сохранена");
                 }
-                Err(err) => app.log_line("ошибка", err.to_string()),
+                Err(err) => {
+                    app.note = format!("Настройки не сохранены: {err}");
+                    app.log_line("ошибка", app.note.clone());
+                }
             }
+            app.refresh_activity();
             return;
         }
     };
@@ -1802,7 +1836,7 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
             app.collapse_container();
             let index = app.selected;
             app.container_job = Some((id, app.results_generation, index, group.clone()));
-            Some(Work::ExpandContainer(group))
+            Some(Work::ExpandContainer(group, app.config.sources.clone()))
         }
         EnterPlan::Candidates => {
             if let Some((old, ..)) = app.container_job.take() {
@@ -1817,7 +1851,11 @@ fn expand_work(app: &mut App, worker: &WorkerHandle, id: JobId) -> Option<Work> 
             app.expand_found = None;
             app.expand_in_background = false;
             *app.cursor(Screen::Candidates) = 0;
-            Some(Work::Expand(group, app.config.download.quality_policy))
+            Some(Work::Expand(
+                group,
+                app.config.download.quality_policy,
+                app.config.sources.clone(),
+            ))
         }
     }
 }
@@ -2238,7 +2276,7 @@ impl App {
             return;
         }
         match event {
-            WorkerEvent::Ready(statuses) => self.status = statuses,
+            WorkerEvent::Ready(statuses) => self.set_statuses(statuses),
             WorkerEvent::Failed(error) => self.worker_failed(error),
             WorkerEvent::SearchProgress(id, progress) if self.search_job == Some(id) => {
                 self.record_progress(progress);
@@ -2391,7 +2429,7 @@ impl App {
                 self.apply_download(job, row, attempt, source, result);
             }
             WorkerEvent::Statuses(id, statuses) if self.sources_job == Some(id) => {
-                self.status = statuses;
+                self.set_statuses(statuses);
                 self.finish_job(id, Terminal::Done);
             }
             WorkerEvent::Finished(id) => self.finish_job(id, Terminal::Done),

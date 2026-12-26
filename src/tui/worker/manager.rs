@@ -353,6 +353,7 @@ impl Manager {
             let mut pipeline = self.pipeline.fork()?;
             let req = &mut task.request;
             pipeline.set_library(task.library.clone());
+            pipeline.set_sources(req.sources.clone());
             let policy = if req.schedule.approved {
                 QualityPolicy::Best
             } else {
