@@ -92,3 +92,14 @@ fn missing_credentials_do_not_remove_the_source() {
         .unwrap();
     assert_eq!(beatport.auth_state(), AuthState::Missing);
 }
+
+#[test]
+fn metadata_only_sources_never_advertise_audio_files() {
+    let sources = registry(&Config::default(), &creds_all());
+    for source in sources {
+        let caps = source.capabilities();
+        let catalog = matches!(source.id(), SourceId::Spotify | SourceId::Tidal);
+        assert_eq!(caps.metadata_only, catalog, "{:?}", source.id());
+        assert_eq!(caps.audio, !catalog, "{:?}", source.id());
+    }
+}
