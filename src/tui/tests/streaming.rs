@@ -218,7 +218,10 @@ async fn unavailable_link_reports_its_source_before_any_progress() {
     let pipeline = catalogs();
     let observer = Snapshots::default();
     let query = Query::from_input("https://tidal.com/track/123");
-    let err = pipeline.search_observed(&query, &observer).await.unwrap_err();
+    let err = pipeline
+        .search_observed(&query, &observer)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("нет авторизации"));
     assert!(observer.0.lock().unwrap().is_empty());
 

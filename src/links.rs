@@ -12,9 +12,9 @@ pub(crate) struct Link {
 impl Query {
     pub(crate) fn from_input(input: &str) -> Self {
         let value = input.trim();
-        let link = value.split_once("://").is_some_and(|(prefix, _)| {
-            !prefix.is_empty() && !prefix.contains(char::is_whitespace)
-        });
+        let link = value
+            .split_once("://")
+            .is_some_and(|(prefix, _)| !prefix.is_empty() && !prefix.contains(char::is_whitespace));
         if link {
             Self {
                 url: Some(value.to_string()),
