@@ -632,3 +632,39 @@ fn the_cli_collector_records_source_failures() {
         ]
     );
 }
+
+#[test]
+fn search_and_fetch_route_video_links_without_text_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("yt-dlp");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/youtube/video.json"
+    );
+    let calls = dir.path().join("calls");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncat '{fixture}'\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = dir.path().join("xdg/maxfetch");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        format!("[youtube]\nyt_dlp_path = '{}'\n", binary.display()),
+    )
+    .unwrap();
+    let link = "https://youtu.be/abc123";
+    let args = ["search", "--source", "youtube", "--json", link];
+    let (json, _) = run_binary(&args, &dir);
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(rows[0]["title"], "Get Lucky");
+    run_binary(&["fetch", "--source", "youtube", "--dry-run", link], &dir);
+    let calls = fs::read_to_string(calls).unwrap();
+    assert_eq!(calls.matches("-J https://youtu.be/abc123").count(), 2);
+    assert!(!calls.contains("ytsearch"));
+}

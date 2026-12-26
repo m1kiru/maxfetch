@@ -58,8 +58,16 @@ impl Source for Catalog {
         }
     }
 
-    async fn resolve(&self, _: &Query) -> anyhow::Result<Vec<Release>> {
-        unreachable!()
+    async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
+        use crate::sources::QueryItem;
+        let mut track = release("linked");
+        track.source = self.0;
+        track.source_item_id = match &q.items[..] {
+            [QueryItem::Track { source, id }] if *source == self.0 => id.clone(),
+            [] if self.0 == SourceId::Bandcamp => q.url.clone().unwrap(),
+            _ => anyhow::bail!("wrong catalogue"),
+        };
+        Ok(vec![track])
     }
 
     async fn candidates(&self, _: &Release) -> anyhow::Result<Vec<Candidate>> {
@@ -154,4 +162,52 @@ async fn only_runnable_sources_finish_once_and_old_reports_are_ignored() {
     app.search_job = Some(id + 1);
     app.apply_worker_event(WorkerEvent::SearchProgress(id, Vec::new()));
     assert_eq!(app.search_progress.as_ref(), Some(&report));
+}
+
+#[tokio::test]
+async fn direct_links_only_contact_their_owner_and_count_one_source() {
+    let mut worker = worker::start_with(|| Ok(catalogs())).unwrap();
+    let mut app = App::new(Config::default());
+    app.config.sources.enabled.clear();
+    let page = "https://nightwave.bandcamp.com/track/neon";
+    let qobuz = "https://play.qobuz.com/track/987654?ref=share";
+    let deezer = "https://www.deezer.com/fr/track/654321";
+    for (input, source, id) in [
+        (page, SourceId::Bandcamp, page),
+        (qobuz, SourceId::Qobuz, "987654"),
+        (deezer, SourceId::Deezer, "654321"),
+    ] {
+        app.query = format!("  {input}  ");
+        apply_action(&mut app, &worker, Action::Search);
+        settle(&mut app, &mut worker).await;
+        let progress = app.search_progress.as_ref().unwrap();
+        assert_eq!(progress.len(), 1, "{input}");
+        assert_eq!(progress[0].source, source);
+        assert_eq!(app.groups.len(), 1);
+        assert_eq!(app.groups[0].primary.source_item_id, id);
+    }
+}
+
+#[test]
+fn rejected_links_keep_the_previous_results_and_do_not_queue_work() {
+    for link in [
+        "https://www.youtube.com.invalid/watch?v=abc",
+        "https://open.spotify.com/artist/abcd",
+        "https://open.spotify.com/track/",
+        "https://www.deezer.com/track/123",
+    ] {
+        let mut app = App::new(Config::default());
+        app.groups.push(group("previous"));
+        app.marked.insert(0);
+        app.query = link.into();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.screen, Screen::Search, "{link}");
+        assert!(app.pending.is_empty());
+        assert!(app.editing);
+        assert_eq!(app.query, link);
+        assert_eq!(app.groups[0].primary.title, "previous");
+        assert!(app.marked.contains(&0));
+        assert!(app.note.contains("ссылк") || app.note.contains("отключ"));
+    }
 }
