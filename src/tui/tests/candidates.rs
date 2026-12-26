@@ -52,9 +52,15 @@ fn inspecting_an_alternative_does_not_change_the_first_attempt() {
     let mut app = ranked(&[mp3(320), flac(16, 96000), first]);
     app.selected = 2;
     let rows = render_rows(&app, 120, 30);
-    let top = rows.iter().find(|line| line.contains("24/48 FLAC")).unwrap();
+    let top = rows
+        .iter()
+        .find(|line| line.contains("24/48 FLAC"))
+        .unwrap();
     assert!(top.contains("60.0 МиБ") && top.contains("первый"));
-    let third = rows.iter().find(|line| line.contains("320 kbps MP3")).unwrap();
+    let third = rows
+        .iter()
+        .find(|line| line.contains("320 kbps MP3"))
+        .unwrap();
     for label in ["> 3", "deezer", "резерв", "LOSSY"] {
         assert!(third.contains(label), "{third}");
     }
@@ -106,7 +112,8 @@ fn rejections_name_the_file_even_when_nothing_survives() {
 fn compact_table_keeps_two_choices_and_a_rejection_visible() {
     let mut app = ranked(&[flac(24, 96000), flac(16, 44100)]);
     app.selected = 1;
-    app.rejected = vec![(mp3(128), "lossless_only: загрузка lossy запрещена".into()); 5];
+    app.rejected =
+        vec![(mp3(128), "lossless_only: загрузка lossy запрещена".into()); 5];
     for (width, height) in [(40, 12), (80, 24), (120, 30)] {
         let text = render_rows(&app, width, height).join("\n");
         assert!(text.contains("Отклонено (5)") && text.contains("lossless_only"));
