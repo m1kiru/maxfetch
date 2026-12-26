@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::config::TidalCredentials;
 use crate::fetch::ProgressSink;
-use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
+use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::sources::oauth::{OAuthError, TokenCache, TokenResponse, classify_token_failure};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source};
 
@@ -374,8 +374,8 @@ impl Source for TidalSource {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            audio: true,
-            metadata_only: false,
+            audio: false,
+            metadata_only: true,
             lossless: false,
             needs_auth: true,
         }
@@ -446,31 +446,16 @@ impl Source for TidalSource {
                 continue;
             };
             let track = self.fetch_track(id).await?;
+            if let Some(note) = detail_for_track(&levels_of(&track), self.has_hifi) {
+                tracing::info!(track = %track.id, note = %note, "tidal: catalogue quality");
+            }
             releases.push(release_from_track(&track));
         }
         Ok(releases)
     }
 
-    async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
-        let track = self.fetch_track(&release.source_item_id).await?;
-        let levels = levels_of(&track);
-        let Some(level) = pick_level(&levels, self.has_hifi) else {
-            return Ok(Vec::new());
-        };
-        if let Some(note) = detail_for_track(&levels, self.has_hifi) {
-            tracing::info!(track = %track.id, note = %note, "tidal: serving a downgraded tier");
-        }
-        Ok(vec![Candidate {
-            source: SourceId::Tidal,
-            release: release.clone(),
-            quality: quality_for_level(level, self.has_hifi),
-            // Tidal does not advertise a size before the transfer.
-            size_bytes: None,
-            locator: Locator::Tidal {
-                track_id: track.id.to_string(),
-                quality: level,
-            },
-        }])
+    async fn candidates(&self, _release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        Ok(Vec::new())
     }
 
     async fn download(
