@@ -5,6 +5,7 @@ pub mod db;
 pub mod dedup;
 pub mod fetch;
 pub mod library;
+mod links;
 pub mod matching;
 pub mod media;
 pub mod model;

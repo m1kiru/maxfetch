@@ -208,6 +208,27 @@ fn rejected_links_keep_the_previous_results_and_do_not_queue_work() {
         assert_eq!(app.query, link);
         assert_eq!(app.groups[0].primary.title, "previous");
         assert!(app.marked.contains(&0));
-        assert!(app.note.contains("ссылк") || app.note.contains("отключ"));
+        let message = render_text(&app);
+        assert!(message.contains("ссылк") || message.contains("отключ"));
     }
+}
+
+#[tokio::test]
+async fn unavailable_link_reports_its_source_before_any_progress() {
+    let pipeline = catalogs();
+    let observer = Snapshots::default();
+    let query = Query::from_input("https://tidal.com/track/123");
+    let err = pipeline.search_observed(&query, &observer).await.unwrap_err();
+    assert!(err.to_string().contains("нет авторизации"));
+    assert!(observer.0.lock().unwrap().is_empty());
+
+    let mut app = App::new(Config::default());
+    app.config.sources.enabled.clear();
+    app.set_statuses(pipeline.source_statuses());
+    app.query = "https://tidal.com/track/123".into();
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    let text = render_rows(&app, 40, 12).join("\n");
+    assert!(text.contains("нет авторизации"), "{text}");
+    assert!(app.pending.is_empty());
 }

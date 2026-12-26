@@ -342,6 +342,7 @@ pub struct App {
     /// Esc keeps Search in command mode until `/` explicitly resumes input.
     search_command_mode: bool,
     results_query: String,
+    input_error: Option<String>,
     editing_results: bool,
     selection_warning: Option<&'static str>,
     pub(crate) dirty: bool,
@@ -403,6 +404,7 @@ impl App {
             editing: false,
             search_command_mode: false,
             results_query: String::new(),
+            input_error: None,
             editing_results: false,
             selection_warning: None,
             dirty: false,
@@ -571,6 +573,7 @@ impl App {
             return Ok(());
         }
         if self.editing || (self.screen == Screen::Search && !self.search_command_mode) {
+            self.input_error = None;
             match key.code {
                 KeyCode::Char('/') if !self.editing => self.editing = true,
                 KeyCode::Char(c) => {
@@ -1038,11 +1041,35 @@ impl App {
         self.results_scroll.scroll_by(0, self.groups.len());
     }
 
+    fn check_search_link(&self) -> Result<()> {
+        let Some(url) = Query::from_input(&self.query).url else {
+            return Ok(());
+        };
+        let source = crate::links::Link::parse(&url)?.source;
+        let name = source.as_str();
+        if crate::sources::enabled_in(&[source], &self.config).is_empty() {
+            return Err(anyhow!("Источник {name} отключён"));
+        }
+        if let Some(status) = self.status.iter().find(|s| s.id == source) {
+            match status.auth {
+                AuthState::Missing => return Err(anyhow!("{name}: нет авторизации")),
+                AuthState::Expired => return Err(anyhow!("{name}: войдите снова")),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn commit_edit(&mut self) {
         self.editing = false;
         if self.screen == Screen::Search {
             if self.query.trim().is_empty() {
                 self.editing = true;
+                return;
+            }
+            if let Err(err) = self.check_search_link() {
+                self.editing = true;
+                self.input_error = Some(err.to_string());
                 return;
             }
             self.search_command_mode = true;
@@ -1631,14 +1658,7 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             app.rejected.clear();
             app.pending_download = None;
             app.search_found = None;
-            // A text query names no items: album and playlist containers arrive
-            // with the search results as `GroupKind::Album`/`Playlist` groups
-            // (see `SpotifySource::search_groups`), and their tracks are
-            // resolved on Enter, never here.
-            let query = Query {
-                text: Some(app.query.clone()),
-                ..Query::default()
-            };
+            let query = Query::from_input(&app.query);
             Some(Work::Search(query, app.config.sources.clone()))
         }
         Action::Expand => {

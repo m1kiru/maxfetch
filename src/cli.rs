@@ -31,11 +31,12 @@ use crate::db::{Db, TrackRecord};
 use crate::dedup::{self, DeletionPlan};
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
+use crate::links::Link;
 use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::soulseek::is_relevant_to;
-use crate::sources::{self, Capabilities, Query, SearchObserver};
+use crate::sources::{self, Capabilities, Query, QueryItem, SearchObserver};
 
 /// Parsed command line of the `maxfetch` binary.
 #[derive(Debug, Parser)]
@@ -82,12 +83,12 @@ pub fn should_launch_tui(has_subcommand: bool, no_tui: bool) -> bool {
 pub enum Command {
     /// Search the sources for a track.
     Search {
-        /// Free-text query.
+        /// Free-text query or a supported HTTP(S) link.
         query: String,
     },
     /// Find and download tracks.
     Fetch {
-        /// Free-text query.
+        /// Free-text query or a supported HTTP(S) link.
         query: Option<String>,
         /// Playlist URL.
         #[arg(long)]
@@ -759,10 +760,7 @@ pub fn search_json_payload(groups: &[ReleaseGroup], failed: &[FailedSource]) -> 
 }
 
 async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
-    let query = Query {
-        text: Some(text.to_string()),
-        ..Query::default()
-    };
+    let query = Query::from_input(text);
     let failures = SourceFailures::default();
     let groups = session.pipeline.search_observed(&query, &failures).await?;
     let failed = failures.failed();
@@ -1102,23 +1100,33 @@ fn query_from_request(request: &FetchRequest) -> Result<Query> {
     if let Some(url) = request.playlist.as_deref() {
         return Ok(playlist_query(url));
     }
-    let url = request
+    let spotify = request
         .spotify_track
-        .clone()
-        .or_else(|| request.spotify_playlist.clone())
-        .or_else(|| request.page.clone())
-        .or_else(|| request.soundcloud.clone());
-    if let Some(url) = url {
-        return Ok(Query {
-            url: Some(url),
-            ..Query::default()
-        });
+        .as_ref()
+        .or(request.spotify_playlist.as_ref());
+    if let Some(url) = spotify {
+        let link = Link::parse(url)?;
+        let track = request.spotify_track.is_some();
+        let matches_flag = matches!(
+            (track, link.query.items.as_slice()),
+            (true, [QueryItem::Track { .. }]) | (false, [QueryItem::Playlist { .. }])
+        );
+        if link.source != SourceId::Spotify || !matches_flag {
+            anyhow::bail!("Тип ссылки Spotify не соответствует флагу");
+        }
+        return Ok(playlist_query(url));
     }
-    match request.query.clone() {
-        Some(text) => Ok(Query {
-            text: Some(text),
-            ..Query::default()
-        }),
+    if let Some(url) = &request.page {
+        return Ok(playlist_query(url));
+    }
+    if let Some(url) = &request.soundcloud {
+        if Link::parse(url)?.source != SourceId::SoundCloud {
+            anyhow::bail!("Нужна ссылка SoundCloud");
+        }
+        return Ok(playlist_query(url));
+    }
+    match request.query.as_deref() {
+        Some(text) => Ok(Query::from_input(text)),
         None => Err(anyhow::anyhow!(
             "no query given: pass a text query, a URL flag or --input <csv>"
         )),

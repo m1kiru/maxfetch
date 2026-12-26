@@ -39,7 +39,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let width = usize::from(block.inner(input).width);
     let field = truncate_middle(&field, width);
     frame.render_widget(Paragraph::new(field).block(block), input);
-    let hint = if compact {
+    let hint = if let Some(error) = app.input_error.as_deref() {
+        error
+    } else if compact {
         "Трек, исполнитель, ссылка или ISRC"
     } else {
         "Введите название трека, исполнителя, ссылку или ISRC."

@@ -27,6 +27,7 @@ use crate::config::{Config, QualityPolicy, SourcesConfig};
 use crate::db::Db;
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
+use crate::links::Link;
 use crate::matching::{GroupKind, ReleaseGroup, group_releases, match_key};
 use crate::model::{Candidate, Container, Quality, Release, SourceId};
 use crate::probe::{ProbeResult, probe};
@@ -267,7 +268,8 @@ impl Pipeline {
 
     /// Searches the sources, reporting each one as soon as it answers.
     ///
-    /// Every runnable source is queried in parallel. After a source completes,
+    /// A direct link goes only to its owner. Text search runs in parallel.
+    /// After a source completes,
     /// the observer receives the full snapshot of everything accumulated so
     /// far, so a caller can render results while slower sources are still
     /// working. A failing source does not fail the search: it is logged, handed
@@ -281,8 +283,29 @@ impl Pipeline {
         q: &Query,
         observer: &dyn SearchObserver,
     ) -> anyhow::Result<Vec<ReleaseGroup>> {
+        let link = match (&q.url, q.items.is_empty()) {
+            (Some(url), true) => Some(Link::parse(url)?),
+            _ => None,
+        };
+        let (sources, q) = if let Some(link) = &link {
+            let id = link.source;
+            let name = id.as_str();
+            if enabled_in(&[id], &self.config).is_empty() {
+                anyhow::bail!("Источник {name} отключён");
+            }
+            let source = self
+                .sources
+                .iter()
+                .find(|s| s.id() == id)
+                .context("Источник ссылки не зарегистрирован")?;
+            if let Some(reason) = skip_reason(source.as_ref()) {
+                anyhow::bail!("{reason}");
+            }
+            (vec![source.as_ref()], &link.query)
+        } else {
+            (self.runnable_sources(), q)
+        };
         let by_text = q.text.is_some();
-        let sources = self.runnable_sources();
         let tolerance = self.config.matching.duration_tolerance_sec as f64;
         let search = search::Search::new(&sources, observer, tolerance);
 
