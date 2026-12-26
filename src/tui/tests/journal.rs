@@ -56,7 +56,8 @@ fn journal_categories_overlap_on_real_failures_and_combine_with_text() {
     app.apply_download(7, 0, 1, SourceId::Soulseek, Err("сбой записи".into()));
     type_text(&mut app, "f");
     let errors = render_rows(&app, 80, 24).join("\n");
-    for label in ["Ошибки", "3/5", "нет места", "таймаут", "сбой записи"] {
+    for label in ["Ошибки", "3/5", "нет места", "таймаут", "сбой записи"]
+    {
         assert!(errors.contains(label), "{errors}");
     }
     assert!(!errors.contains("готовый трек"));
