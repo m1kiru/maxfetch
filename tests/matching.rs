@@ -450,3 +450,95 @@ fn grouping_five_thousand_releases_is_fast() {
         "grouping {total} releases took {elapsed:?}, which would stall the live search"
     );
 }
+
+fn recording(title: &str, code: Option<&str>, seconds: f64) -> Release {
+    rel(
+        SourceId::Bandcamp,
+        title,
+        "Artist",
+        Some("Album"),
+        code,
+        Some(seconds),
+    )
+}
+
+#[test]
+fn isrc_formatting_is_ignored_but_original_records_are_preserved() {
+    let a = recording("Intro", Some(" gb-abc-23-45678 "), 100.0);
+    let mut b = recording("Opening", Some("GBABC2345678"), 100.0);
+    b.source = SourceId::Spotify;
+    b.source_item_id = "spotify-id".into();
+    let groups = group_releases(vec![a.clone(), b.clone()], 2.0);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].primary, b);
+    assert_eq!(groups[0].members, [a, b]);
+    let blank = recording("Other", Some(" "), 100.0);
+    let different = recording("Intro", Some(" "), 100.0);
+    assert_eq!(group_releases(vec![blank, different], 2.0).len(), 2);
+}
+
+#[test]
+fn a_missing_code_cannot_bridge_conflicting_isrcs_in_any_order() {
+    let a = recording("Intro", Some("GBABC2345678"), 100.0);
+    let b = recording("Intro", Some("GBABC2345679"), 100.0);
+    let gap = recording("Intro", None, 100.0);
+    for order in [
+        [&a, &gap, &b],
+        [&b, &gap, &a],
+        [&gap, &a, &b],
+        [&gap, &b, &a],
+        [&a, &b, &gap],
+        [&b, &a, &gap],
+    ] {
+        let groups = group_releases(order.into_iter().cloned().collect(), 2.0);
+        assert_eq!(groups.len(), 2);
+        for group in groups {
+            let codes = group.members.iter().filter(|r| r.isrc.is_some());
+            assert_eq!(codes.count(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_exact_isrc_outranks_an_earlier_title_match() {
+    let first = recording("Intro", None, 100.0);
+    let second = recording("Opening", Some("GBABC2345678"), 100.0);
+    let third = recording("Intro", Some("GBABC2345678"), 100.0);
+    let groups = group_releases(vec![first, second.clone(), third.clone()], 2.0);
+    assert_eq!(groups[0].members.len(), 1);
+    assert_eq!(groups[1].members, [second, third]);
+}
+
+#[test]
+fn an_album_match_cannot_hide_incompatible_lengths_or_chain_the_tolerance() {
+    for album in [Some("Album"), None] {
+        let tracks = [100.0, 102.0, 104.0].map(|time| {
+            let mut track = recording("Intro", None, time);
+            track.album = album.map(str::to_owned);
+            track
+        });
+        let groups = group_releases(tracks.to_vec(), 2.0);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].members, tracks[..2]);
+    }
+}
+
+#[test]
+fn distinct_versions_do_not_merge_but_equivalent_labels_do() {
+    let titles = [
+        "Intro",
+        "Intro [Official Audio]",
+        "Intro (Live)",
+        "Intro - Live",
+        "Intro (Radio Edit)",
+        "Intro (DJ A Remix)",
+        "Intro [DJ B Remix]",
+        "Intro (Instrumental)",
+        "Intro (Alive)",
+    ];
+    let tracks = titles.map(|title| recording(title, None, 100.0));
+    let groups = group_releases(tracks.to_vec(), 2.0);
+    assert_eq!(groups.len(), 7);
+    assert_eq!(groups[0].members, tracks[..2]);
+    assert_eq!(groups[1].members, tracks[2..4]);
+}
