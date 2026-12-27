@@ -54,6 +54,13 @@ impl Source for Catalog {
                 std::future::pending().await
             }
             SourceId::Deezer => anyhow::bail!("private server reply"),
+            SourceId::Archive => Err(crate::sources::archive::status_error(429, "поиск")),
+            SourceId::Spotify => anyhow::bail!("Spotify: плейлист вернул статус 401"),
+            SourceId::Youtube => {
+                let error = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                Err(anyhow!(error).context("private server reply"))
+            }
+            SourceId::Telegram => anyhow::bail!("операция не поддерживается"),
             _ => unreachable!(),
         }
     }
@@ -155,6 +162,7 @@ async fn only_runnable_sources_finish_once_and_old_reports_are_ignored() {
     assert_eq!(status(SourceId::Soulseek).records, 1);
     let timeout = status(SourceId::Qobuz);
     assert!(matches!(timeout.state, SearchState::Timeout(_)));
+    assert_eq!(timeout.records, 0, "the rejected draft no longer counts");
     let failed = status(SourceId::Deezer);
     assert!(matches!(failed.state, SearchState::Failed(_)));
     assert!(app.log.iter().any(|line| line.message.contains("qobuz")));
@@ -234,4 +242,71 @@ async fn unavailable_link_reports_its_source_before_any_progress() {
     let text = render_rows(&app, 40, 12).join("\n");
     assert!(text.contains("нет авторизации"), "{text}");
     assert!(app.pending.is_empty());
+}
+
+async fn search_sources(ids: &[SourceId]) -> App {
+    let sources: Vec<Box<dyn Source>> = ids
+        .iter()
+        .map(|&id| Box::new(Catalog(id)) as Box<dyn Source>)
+        .collect();
+    let mut cfg = Config::default();
+    cfg.sources.enabled.clear();
+    let mut app = App::new(cfg.clone());
+    let mut worker = worker::start_with(move || {
+        Ok(Pipeline::new(cfg, Db::open_in_memory().unwrap(), sources))
+    })
+    .unwrap();
+    app.screen = Screen::Results;
+    app.query = "Intro".into();
+    apply_action(&mut app, &worker, Action::Search);
+    while app.search_job.is_some() {
+        let event = tokio::time::timeout(Duration::from_secs(5), worker.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.apply_worker_event(event);
+    }
+    app
+}
+
+#[tokio::test]
+async fn mixed_search_keeps_results_and_journals_each_safe_diagnosis_once() {
+    let app = search_sources(&[
+        SourceId::Bandcamp,
+        SourceId::Archive,
+        SourceId::Youtube,
+        SourceId::Spotify,
+        SourceId::Telegram,
+    ])
+    .await;
+    let wide = render_rows(&app, 120, 32).join("\n");
+    assert!(wide.contains("alpha"));
+    for (id, category) in [
+        ("archive", "лимит"),
+        ("youtube", "сеть"),
+        ("spotify", "вход"),
+        ("telegram", "не поддерж"),
+    ] {
+        let mut rows = app.log.iter().filter(|line| {
+            let message = &line.message;
+            line.level == "источник" && message.contains(id) && message.contains(category)
+        });
+        assert!(rows.next().is_some(), "{id}: {category}\n{wide}");
+        assert!(rows.next().is_none());
+        assert!(wide.lines().any(|s| s.contains(id) && s.contains(category)));
+    }
+    assert!(!app.log.iter().any(|line| line.message.contains("private")));
+}
+
+#[tokio::test]
+async fn compact_search_shows_the_source_and_reason_even_without_results() {
+    let app = search_sources(&[SourceId::Archive]).await;
+    let compact = render_rows(&app, 40, 12).join("\n");
+    assert!(compact.contains("archive"), "{compact}");
+    assert!(compact.contains("лимит"), "{compact}");
+    assert!(!compact.contains("Уточните запрос"));
+    let app = search_sources(&[SourceId::Jamendo, SourceId::Archive]).await;
+    let mixed = render_rows(&app, 80, 24).join("\n");
+    assert!(mixed.contains("Часть источников"), "{mixed}");
+    assert!(!mixed.contains("Все источники"));
 }

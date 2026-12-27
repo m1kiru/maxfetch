@@ -668,3 +668,65 @@ fn search_and_fetch_route_video_links_without_text_search() {
     assert_eq!(calls.matches("-J https://youtu.be/abc123").count(), 2);
     assert!(!calls.contains("ytsearch"));
 }
+
+fn search_tool(script: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("yt-dlp");
+    fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let root = dir.path().join("xdg/maxfetch");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        format!("[youtube]\nyt_dlp_path = '{}'\n", binary.display()),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn failed_search_is_not_an_empty_result_and_fetch_warns_too() {
+    let dir = search_tool("echo 'HTTP Error 429: Too Many Requests' >&2; exit 1");
+    let (out, _) = run_binary(&["search", "--source", "youtube", "Intro"], &dir);
+    assert!(out.contains("youtube"), "{out}");
+    assert!(out.contains("лимит запросов"), "{out}");
+    assert!(!out.contains("ничего не найдено"), "{out}");
+    let args = ["fetch", "--dry-run", "--source", "youtube", "Intro"];
+    let (plan, warnings) = run_binary(&args, &dir);
+    assert!(plan.contains("план:"));
+    assert!(warnings.contains("youtube") && warnings.contains("лимит запросов"));
+}
+
+#[test]
+fn search_json_reports_safe_machine_readable_failures() {
+    for (status, kind) in [
+        (401, "auth"),
+        (403, "forbidden"),
+        (408, "timeout"),
+        (429, "rate_limit"),
+        (503, "server"),
+        (504, "timeout"),
+    ] {
+        let dir = search_tool(&format!(
+            "echo 'HTTP Error {status}: https://example.invalid/?key=private-value' >&2; exit 1"
+        ));
+        let args = ["search", "--source", "youtube", "--json", "Intro"];
+        let (out, _) = run_binary(&args, &dir);
+        let payload: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let failure = &payload["failed"][0];
+        assert_eq!(failure["source"], "youtube");
+        assert_eq!(failure["kind"], kind, "{out}");
+        assert!(!out.contains("private-value"), "{out}");
+        assert!(payload["results"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn empty_and_unavailable_catalogues_are_different_outcomes() {
+    let dir = search_tool("echo '{\"entries\":[]}'");
+    let (empty, _) = run_binary(&["search", "--source", "youtube", "Intro"], &dir);
+    assert!(empty.contains("ничего не найдено"), "{empty}");
+    let (missing, _) = run_binary(&["search", "--source", "qobuz", "Intro"], &dir);
+    assert!(missing.contains("qobuz") && missing.contains("авторизац"));
+    assert!(!missing.contains("ничего не найдено"));
+}
