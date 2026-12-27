@@ -252,10 +252,9 @@ async fn search_sources(ids: &[SourceId]) -> App {
     let mut cfg = Config::default();
     cfg.sources.enabled.clear();
     let mut app = App::new(cfg.clone());
-    let mut worker = worker::start_with(move || {
-        Ok(Pipeline::new(cfg, Db::open_in_memory().unwrap(), sources))
-    })
-    .unwrap();
+    let mut worker =
+        worker::start_with(move || Ok(Pipeline::new(cfg, Db::open_in_memory().unwrap(), sources)))
+            .unwrap();
     app.screen = Screen::Results;
     app.query = "Intro".into();
     apply_action(&mut app, &worker, Action::Search);
