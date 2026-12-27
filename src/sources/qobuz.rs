@@ -9,6 +9,7 @@
 //! ceiling on top of it.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{LazyLock, Mutex};
@@ -237,12 +238,33 @@ pub struct QobuzTrack {
     pub max_format: QobuzFormat,
 }
 
-/// The four operations `QobuzSource` needs from a Qobuz backend.
-///
-/// Exactly these four: the tests implement the trait by hand, so an extra
-/// required method would break every implementation.
+impl From<QobuzTrack> for Release {
+    fn from(track: QobuzTrack) -> Self {
+        Release {
+            title: track.title,
+            artist: track.performer,
+            album: track.album,
+            track_no: None,
+            duration_sec: track.duration_sec,
+            isrc: track.isrc,
+            year: track.year,
+            source: SourceId::Qobuz,
+            source_item_id: track.id,
+        }
+    }
+}
+
+/// Catalogue operations need only the configured application ID, not a login.
 #[async_trait]
 pub trait QobuzClient: Send + Sync {
+    async fn search_tracks(&self, _app_id: &str, _text: &str) -> anyhow::Result<Vec<Release>> {
+        bail!("Qobuz: клиент не поддерживает поиск по каталогу")
+    }
+
+    async fn track_metadata(&self, _app_id: &str, _track_id: &str) -> anyhow::Result<Release> {
+        bail!("Qobuz: клиент не поддерживает просмотр каталога без входа")
+    }
+
     /// Exchanges e-mail and password for a user token.
     async fn login(
         &self,
@@ -271,6 +293,8 @@ pub trait QobuzClient: Send + Sync {
 /// turn every resolve into a bundle download.
 pub const KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
+const SEARCH_LIMIT: usize = 50;
+
 /// The base every endpoint hangs off. `api.qobuz.com`, the host the plan
 /// named, does not resolve: the web API lives under the `www` host (WD12).
 const API_BASE: &str = "https://www.qobuz.com/api.json/0.2/";
@@ -279,7 +303,7 @@ const API_BASE: &str = "https://www.qobuz.com/api.json/0.2/";
 ///
 /// `qobuz-api` was declined (GPL-3.0-or-later, blocking `&mut` login that hides
 /// the raw bundle), so the requests and the MD5 request signature are spelled
-/// out here. Untested by design: the live endpoints are unreachable offline.
+/// out here. Catalogue tests use a loopback server.
 pub struct HttpQobuzClient {
     http: reqwest::Client,
     api_base: String,
@@ -309,19 +333,62 @@ impl HttpQobuzClient {
             .get(parsed)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Qobuz: запрос {url} не удался"))?;
         let response = response
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Qobuz: сервер отверг запрос {url}"))?;
         response
             .json::<Value>()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Qobuz: ответ {url} не разобран"))
     }
 }
 
 #[async_trait]
 impl QobuzClient for HttpQobuzClient {
+    async fn search_tracks(&self, app_id: &str, text: &str) -> anyhow::Result<Vec<Release>> {
+        let response = self
+            .get_json(
+                "track/search",
+                &[
+                    ("app_id", app_id),
+                    ("query", text),
+                    ("limit", &SEARCH_LIMIT.to_string()),
+                    ("offset", "0"),
+                ],
+            )
+            .await?;
+        if response["status"] == "error" {
+            bail!("Qobuz: каталог отклонил запрос");
+        }
+        let items = response["tracks"]["items"]
+            .as_array()
+            .context("Qobuz: в ответе каталога нет списка треков")?;
+        let mut seen = HashSet::new();
+        let tracks: Vec<_> = items
+            .iter()
+            .take(SEARCH_LIMIT)
+            .filter_map(catalogue_release)
+            .filter(|r| seen.insert(r.source_item_id.clone()))
+            .collect();
+        if tracks.is_empty() && !items.is_empty() {
+            bail!("Qobuz: в ответе нет треков с корректным ID и названием");
+        }
+        Ok(tracks)
+    }
+
+    async fn track_metadata(&self, app_id: &str, track_id: &str) -> anyhow::Result<Release> {
+        let value = self
+            .get_json("track/get", &[("app_id", app_id), ("track_id", track_id)])
+            .await?;
+        catalogue_release(&value)
+            .filter(|r| r.source_item_id == track_id)
+            .context("Qobuz: каталог не вернул запрошенный трек")
+    }
+
     async fn login(
         &self,
         email: &str,
@@ -386,26 +453,7 @@ impl QobuzClient for HttpQobuzClient {
                 ],
             )
             .await?;
-        let album = &value["album"];
-        let id = match value.get("id") {
-            Some(Value::String(id)) => id.clone(),
-            Some(Value::Number(id)) => id.to_string(),
-            _ => track_id.to_string(),
-        };
-        Ok(QobuzTrack {
-            id,
-            title: opt_str(value.get("title")).unwrap_or_default(),
-            performer: opt_str(value.get("performer").and_then(|p| p.get("name")))
-                .unwrap_or_default(),
-            album: opt_str(album.get("title")),
-            isrc: opt_str(value.get("isrc")),
-            duration_sec: value.get("duration").and_then(Value::as_f64),
-            year: opt_str(album.get("release_date_original"))
-                .and_then(|date| date.get(..4).and_then(|year| year.parse().ok())),
-            // The album's best rung, not the track's own: Qobuz reports the
-            // catalogue maximum per album and the stream request decides later.
-            max_format: album_max_format(album),
-        })
+        parse_track(&value, Some(track_id)).context("Qobuz: некорректные данные трека")
     }
 
     async fn stream_url(
@@ -447,6 +495,60 @@ impl QobuzClient for HttpQobuzClient {
             .map(str::to_string)
             .context("Qobuz: в ответе нет ссылки на поток")
     }
+}
+
+fn catalogue_release(value: &Value) -> Option<Release> {
+    let mut release = Release::from(parse_track(value, None)?);
+    release.track_no = value["track_number"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0);
+    Some(release)
+}
+
+fn parse_track(value: &Value, requested_id: Option<&str>) -> Option<QobuzTrack> {
+    let id = match &value["id"] {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        Value::Null => requested_id?.parse().ok()?,
+        _ => return None,
+    };
+    let mut title = value["title"].as_str()?.trim().to_owned();
+    if id == 0 || title.is_empty() {
+        return None;
+    }
+    if let Some(version) = value["version"].as_str().map(str::trim)
+        && !version.is_empty()
+        && !title.ends_with(&format!("({version})"))
+        && !title.ends_with(&format!("[{version}]"))
+        && !title.ends_with(&format!(" - {version}"))
+    {
+        title.push_str(&format!(" ({version})"));
+    }
+    let album = &value["album"];
+    let performer = [&value["performer"], &value["artist"], &album["artist"]]
+        .into_iter()
+        .filter_map(|artist| artist["name"].as_str())
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
+    let year = [value, album].into_iter().find_map(|item| {
+        item["release_date_original"]
+            .as_str()?
+            .get(..4)?
+            .parse()
+            .ok()
+    });
+    Some(QobuzTrack {
+        id: id.to_string(),
+        title,
+        performer: performer.into(),
+        album: opt_str(album.get("title")),
+        isrc: opt_str(value.get("isrc")),
+        duration_sec: value["duration"].as_f64().filter(|t| *t > 0.0),
+        year,
+        max_format: album_max_format(album),
+    })
 }
 
 fn opt_str(value: Option<&Value>) -> Option<String> {
@@ -497,6 +599,8 @@ fn album_max_format(album: &Value) -> QobuzFormat {
 /// The live Qobuz source: session cache, key refresh and an honest ceiling.
 pub struct QobuzSource {
     client: Box<dyn QobuzClient>,
+    catalogue_app_id: Option<String>,
+    has_account: bool,
     /// The credential pair, updated in memory by every scrape. A plain
     /// `std::sync::Mutex` because `auth_state`/`status` read it without I/O.
     creds: Mutex<Option<QobuzCredentials>>,
@@ -506,8 +610,7 @@ pub struct QobuzSource {
     last_key_refresh: tokio::sync::Mutex<Option<Instant>>,
     last_error: tokio::sync::Mutex<Option<String>>,
     refreshed: AtomicBool,
-    /// Used by [`Source::download`], which owns a `reqwest::Client` only here:
-    /// the [`QobuzClient`] trait is pinned to four methods (WD3).
+    /// Used by [`Source::download`] for file transfers.
     http: reqwest::Client,
     /// The last resolved track's own ceiling, for the status detail (WD3).
     last_max_format: tokio::sync::Mutex<Option<QobuzFormat>>,
@@ -547,6 +650,14 @@ impl QobuzSource {
         dir: Option<&Path>,
         drop_pair: bool,
     ) -> QobuzSource {
+        let catalogue_app_id = creds
+            .as_ref()
+            .map(|c| c.app_id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let has_account = creds
+            .as_ref()
+            .is_some_and(|c| !c.email.trim().is_empty() && !c.password.is_empty());
         let mut creds = creds;
         if drop_pair && let Some(creds) = creds.as_mut() {
             creds.app_id.clear();
@@ -556,6 +667,8 @@ impl QobuzSource {
             fetch::http_client(DEFAULT_HTTP_TIMEOUT_SEC).unwrap_or_else(|_| reqwest::Client::new());
         QobuzSource {
             client,
+            catalogue_app_id,
+            has_account,
             creds: Mutex::new(creds),
             dir: dir.map(Path::to_path_buf),
             session: tokio::sync::Mutex::new(None),
@@ -716,16 +829,22 @@ impl QobuzSource {
         }
     }
 
-    /// The diagnosis [`Source::status`] reports, in priority order: missing
-    /// credentials, the last failure, a fresh key refresh, the last ceiling.
+    fn catalogue_only(&self) -> bool {
+        !self.has_account && self.catalogue_app_id.is_some()
+    }
+
+    fn catalogue_id(&self) -> anyhow::Result<&str> {
+        self.catalogue_app_id
+            .as_deref()
+            .context("Qobuz: для поиска укажите app_id в секции [qobuz]")
+    }
+
     fn status_detail(&self) -> Option<String> {
-        let has_creds = self
-            .creds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if !has_creds {
-            return Some("нет учётных данных".to_string());
+        if self.catalogue_only() {
+            return Some("только метаданные: поиск и ссылки на треки".into());
+        }
+        if !self.has_account {
+            return Some("нет учётных данных; для каталога укажите app_id в [qobuz]".into());
         }
         if let Ok(last_error) = self.last_error.try_lock()
             && let Some(error) = last_error.as_ref()
@@ -734,6 +853,9 @@ impl QobuzSource {
         }
         if self.refreshed.load(std::sync::atomic::Ordering::SeqCst) {
             return Some("ключи протухли, обновлены".to_string());
+        }
+        if self.catalogue_app_id.is_none() {
+            return Some("для поиска укажите app_id в [qobuz]".into());
         }
         let max_format = self
             .last_max_format
@@ -756,21 +878,20 @@ impl Source for QobuzSource {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let metadata_only = self.catalogue_only();
         Capabilities {
-            audio: true,
-            metadata_only: false,
-            lossless: true,
-            needs_auth: true,
+            audio: !metadata_only,
+            metadata_only,
+            lossless: !metadata_only,
+            needs_auth: !metadata_only,
         }
     }
 
     fn auth_state(&self) -> AuthState {
-        let has_creds = self
-            .creds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if !has_creds {
+        if self.catalogue_only() {
+            return AuthState::NotNeeded;
+        }
+        if !self.has_account {
             return AuthState::Missing;
         }
         if matches!(self.session.try_lock().as_deref(), Ok(Some(_))) {
@@ -797,10 +918,12 @@ impl Source for QobuzSource {
         }
     }
 
-    /// Free-text search is not supported yet: the source is addressed by
-    /// explicit items only (WD6).
-    async fn search(&self, _q: &Query) -> anyhow::Result<Vec<Release>> {
-        Ok(vec![])
+    async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
+        let text = q.text.as_deref().unwrap_or_default().trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.client.search_tracks(self.catalogue_id()?, text).await
     }
 
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
@@ -813,25 +936,23 @@ impl Source for QobuzSource {
             else {
                 continue;
             };
+            if !self.has_account {
+                let track = self.client.track_metadata(self.catalogue_id()?, id).await?;
+                releases.push(track);
+                continue;
+            }
             let session = self.session().await?;
             let track = self.client.track(&session, id).await?;
             *self.last_max_format.lock().await = Some(track.max_format);
-            releases.push(Release {
-                title: track.title,
-                artist: track.performer,
-                album: track.album,
-                track_no: None,
-                duration_sec: track.duration_sec,
-                isrc: track.isrc,
-                year: track.year,
-                source: SourceId::Qobuz,
-                source_item_id: track.id,
-            });
+            releases.push(track.into());
         }
         Ok(releases)
     }
 
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        if !self.has_account {
+            return Ok(Vec::new());
+        }
         let session = self.session().await?;
         let track = self.client.track(&session, &release.source_item_id).await?;
         let ceiling = ceiling_from_limits(track.max_format, session.studio);
