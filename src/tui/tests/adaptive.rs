@@ -493,3 +493,27 @@ fn leaving_candidates_keeps_an_already_requested_download() {
         }]
     );
 }
+
+#[test]
+fn result_card_explains_how_catalogues_were_matched() {
+    let mut app = App::new(Config::default());
+    app.screen = Screen::Results;
+    let mut a = release("Intro");
+    a.isrc = Some("GB-ABC-23-45678".into());
+    a.duration_sec = Some(100.0);
+    let mut b = a.clone();
+    b.source = SourceId::Spotify;
+    b.isrc = Some("gbabc2345678".into());
+    let card = |app: &App| render_rows(app, 120, 30).join("\n");
+    app.groups = crate::matching::group_releases(vec![a.clone(), b.clone()], 2.0);
+    assert!(card(&app).contains("Совпадение: ISRC"));
+    b.isrc = None;
+    b.duration_sec = Some(101.5);
+    app.groups = crate::matching::group_releases(vec![a.clone(), b.clone()], 2.0);
+    assert!(card(&app).contains("Совпадение: теги и длительность"));
+    b.duration_sec = None;
+    app.groups = crate::matching::group_releases(vec![a.clone(), b], 2.0);
+    assert!(card(&app).contains("Совпадение: только теги"));
+    app.groups = crate::matching::group_releases(vec![a], 2.0);
+    assert!(!card(&app).contains("Совпадение:"));
+}
