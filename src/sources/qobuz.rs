@@ -25,6 +25,9 @@ use crate::fetch;
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
 use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
 
+#[cfg(test)]
+mod tests;
+
 /// The rungs of the Qobuz ladder.
 ///
 /// Rung order by [`QobuzFormat::format_id`] matches quality order:
@@ -279,18 +282,22 @@ const API_BASE: &str = "https://www.qobuz.com/api.json/0.2/";
 /// out here. Untested by design: the live endpoints are unreachable offline.
 pub struct HttpQobuzClient {
     http: reqwest::Client,
+    api_base: String,
 }
 
 impl HttpQobuzClient {
     /// Builds a client with the crate's browser User-Agent and `timeout_sec`.
     pub fn new(timeout_sec: u64) -> HttpQobuzClient {
         let http = fetch::http_client(timeout_sec).unwrap_or_else(|_| reqwest::Client::new());
-        HttpQobuzClient { http }
+        HttpQobuzClient {
+            http,
+            api_base: API_BASE.into(),
+        }
     }
 
     /// GETs `path` (a suffix of [`API_BASE`]) with `query` and parses JSON.
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> anyhow::Result<Value> {
-        let url = format!("{API_BASE}{path}");
+        let url = format!("{}{path}", self.api_base);
         // `RequestBuilder::query` sits behind an optional reqwest feature; the
         // crate enables `json`/`stream`/`rustls`/`cookies` only, so the query
         // pairs are appended to the URL instead of widening the dependency.
