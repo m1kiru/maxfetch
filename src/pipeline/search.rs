@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use super::{Release, ReleaseGroup, SearchObserver, Source, group_releases, sort_releases};
-use crate::sources::{SearchProgress, SearchState};
+use crate::sources::{SearchProgress, SearchState, SourceIssue};
 
 struct Slot {
     progress: SearchProgress,
@@ -62,13 +62,15 @@ impl<'a> Search<'a> {
                 }
                 Err(error) => {
                     let id = slot.progress.source;
-                    tracing::warn!(source = %id.as_str(), %error, "source search failed");
-                    self.observer.on_source_error(id, &format!("{error:#}"));
-                    slot.progress.state = if timed_out(&error) {
-                        SearchState::Timeout(elapsed)
-                    } else {
-                        SearchState::Failed(elapsed)
+                    let issue = SourceIssue::classify(&error);
+                    tracing::warn!(source = id.as_str(), kind = issue.code(), "search failed");
+                    self.observer.on_source_error(id, &issue.message(&error));
+                    slot.progress.state = match issue {
+                        SourceIssue::Timeout => SearchState::Timeout(elapsed),
+                        SourceIssue::Other => SearchState::Failed(elapsed),
+                        _ => SearchState::Problem(elapsed, issue),
                     };
+                    slot.progress.records = 0;
                     // The engine rejects the entire provisional set on failure.
                     let changed = !slot.releases.is_empty();
                     slot.releases.clear();
@@ -102,17 +104,6 @@ impl<'a> Search<'a> {
 
 fn progress(slots: &[Slot]) -> Vec<SearchProgress> {
     slots.iter().map(|s| s.progress).collect()
-}
-
-fn timed_out(error: &anyhow::Error) -> bool {
-    error.is::<tokio::time::error::Elapsed>()
-        || error.downcast_ref::<reqwest::Error>().is_some_and(|http| {
-            let status = http.status().map(|s| s.as_u16());
-            http.is_timeout() || matches!(status, Some(408 | 504))
-        })
-        || error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
 }
 
 struct Partial<'a> {

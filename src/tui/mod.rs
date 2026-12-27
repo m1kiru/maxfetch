@@ -1963,12 +1963,10 @@ impl App {
             if previous.contains(source) {
                 continue;
             }
-            let reason = match source.state {
-                SearchState::Failed(_) => "ошибка поиска",
-                SearchState::Timeout(_) => "таймаут поиска",
-                _ => continue,
-            };
-            self.log_line("источник", format!("{}: {reason}", source.source.as_str()));
+            if let Some(issue) = source.state.issue() {
+                let name = source.source.as_str();
+                self.log_line("источник", format!("{name}: поиск: {}", issue.hint()));
+            }
         }
         self.search_progress = Some(progress);
     }

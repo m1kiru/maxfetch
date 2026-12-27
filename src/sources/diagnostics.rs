@@ -1,0 +1,178 @@
+use std::io::ErrorKind;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+/// Safe to carry in progress snapshots, even when a request contains credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceIssue {
+    Auth,
+    Forbidden,
+    Network,
+    Timeout,
+    RateLimit,
+    Server,
+    Unsupported,
+    InvalidResponse,
+    Configuration,
+    Other,
+}
+
+impl SourceIssue {
+    pub(crate) fn classify(error: &anyhow::Error) -> Self {
+        if error.is::<tokio::time::error::Elapsed>() {
+            return Self::Timeout;
+        }
+        if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+            if let Some(status) = http.status() {
+                return Self::http(status.as_u16());
+            }
+            if http.is_timeout() {
+                return Self::Timeout;
+            }
+            if http.is_decode() {
+                return Self::InvalidResponse;
+            }
+            if http.is_connect() || http.is_body() || http.is_request() {
+                return Self::Network;
+            }
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::TimedOut => return Self::Timeout,
+                ErrorKind::Unsupported => return Self::Unsupported,
+                ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable => return Self::Network,
+                _ => {}
+            }
+        }
+        if error.is::<serde_json::Error>() {
+            return Self::InvalidResponse;
+        }
+        Self::from_message(&format!("{error:#}"))
+    }
+
+    fn http(status: u16) -> Self {
+        match status {
+            401 => Self::Auth,
+            403 => Self::Forbidden,
+            405 | 501 => Self::Unsupported,
+            408 | 504 => Self::Timeout,
+            429 => Self::RateLimit,
+            500..=599 => Self::Server,
+            _ => Self::Other,
+        }
+    }
+
+    // Some adapters and external tools only expose a formatted status.
+    pub(crate) fn from_message(message: &str) -> Self {
+        static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:\bhttp(?: error)?|статус(?:ом)?|ответил ошибкой)\s+([45]\d\d)\b")
+                .unwrap()
+        });
+        let text = message.to_lowercase();
+        if let Some(status) = STATUS.captures(&text)
+            && let Ok(code) = status[1].parse()
+        {
+            return Self::http(code);
+        }
+        let has = |items: &[&str]| items.iter().any(|part| text.contains(part));
+        if has(&["таймаут", "timed out", "превышено время ожидания"]) {
+            Self::Timeout
+        } else if has(&["слишком много запросов", "too many requests", "flood_wait"]) {
+            Self::RateLimit
+        } else if has(&[
+            "нужна авторизация",
+            "нет авторизации",
+            "не авторизован",
+            "требуют авторизации",
+            "выполните вход заново",
+            "ключ протух",
+            "ключи протухли",
+            "отклонил логин",
+            "client_id rejected",
+        ]) {
+            Self::Auth
+        } else if has(&["не поддержива", "unsupported url"]) {
+            Self::Unsupported
+        } else if has(&["connection refused", "soulseek connect failed"]) {
+            Self::Network
+        } else if has(&["не удалось запустить yt-dlp", "для поиска укажите app_id"]) {
+            Self::Configuration
+        } else if has(&[
+            "непонятный ответ",
+            "в ответе каталога нет",
+            "в ответе нет треков",
+        ]) {
+            Self::InvalidResponse
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Forbidden => "forbidden",
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::RateLimit => "rate_limit",
+            Self::Server => "server",
+            Self::Unsupported => "unsupported",
+            Self::InvalidResponse => "invalid_response",
+            Self::Configuration => "configuration",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auth => "вход",
+            Self::Forbidden => "нет доступа",
+            Self::Network => "сеть",
+            Self::Timeout => "таймаут",
+            Self::RateLimit => "лимит",
+            Self::Server => "сервер",
+            Self::Unsupported => "не поддерж.",
+            Self::InvalidResponse => "сбой ответа",
+            Self::Configuration => "настройки",
+            Self::Other => "ошибка",
+        }
+    }
+
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::Auth => "нет авторизации, проверьте настройки входа",
+            Self::Forbidden => "нет доступа, проверьте права на запись",
+            Self::Network => "сеть недоступна, проверьте соединение",
+            Self::Timeout => "таймаут, источник не ответил вовремя",
+            Self::RateLimit => "лимит запросов, повторите позже",
+            Self::Server => "ошибка сервера, повторите позже",
+            Self::Unsupported => "операция не поддерживается этим источником",
+            Self::InvalidResponse => "некорректный ответ источника",
+            Self::Configuration => "проверьте настройки источника и путь к программе",
+            Self::Other => "ошибка источника",
+        }
+    }
+
+    pub(crate) fn message(self, error: &anyhow::Error) -> String {
+        let detail = format!("{error:#}");
+        if matches!(self, Self::Other | Self::Configuration) && !sensitive(&detail) {
+            return detail;
+        }
+        self.hint().to_owned()
+    }
+}
+
+fn sensitive(detail: &str) -> bool {
+    let lower = detail.to_lowercase();
+    [
+        "http://", "https://", "token", "password", "cookie", "secret", "api_key",
+    ]
+    .iter()
+    .any(|field| lower.contains(field))
+}

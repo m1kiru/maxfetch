@@ -30,7 +30,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
     let mut sources = app.search_progress.clone().unwrap_or_default();
     sources.sort_by_key(|source| match source.state {
         SearchState::Waiting(start) => (0, Reverse(now.saturating_duration_since(start))),
-        SearchState::Failed(time) | SearchState::Timeout(time) => (1, Reverse(time)),
+        SearchState::Failed(time) | SearchState::Timeout(time) | SearchState::Problem(time, _) => {
+            (1, Reverse(time))
+        }
         SearchState::Done(time) => (2, Reverse(time)),
     });
     let status = summary(app, &sources, compact, now);
@@ -160,7 +162,7 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
         .iter()
         .filter(|p| matches!(p.state, SearchState::Waiting(_)))
         .count();
-    let errors = sources.iter().filter(|p| failed(p)).count();
+    let errors = sources.iter().filter(|p| p.state.issue().is_some()).count();
     let total = sources.len();
     let mut line = if compact {
         format!("{}/{total}", total - waiting)
@@ -186,24 +188,11 @@ fn summary(app: &App, sources: &[SearchProgress], compact: bool, now: Instant) -
         if waiting > 1 {
             line.push_str(&format!(" +{}", waiting - 1));
         }
-    } else if errors > 0 {
-        if sources
-            .iter()
-            .any(|p| matches!(p.state, SearchState::Timeout(_)))
-        {
-            line.push_str(" · таймаут");
-        } else {
-            line.push_str(" · сбой поиска");
-        }
+    } else if let Some(issue) = sources[0].state.issue() {
+        let name = sources[0].source.as_str();
+        line.push_str(&format!(" · {name}: {}", issue.label()));
     }
     line
-}
-
-fn failed(source: &SearchProgress) -> bool {
-    matches!(
-        source.state,
-        SearchState::Failed(_) | SearchState::Timeout(_)
-    )
 }
 
 fn empty_message(app: &App, sources: &[SearchProgress]) -> &'static str {
@@ -215,8 +204,10 @@ fn empty_message(app: &App, sources: &[SearchProgress]) -> &'static str {
         "Введите запрос на экране «Поиск» (/)"
     } else if sources.is_empty() {
         "Проверьте вкладку «Источники»"
-    } else if sources.iter().all(failed) {
-        "Все источники недоступны.\nПроверьте вкладку «Источники»"
+    } else if sources.iter().all(|p| p.state.issue().is_some()) {
+        "Все источники недоступны.\nПричины на вкладке «Журнал»"
+    } else if sources.iter().any(|p| p.state.issue().is_some()) {
+        "Часть источников недоступна.\nУ остальных совпадений нет."
     } else {
         "Совпадений нет. Уточните запрос (/)"
     }
@@ -277,6 +268,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App, sources: &[SearchProgress],
             SearchState::Done(t) => ("готово", t),
             SearchState::Failed(t) => ("! ошибка", t),
             SearchState::Timeout(t) => ("! таймаут", t),
+            SearchState::Problem(t, issue) => (issue.label(), t),
         };
         let state = format!("{:<12} {label}", source.source.as_str());
         let stats = format!("{:>5} {:>8}", source.records, elapsed_label(elapsed));

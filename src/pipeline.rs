@@ -35,8 +35,8 @@ use crate::publication;
 use crate::quality::{is_worse_than_claim, rank_candidates};
 use crate::queue::{Session, Ticket, matches_recording};
 use crate::sources::{
-    CandidateObserver, Query, QueryItem, SearchObserver, Source, SourceStatus, enabled_in,
-    skip_reason,
+    CandidateObserver, Query, QueryItem, SearchObserver, Source, SourceIssue, SourceStatus,
+    enabled_in, skip_reason,
 };
 
 /// Search, candidate ranking and verified downloading over the enabled sources.
@@ -75,8 +75,7 @@ pub struct DownloadResult {
 pub struct CandidateReport {
     /// Ranked candidates from every source that answered.
     pub candidates: Vec<Candidate>,
-    /// One `(source, reason)` per source that failed; the chain is flattened
-    /// with `{:#}`, so the reason alone tells the whole story.
+    /// One `(source, reason)` per failed source, in registration order.
     pub errors: Vec<(SourceId, String)>,
     pub transient_error: bool,
     /// Candidates that ranking threw away, each with the reason it was
@@ -85,8 +84,7 @@ pub struct CandidateReport {
 }
 
 impl CandidateReport {
-    /// Why nothing can be downloaded, naming every source that failed with its
-    /// whole cause chain (flattened with `{:#}`).
+    /// Why nothing can be downloaded, naming every source that failed.
     ///
     /// This is the text shown when no candidate survived; it says "у трека …
     /// нет доступных потоков" instead of a generic "no candidate".
@@ -467,7 +465,10 @@ impl Pipeline {
                     accumulated.extend(found.iter().cloned());
                     observer.on_partial(id, &accumulated, total);
                 }
-                Err(err) => observer.on_source_error(id, &format!("{err:#}")),
+                Err(err) => {
+                    let issue = SourceIssue::classify(err);
+                    observer.on_source_error(id, &issue.message(err));
+                }
             }
             answered.push((position, id, outcome));
         }
@@ -482,7 +483,8 @@ impl Pipeline {
                 Ok(found) => report.candidates.extend(found),
                 Err(err) => {
                     report.transient_error |= transient(&err);
-                    report.errors.push((id, format!("{err:#}")));
+                    let reason = SourceIssue::classify(&err).message(&err);
+                    report.errors.push((id, reason));
                 }
             }
         }

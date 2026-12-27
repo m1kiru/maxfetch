@@ -12,6 +12,7 @@ pub mod bandcamp;
 pub mod beatport;
 pub mod deezer;
 pub mod deezer_crypto;
+mod diagnostics;
 pub mod jamendo;
 pub mod oauth;
 pub mod qobuz;
@@ -22,6 +23,8 @@ pub mod telegram;
 pub mod tidal;
 pub mod torrent;
 pub mod youtube;
+
+pub use diagnostics::SourceIssue;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -112,6 +115,18 @@ pub enum SearchState {
     Done(Duration),
     Failed(Duration),
     Timeout(Duration),
+    Problem(Duration, SourceIssue),
+}
+
+impl SearchState {
+    pub fn issue(self) -> Option<SourceIssue> {
+        match self {
+            Self::Failed(_) => Some(SourceIssue::Other),
+            Self::Timeout(_) => Some(SourceIssue::Timeout),
+            Self::Problem(_, issue) => Some(issue),
+            Self::Waiting(_) | Self::Done(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
