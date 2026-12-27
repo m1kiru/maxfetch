@@ -29,7 +29,33 @@ pub struct ReleaseGroup {
     pub kind: GroupKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatchBasis {
+    Isrc,
+    TagsAndDuration,
+    Tags,
+}
+
 impl ReleaseGroup {
+    /// The evidence shared by all members, not just the primary release.
+    pub(crate) fn match_basis(&self) -> Option<MatchBasis> {
+        if self.kind != GroupKind::Release || self.members.len() < 2 {
+            return None;
+        }
+        let first = &self.members[0];
+        if code_chars(first).next().is_some()
+            && self.members[1..]
+                .iter()
+                .all(|r| code_chars(first).eq(code_chars(r)))
+        {
+            Some(MatchBasis::Isrc)
+        } else if self.members.iter().all(|r| duration(r).is_some()) {
+            Some(MatchBasis::TagsAndDuration)
+        } else {
+            Some(MatchBasis::Tags)
+        }
+    }
+
     /// A container group standing for a whole album or playlist.
     ///
     /// `primary` carries the container: its `source_item_id` is the album or
@@ -71,7 +97,7 @@ pub fn is_known_version_marker(text: &str) -> bool {
     KNOWN_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-fn strip_bracketed_markers(s: &str) -> String {
+fn strip_bracketed_markers(s: &str, ignore: fn(&str) -> bool) -> String {
     let mut out = s.to_string();
     let mut cursor = 0;
     loop {
@@ -94,8 +120,7 @@ fn strip_bracketed_markers(s: &str) -> String {
             i += 1;
         }
         let Some((st, en)) = found else { break };
-        let inner = out[st + 1..en].to_string();
-        if is_known_version_marker(&inner) {
+        if ignore(&out[st + 1..en]) {
             out.replace_range(st..=en, " ");
             cursor = st;
         } else {
@@ -126,9 +151,23 @@ fn strip_numeric_remaster_suffix(s: &str) -> String {
 pub fn norm(s: &str) -> String {
     let nfc: String = s.nfc().collect();
     let lower = nfc.to_lowercase();
-    let no_brackets = strip_bracketed_markers(&lower);
-    let no_suffix = strip_numeric_remaster_suffix(&no_brackets);
-    let spaced: String = no_suffix
+    let no_brackets = strip_bracketed_markers(&lower, is_known_version_marker);
+    words(&strip_numeric_remaster_suffix(&no_brackets))
+}
+
+// Unlike library keys, search results must retain the edition and remix name.
+fn recording_title(title: &str) -> String {
+    let lower = title.nfc().collect::<String>().to_lowercase();
+    words(&strip_bracketed_markers(&lower, |label| {
+        matches!(
+            label.trim(),
+            "official audio" | "official video" | "official music video"
+        )
+    }))
+}
+
+fn words(text: &str) -> String {
+    let spaced: String = text
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c.is_whitespace() {
@@ -150,40 +189,69 @@ pub fn match_key(r: &Release) -> String {
     format!("{}|{}|{}", norm(&r.artist), norm(&r.title), album)
 }
 
-/// Cached comparison keys for one release, mirroring what `same_release`
-/// compared (greedy first-match grouping, non-transitive semantics).
+fn code_chars(r: &Release) -> impl Iterator<Item = char> {
+    r.isrc
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn duration(r: &Release) -> Option<f64> {
+    r.duration_sec.filter(|t| t.is_finite() && *t > 0.0)
+}
+
 struct ReleaseKeys {
     isrc: Option<String>,
-    match_key: String,
-    artist_title_key: String,
-    duration_sec: Option<f64>,
+    artist_title: String,
+    album: String,
+    duration: Option<f64>,
 }
 
 impl ReleaseKeys {
     fn new(r: &Release) -> Self {
+        let code: String = code_chars(r).collect();
         ReleaseKeys {
-            isrc: r.isrc.clone(),
-            match_key: match_key(r),
-            artist_title_key: artist_title_key(r),
-            duration_sec: r.duration_sec,
+            isrc: (!code.is_empty()).then_some(code),
+            artist_title: format!("{}|{}", norm(&r.artist), recording_title(&r.title)),
+            album: r.album.as_deref().map(norm).unwrap_or_default(),
+            duration: duration(r),
         }
     }
 }
 
-fn keys_match(a: &ReleaseKeys, b: &ReleaseKeys, tol: f64) -> bool {
-    match (&a.isrc, &b.isrc) {
-        (Some(x), Some(y)) => x == y,
-        _ => {
-            if a.match_key == b.match_key {
-                return true;
-            }
-            if a.artist_title_key != b.artist_title_key {
-                return false;
-            }
-            match (a.duration_sec, b.duration_sec) {
-                (Some(x), Some(y)) => (x - y).abs() <= tol,
-                _ => false,
-            }
+#[derive(Default)]
+struct GroupBuilder<'a> {
+    members: Vec<usize>,
+    isrc: Option<&'a str>,
+    lengths: Option<(f64, f64)>,
+}
+
+impl<'a> GroupBuilder<'a> {
+    fn accepts(&self, key: &ReleaseKeys, keys: &[ReleaseKeys], tolerance: f64) -> bool {
+        if let (Some(a), Some(b)) = (self.isrc, key.isrc.as_deref()) {
+            return a == b;
+        }
+        // A missing code or an intermediate length must not bridge two recordings.
+        if let (Some((min, max)), Some(t)) = (self.lengths, key.duration)
+            && max.max(t) - min.min(t) > tolerance
+        {
+            return false;
+        }
+        self.members.iter().any(|&i| {
+            let other = &keys[i];
+            let both_timed = other.duration.is_some() && key.duration.is_some();
+            other.artist_title == key.artist_title && (other.album == key.album || both_timed)
+        })
+    }
+
+    fn push(&mut self, index: usize, key: &'a ReleaseKeys) {
+        self.members.push(index);
+        self.isrc = self.isrc.or(key.isrc.as_deref());
+        if let Some(t) = key.duration {
+            let (min, max) = self.lengths.unwrap_or((t, t));
+            self.lengths = Some((min.min(t), max.max(t)));
         }
     }
 }
@@ -218,69 +286,37 @@ fn pick_primary(members: &[Release]) -> Release {
 
 pub fn group_releases(releases: Vec<Release>, duration_tolerance_sec: f64) -> Vec<ReleaseGroup> {
     let keys: Vec<ReleaseKeys> = releases.iter().map(ReleaseKeys::new).collect();
-    // Member indices per group, in group creation order.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    // Group id of each placed release.
-    let mut group_of: Vec<usize> = Vec::with_capacity(releases.len());
-    // Key -> release indices sharing that key (placed releases only).
-    let mut by_isrc: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut by_match_key: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut by_artist_title: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut groups: Vec<GroupBuilder<'_>> = Vec::new();
+    let mut by_isrc: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
 
-    for idx in 0..releases.len() {
-        let k = &keys[idx];
-        // Superset of groups that could match under `keys_match`: candidates
-        // via equal ISRC, equal match key, or equal artist+title key.
-        let mut candidate_groups: Vec<usize> = Vec::new();
-        let mut push_candidates = |map: &HashMap<&str, Vec<usize>>, key: &str| {
-            if let Some(indices) = map.get(key) {
-                candidate_groups.extend(indices.iter().filter_map(|j| group_of.get(*j).copied()));
-            }
-        };
-        if let Some(isrc) = &k.isrc {
-            push_candidates(&by_isrc, isrc);
-        }
-        push_candidates(&by_match_key, &k.match_key);
-        push_candidates(&by_artist_title, &k.artist_title_key);
-        candidate_groups.sort_unstable();
-        candidate_groups.dedup();
-
-        let target = candidate_groups.into_iter().find(|gid| {
-            groups[*gid]
+    for (index, key) in keys.iter().enumerate() {
+        let named = by_name.entry(&key.artist_title).or_default();
+        let exact = key.isrc.as_deref().and_then(|code| by_isrc.get(code));
+        let target = exact.copied().or_else(|| {
+            named
                 .iter()
-                .any(|m| keys_match(&keys[*m], k, duration_tolerance_sec))
+                .copied()
+                .find(|&id| groups[id].accepts(key, &keys, duration_tolerance_sec))
         });
-
-        let gid = match target {
-            Some(gid) => {
-                groups[gid].push(idx);
-                gid
-            }
-            None => {
-                groups.push(vec![idx]);
-                groups.len() - 1
-            }
-        };
-        group_of.push(gid);
-
-        // Only now make this release discoverable to later releases.
-        if let Some(isrc) = &k.isrc {
-            by_isrc.entry(isrc.as_str()).or_default().push(idx);
+        let id = target.unwrap_or_else(|| {
+            groups.push(GroupBuilder::default());
+            groups.len() - 1
+        });
+        groups[id].push(index, key);
+        if let Some(code) = key.isrc.as_deref() {
+            by_isrc.insert(code, id);
         }
-        by_match_key
-            .entry(k.match_key.as_str())
-            .or_default()
-            .push(idx);
-        by_artist_title
-            .entry(k.artist_title_key.as_str())
-            .or_default()
-            .push(idx);
+        if !named.contains(&id) {
+            named.push(id);
+        }
     }
 
     groups
         .into_iter()
-        .map(|member_indices| {
-            let members: Vec<Release> = member_indices
+        .map(|group| {
+            let members: Vec<Release> = group
+                .members
                 .into_iter()
                 .map(|i| releases[i].clone())
                 .collect();

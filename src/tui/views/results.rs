@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use super::dashboard::{Mode, with_queue};
 use super::{columns, hint_style, render_scrollbar, truncate};
-use crate::matching::{GroupKind, ReleaseGroup};
+use crate::matching::{GroupKind, MatchBasis, ReleaseGroup};
 use crate::sources::{SearchProgress, SearchState};
 use crate::tui::{App, plural_ru};
 
@@ -236,6 +236,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App, sources: &[SearchProgress],
         let mut lines = vec![columns(&track.title, &time, width), track.artist.clone()];
         lines.push(metadata(group).join(" · "));
         lines.push(source_names(group));
+        if let Some(basis) = group.match_basis() {
+            let reason = match basis {
+                MatchBasis::Isrc => "ISRC",
+                MatchBasis::TagsAndDuration => "теги и длительность",
+                MatchBasis::Tags => "только теги",
+            };
+            lines.push(format!("Совпадение: {reason}"));
+        }
         if app.search_job.is_none() {
             lines.push(action.into());
         }
