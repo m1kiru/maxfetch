@@ -57,7 +57,10 @@ async fn pipeline_searches_the_catalogue_once_and_preserves_versions() {
         vec![Box::new(source)],
     );
     let text = "Дуэт & Co + Огни / 100%";
-    let groups = pipeline.search(&query(&format!("  {text} "))).await.unwrap();
+    let groups = pipeline
+        .search(&query(&format!("  {text} ")))
+        .await
+        .unwrap();
     assert_eq!(groups.len(), 2);
     let tracks: HashMap<_, _> = groups
         .iter()
@@ -117,7 +120,10 @@ async fn empty_input_does_not_consume_the_catalogue_request() {
     assert!(source.search(&Query::default()).await.unwrap().is_empty());
     assert!(source.search(&query("absent")).await.unwrap().is_empty());
     let url = request.join().unwrap();
-    assert!(url.query_pairs().any(|(k, v)| k == "query" && v == "absent"));
+    assert!(
+        url.query_pairs()
+            .any(|(k, v)| k == "query" && v == "absent")
+    );
 }
 
 #[tokio::test]
