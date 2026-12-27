@@ -15,7 +15,7 @@ fn query(text: &str) -> Query {
     }
 }
 
-fn catalogue(body: Value) -> (QobuzSource, JoinHandle<reqwest::Url>) {
+fn backend(body: Value) -> (HttpQobuzClient, JoinHandle<reqwest::Url>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr());
     let client = HttpQobuzClient {
@@ -32,6 +32,11 @@ fn catalogue(body: Value) -> (QobuzSource, JoinHandle<reqwest::Url>) {
         request.respond(response).unwrap();
         url
     });
+    (client, handle)
+}
+
+fn catalogue(body: Value) -> (QobuzSource, JoinHandle<reqwest::Url>) {
+    let (client, handle) = backend(body);
     let creds = QobuzCredentials {
         app_id: "catalogue-app".into(),
         ..QobuzCredentials::default()
@@ -51,11 +56,10 @@ async fn pipeline_searches_the_catalogue_once_and_preserves_versions() {
         {"title": "Без идентификатора"},
         {"id": 44, "title": "  "}
     ]}}));
-    let pipeline = Pipeline::new(
-        Config::default(),
-        Db::open_in_memory().unwrap(),
-        vec![Box::new(source)],
-    );
+    let mut config = Config::default();
+    config.sources.enabled = vec!["qobuz".into()];
+    let db = Db::open_in_memory().unwrap();
+    let pipeline = Pipeline::new(config, db, vec![Box::new(source)]);
     let text = "Дуэт & Co + Огни / 100%";
     let groups = pipeline
         .search(&query(&format!("  {text} ")))
@@ -92,6 +96,7 @@ async fn an_application_id_alone_allows_metadata_but_not_audio() {
     let (source, request) = catalogue(json!({
         "id": 43, "title": "Огни (Live)", "version": "Live", "performer": {"name": "Дуэт"}
     }));
+    assert_eq!(source.auth_state(), AuthState::NotNeeded);
     assert!(source.capabilities().metadata_only);
     assert!(!source.capabilities().audio);
     let q = Query {
@@ -149,4 +154,33 @@ async fn missing_application_id_is_explained_before_search() {
     let source = QobuzSource::new(Box::new(client), Some(QobuzCredentials::default()));
     let error = source.search(&query("Intro")).await.unwrap_err();
     assert!(error.to_string().contains("app_id"));
+    assert_eq!(source.auth_state(), AuthState::Missing);
+}
+
+#[tokio::test]
+async fn account_search_uses_only_the_application_id() {
+    let (client, request) = backend(json!({"tracks": {"items": [
+        {"id": 55, "title": "Intro", "performer": {"name": "Artist"}}
+    ]}}));
+    let creds = QobuzCredentials {
+        app_id: "catalogue-app".into(),
+        email: "reader@example.invalid".into(),
+        password: "test-only".into(),
+        app_secret: "test-only".into(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = QobuzSource::with_dir(Box::new(client), Some(creds), dir.path());
+    assert!(source.capabilities().audio);
+    let hits = source.search(&query("Intro")).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    let url = request.join().unwrap();
+    assert_eq!(url.path(), "/track/search");
+    let params: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params.len(), 4);
+    assert_eq!(params["app_id"], "catalogue-app");
+    assert_eq!(params["query"], "Intro");
+    assert_eq!(params["limit"], "50");
+    assert_eq!(params["offset"], "0");
+    assert!(source.session.lock().await.is_none());
+    assert!(dir.path().read_dir().unwrap().next().is_none());
 }
