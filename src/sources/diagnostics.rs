@@ -83,7 +83,8 @@ impl SourceIssue {
         let has = |items: &[&str]| items.iter().any(|part| text.contains(part));
         if has(&["таймаут", "timed out", "превышено время ожидания"]) {
             Self::Timeout
-        } else if has(&["слишком много запросов", "too many requests", "flood_wait"]) {
+        } else if has(&["слишком много запросов", "too many requests", "flood_wait"])
+        {
             Self::RateLimit
         } else if has(&[
             "нужна авторизация",
@@ -101,7 +102,8 @@ impl SourceIssue {
             Self::Unsupported
         } else if has(&["connection refused", "soulseek connect failed"]) {
             Self::Network
-        } else if has(&["не удалось запустить yt-dlp", "для поиска укажите app_id"]) {
+        } else if has(&["не удалось запустить yt-dlp", "для поиска укажите app_id"])
+        {
             Self::Configuration
         } else if has(&[
             "непонятный ответ",
