@@ -307,7 +307,7 @@ impl Pipeline {
         let tolerance = self.config.matching.duration_tolerance_sec as f64;
         let search = search::Search::new(&sources, observer, tolerance);
         if sources.is_empty() {
-            for source in &self.sources {
+            for source in self.sources.iter() {
                 let id = source.id();
                 if !enabled_in(&[id], &self.config).is_empty()
                     && skip_reason(source.as_ref()).is_some()
