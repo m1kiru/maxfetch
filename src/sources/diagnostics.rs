@@ -178,3 +178,31 @@ fn sensitive(detail: &str) -> bool {
     .iter()
     .any(|field| lower.contains(field))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlabelled_numbers_are_not_http_statuses() {
+        let error = anyhow::anyhow!("Track 429: take 503, 401 seconds");
+        assert_eq!(SourceIssue::classify(&error), SourceIssue::Other);
+    }
+
+    #[test]
+    fn typed_errors_win_over_the_text_of_the_context() {
+        let error = std::io::Error::from(ErrorKind::TimedOut);
+        let error = anyhow::Error::new(error).context("HTTP 401 in a track title");
+        assert_eq!(SourceIssue::classify(&error), SourceIssue::Timeout);
+        let invalid = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let issue = SourceIssue::classify(&invalid.into());
+        assert_eq!(issue, SourceIssue::InvalidResponse);
+    }
+
+    #[test]
+    fn unclassified_url_errors_never_repeat_the_request() {
+        let error = anyhow::anyhow!("provider returned https://example.invalid/?key=private");
+        let issue = SourceIssue::classify(&error);
+        assert_eq!(issue.message(&error), "ошибка источника");
+    }
+}

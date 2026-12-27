@@ -306,6 +306,16 @@ impl Pipeline {
         let by_text = q.text.is_some();
         let tolerance = self.config.matching.duration_tolerance_sec as f64;
         let search = search::Search::new(&sources, observer, tolerance);
+        if sources.is_empty() {
+            for source in &self.sources {
+                let id = source.id();
+                if !enabled_in(&[id], &self.config).is_empty()
+                    && skip_reason(source.as_ref()).is_some()
+                {
+                    observer.on_source_error(id, SourceIssue::Auth.hint());
+                }
+            }
+        }
 
         // `FuturesUnordered` is what makes the streaming possible: `join_all`
         // would hand back the answers only after the last source finished.

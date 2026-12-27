@@ -36,7 +36,9 @@ use crate::matching::ReleaseGroup;
 use crate::model::{Candidate, Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::soulseek::is_relevant_to;
-use crate::sources::{self, Capabilities, Query, QueryItem, SearchObserver};
+use crate::sources::{
+    self, Capabilities, Query, QueryItem, SearchObserver, SearchProgress, SearchState, SourceIssue,
+};
 
 /// Parsed command line of the `maxfetch` binary.
 #[derive(Debug, Parser)]
@@ -689,8 +691,18 @@ impl Columns {
 pub struct FailedSource {
     /// Which source failed.
     pub source: SourceId,
-    /// Human-readable reason; the chain is flattened with `{:#}`.
+    /// Human-readable reason reported by the source.
     pub error: String,
+}
+
+impl FailedSource {
+    fn line(&self) -> String {
+        format!(
+            "источник {}: ошибка поиска: {}",
+            self.source.as_str(),
+            self.error
+        )
+    }
 }
 
 /// Collector observer for `maxfetch search`: it keeps source failures so the
@@ -701,6 +713,7 @@ pub struct FailedSource {
 #[derive(Debug, Default)]
 pub struct SourceFailures {
     failed: Mutex<Vec<FailedSource>>,
+    progress: Mutex<Vec<SearchProgress>>,
 }
 
 impl SourceFailures {
@@ -714,6 +727,10 @@ impl SourceFailures {
 }
 
 impl SearchObserver for SourceFailures {
+    fn on_progress(&self, sources: &[SearchProgress]) {
+        *self.progress.lock().unwrap() = sources.to_vec();
+    }
+
     fn on_source_error(&self, source: SourceId, error: &str) {
         let mut failed = match self.failed.lock() {
             Ok(guard) => guard,
@@ -733,6 +750,14 @@ impl SearchObserver for SourceFailures {
 /// that carries the failures next to the results, so nothing is silently
 /// dropped. `results` keeps the order the pipeline produced.
 pub fn search_json_payload(groups: &[ReleaseGroup], failed: &[FailedSource]) -> serde_json::Value {
+    search_payload(groups, failed, &[])
+}
+
+fn search_payload(
+    groups: &[ReleaseGroup],
+    failed: &[FailedSource],
+    progress: &[SearchProgress],
+) -> serde_json::Value {
     let rows: Vec<serde_json::Value> = groups
         .iter()
         .map(|group| {
@@ -750,8 +775,14 @@ pub fn search_json_payload(groups: &[ReleaseGroup], failed: &[FailedSource]) -> 
     let failed: Vec<serde_json::Value> = failed
         .iter()
         .map(|failure| {
+            let issue = progress
+                .iter()
+                .find(|p| p.source == failure.source)
+                .and_then(|p| p.state.issue())
+                .unwrap_or_else(|| SourceIssue::from_message(&failure.error));
             serde_json::json!({
                 "source": failure.source.as_str(),
+                "kind": issue.code(),
                 "error": failure.error,
             })
         })
@@ -759,35 +790,59 @@ pub fn search_json_payload(groups: &[ReleaseGroup], failed: &[FailedSource]) -> 
     serde_json::json!({ "results": rows, "failed": failed })
 }
 
+struct SearchReport {
+    groups: Vec<ReleaseGroup>,
+    failed: Vec<FailedSource>,
+    progress: Vec<SearchProgress>,
+}
+
+impl SearchReport {
+    fn answered(&self) -> bool {
+        self.progress
+            .iter()
+            .any(|p| matches!(p.state, SearchState::Done(_)))
+    }
+}
+
+async fn collect_search(pipeline: &Pipeline, query: &Query) -> Result<SearchReport> {
+    let observer = SourceFailures::default();
+    let groups = pipeline.search_observed(query, &observer).await?;
+    Ok(SearchReport {
+        groups,
+        failed: observer.failed.into_inner().unwrap(),
+        progress: observer.progress.into_inner().unwrap(),
+    })
+}
+
 async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
     let query = Query::from_input(text);
-    let failures = SourceFailures::default();
-    let groups = session.pipeline.search_observed(&query, &failures).await?;
-    let failed = failures.failed();
+    let report = collect_search(session.pipeline, &query).await?;
 
     if session.mode.json {
         // Without failures the payload stays the same array as before; only a
         // search with errors switches to an object that carries them.
-        let payload = search_json_payload(&groups, &failed);
+        let payload = search_payload(&report.groups, &report.failed, &report.progress);
         writeln!(session.out, "{}", serde_json::to_string(&payload)?)?;
         return Ok(());
     }
 
     // A failed source never hides the answers of the others, so its warning is
     // printed next to the results, not instead of them.
-    for failure in &failed {
-        session.human(&format!(
-            "источник {}: ошибка поиска: {}",
-            failure.source.as_str(),
-            failure.error
-        ))?;
+    for failure in &report.failed {
+        session.human(&failure.line())?;
     }
 
-    if groups.is_empty() {
-        session.human(&format!("ничего не найдено: {text}"))?;
+    if report.groups.is_empty() {
+        if !report.answered() {
+            session.human("Нет доступных источников. Проверьте настройки.")?;
+        } else if report.failed.is_empty() {
+            session.human(&format!("ничего не найдено: {text}"))?;
+        } else {
+            session.human("Часть источников недоступна, у остальных совпадений нет.")?;
+        }
         return Ok(());
     }
-    for group in &groups {
+    for group in &report.groups {
         session.human(&format!(
             "{} — {}{}",
             group.primary.artist,
@@ -880,8 +935,8 @@ async fn fetch(
                 // for even when no source can answer.
                 planned += 1;
                 session.plan(&label)?;
-                let groups = session.pipeline.search(&query).await?;
-                for group in &groups {
+                let report = search_for_fetch(session, &query).await?;
+                for group in &report.groups {
                     let candidates = session.pipeline.candidates_reporting(group).await;
                     // Ruling 5: a dry run that silently drops a broken source
                     // looks like a source with nothing to offer.
@@ -956,6 +1011,18 @@ pub fn select_for_row(row: &TrackInput, groups: Vec<ReleaseGroup>) -> Vec<Releas
         .collect()
 }
 
+async fn search_for_fetch(session: &mut Session<'_, '_>, query: &Query) -> Result<SearchReport> {
+    let report = collect_search(session.pipeline, query).await?;
+    for failure in &report.failed {
+        if session.mode.ndjson {
+            session.event("source_error", failure.line())?;
+        } else {
+            session.warn(&format!("предупреждение: {}", failure.line()))?;
+        }
+    }
+    Ok(report)
+}
+
 /// Searches `query`, downloads the best candidate of every group and records
 /// the outcome. A rejected download is "not acquired", never an error.
 ///
@@ -969,17 +1036,22 @@ async fn download_groups(
     acquired: &mut Vec<serde_json::Value>,
     failed: &mut usize,
 ) -> Result<()> {
-    let groups = session.pipeline.search(query).await?;
+    let report = search_for_fetch(session, query).await?;
+    let answered = report.answered();
     let groups: Vec<ReleaseGroup> = match request {
-        Some(row) => select_for_row(row, groups),
-        None => groups,
+        Some(row) => select_for_row(row, report.groups),
+        None => report.groups,
     };
 
     if let Some(row) = request
         && groups.is_empty()
     {
         *failed += 1;
-        let reason = "ни один результат поиска не совпал с запрошенным артистом и треком";
+        let reason = if answered {
+            "ни один результат поиска не совпал с запрошенным артистом и треком"
+        } else {
+            "нет доступных источников для поиска"
+        };
         if session.mode.ndjson {
             session.event(
                 "failed",

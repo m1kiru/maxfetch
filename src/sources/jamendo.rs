@@ -9,7 +9,7 @@
 //! `release_from_track`, `candidate_from_track`, `format_of_download`) and
 //! the network stays behind the HTTP client, so the tests never touch it.
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -91,19 +91,22 @@ impl JamendoSource {
     ///
     /// A failing status becomes an error with a readable cause, never a panic.
     async fn get_text(&self, url: &str, what: &str) -> anyhow::Result<String> {
-        let response = self.client.get(url).send().await.map_err(|error| {
-            tracing::warn!(error = %error, url = %url, "jamendo: request failed");
-            anyhow!("Jamendo недоступен: запрос не выполнен ({what})")
-        })?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Jamendo недоступен: запрос не выполнен ({what})"))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            tracing::warn!(status, url = %url, "jamendo: unexpected status");
-            anyhow::bail!("Jamendo вернул ошибку {status} ({what})");
+            anyhow::bail!("Jamendo: HTTP {status} ({what})");
         }
-        response.text().await.map_err(|error| {
-            tracing::warn!(error = %error, url = %url, "jamendo: body read failed");
-            anyhow!("Jamendo: ответ не прочитан ({what})")
-        })
+        response
+            .text()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Jamendo: ответ не прочитан ({what})"))
     }
 
     async fn item_releases(&self, item: &JamendoItem) -> anyhow::Result<Vec<Release>> {

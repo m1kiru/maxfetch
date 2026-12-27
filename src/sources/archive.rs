@@ -11,7 +11,7 @@
 
 use std::cmp::Ordering;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 
@@ -80,18 +80,22 @@ impl ArchiveSource {
     ///
     /// A failing status becomes an error with a readable cause, never a panic.
     async fn get_text(&self, url: &str, what: &str) -> anyhow::Result<String> {
-        let response = self.client.get(url).send().await.map_err(|error| {
-            tracing::warn!(error = %error, url = %url, "archive: request failed");
-            anyhow!("Internet Archive недоступен: запрос не выполнен ({what})")
-        })?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Internet Archive недоступен: запрос не выполнен ({what})"))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(status_error(status, what));
         }
-        response.text().await.map_err(|error| {
-            tracing::warn!(error = %error, url = %url, "archive: answer body unreadable");
-            anyhow!("Internet Archive: тело ответа не прочитано ({what})")
-        })
+        response
+            .text()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Internet Archive: тело ответа не прочитано ({what})"))
     }
 }
 

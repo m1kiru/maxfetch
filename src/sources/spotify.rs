@@ -1061,5 +1061,10 @@ fn is_unauthorized(error: &rspotify::ClientError) -> bool {
 
 /// Wraps a failed API call with a user-facing message.
 fn api_error(error: rspotify::ClientError) -> anyhow::Error {
+    if let rspotify::ClientError::Http(http) = &error
+        && let rspotify::http::HttpError::StatusCode(response) = http.as_ref()
+    {
+        return anyhow!("Spotify: HTTP {}", response.status().as_u16());
+    }
     anyhow!("запрос к Spotify не удался: {error}")
 }
