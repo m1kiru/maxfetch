@@ -108,11 +108,28 @@ pub(crate) fn register_record(
     Ok((outcome, new_id))
 }
 
+fn ensure_scan_ready(db: &Db, root: &Path) -> Result<()> {
+    let interrupted: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM upgrade_pending WHERE root=?1)",
+        [root.to_string_lossy()],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !interrupted,
+        "незавершённая замена: дождитесь окончания или повторите library upgrade --apply"
+    );
+    Ok(())
+}
+
 /// Index audio files under `root` that the database does not know yet.
 ///
 /// Only inserts rows: no deduplication, no `duplicate_of`, no file moves. The
 /// number of inserted rows is returned.
 pub fn scan_library(db: &Db, root: &Path) -> Result<usize> {
+    let canonical = root
+        .canonicalize()
+        .with_context(|| format!("scanning library root {}", root.display()))?;
+    ensure_scan_ready(db, &canonical)?;
     let known: HashSet<String> = db.all_tracks()?.into_iter().map(|row| row.path).collect();
     let mut inserted = 0;
     let mut pending: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -174,8 +191,10 @@ pub fn scan_library(db: &Db, root: &Path) -> Result<usize> {
             if !file_type.is_file() || !is_audio(&path) {
                 continue;
             }
-            let path_str = path.to_string_lossy().into_owned();
-            if known.contains(&path_str) {
+            let Some(path_str) = path.to_str() else {
+                continue;
+            };
+            if known.contains(path_str) {
                 continue;
             }
             let meta = match tags::read_tags(&path) {
@@ -228,13 +247,21 @@ pub fn scan_library(db: &Db, root: &Path) -> Result<usize> {
                 sample_rate: measured.sample_rate,
                 bitrate_kbps: measured.bitrate_kbps,
                 size_bytes: metadata.as_ref().map(|m| m.len()),
-                path: path_str,
+                path: path_str.to_owned(),
                 source: meta.source,
                 acquired_at: acquired_at(metadata.as_ref()),
                 duplicate_of: None,
             };
-            db.insert_track(&record)?;
-            inserted += 1;
+            // Publication can start while the scanner is reading tags.
+            let tx = db.transaction()?;
+            ensure_scan_ready(db, &canonical)?;
+            if db.track_by_path(&path)?.is_none()
+                && path.symlink_metadata().is_ok_and(|file| file.is_file())
+            {
+                db.insert_track(&record)?;
+                inserted += 1;
+            }
+            tx.commit()?;
         }
     }
     Ok(inserted)
