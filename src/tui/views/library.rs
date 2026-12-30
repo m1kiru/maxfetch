@@ -42,7 +42,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
         } else {
             'y'
         };
-        format!("{yes} да · Esc нет · {} · {}", lib.original(), selected.len())
+        format!(
+            "{yes} да · Esc нет · {} · {}",
+            lib.original(),
+            selected.len()
+        )
     } else if lib.note.is_empty() {
         format!("Оригинал: {} · o изменить", lib.original())
     } else {
