@@ -212,3 +212,39 @@ fn upgrade_resume_rechecks_a_newly_available_recording() {
     audio(&path, "sine_44100_s16.flac", "Звезда", "USABC1200001");
     assert_eq!(c.json("upgrade", &["--resume"])["available"], 1);
 }
+
+#[test]
+fn upgrade_lossless_resolution_requires_opt_in_and_respects_lossy_filter() {
+    let c = Collection::new();
+    assert_eq!(c.json("upgrade", &["--apply"])["applied"], 1);
+    audio(
+        &c.masters.join("original.flac"),
+        "sine_48000_s24.flac",
+        "Звезда",
+        "USABC1200001",
+    );
+    assert_eq!(c.json("upgrade", &[])["checked"], 0);
+    let args = ["--hi-res", "--lossy-only"];
+    assert_eq!(c.json("upgrade", &args)["checked"], 0);
+    let args = ["--hi-res", "--apply", "--original", "keep"];
+    assert_eq!(c.json("upgrade", &args)["applied"], 1);
+    let replacement = c.old.with_extension("upgrade.flac");
+    assert!(c.old.with_extension("flac").exists());
+    let audio = maxfetch::probe::probe(&replacement).unwrap();
+    assert_eq!(audio.bit_depth, Some(24));
+    assert_eq!(audio.sample_rate, Some(48000));
+    assert_eq!(c.json("upgrade", &["--hi-res"])["available"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_does_not_write_through_a_redirected_backup_directory() {
+    let c = Collection::new();
+    let external = c.home.path().join("outside");
+    fs::create_dir(&external).unwrap();
+    std::os::unix::fs::symlink(&external, c.root.join(".backup")).unwrap();
+    assert!(!c.run("upgrade", &["--apply"]).status.success());
+    assert!(c.old.exists());
+    assert!(!c.old.with_extension("flac").exists());
+    assert_eq!(fs::read_dir(external).unwrap().count(), 0);
+}

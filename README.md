@@ -80,7 +80,8 @@ cargo install --path .
 Все пути уважают XDG-переменные.
 
 - `$XDG_CONFIG_HOME/maxfetch/config.toml` - настройки, не секреты. Ключи:
-  `library.path`, `sources.enabled`, `matching.duration_tolerance_sec`,
+  `library.path`, `library.upgrade_from`, `library.original`,
+  `sources.enabled`, `matching.duration_tolerance_sec`,
   `download.quality_policy`,
   `matching.require_isrc`, `download.max_concurrency`, `download.retry_attempts`,
   `download.timeout_sec`, `download.stall_timeout_sec`, `youtube.yt_dlp_path`,
@@ -238,6 +239,7 @@ maxfetch fetch [<query>] [--playlist URL] [--spotify-track URL]
                [--spotify-playlist URL] [--page URL] [--soundcloud URL]
                [--input FILE.csv]
 maxfetch library scan
+maxfetch library upgrade [--from DIR] [--apply] [--original backup|keep|delete]
 maxfetch library dedupe [--apply --delete] [--yes]
 maxfetch library list
 maxfetch auth login <source>
@@ -249,6 +251,61 @@ maxfetch config set library <path>
 При `fetch --input` ошибки разбора CSV выводятся отдельно от результатов поиска.
 Код возврата равен `0`, если хотя бы один трек загружен или подтверждён в
 библиотеке. Если все строки пропущены или завершились ошибкой, код ненулевой.
+
+### Повышение качества библиотеки
+
+`library upgrade` сравнивает проиндексированные записи с **отдельным каталогом
+ваших оригиналов**. Подойдёт и смонтированная коллекция. Каталоги не должны
+входить друг в друга. Сетевые источники `fetch` эта команда не опрашивает.
+
+```bash
+maxfetch library scan
+maxfetch library upgrade --from /mnt/masters --limit 20
+maxfetch library upgrade --from /mnt/masters --artist "Автор" --lossless-only --apply
+```
+
+Без `--apply` выводится план, файлы не меняются. `--dry-run` сильнее `--apply`.
+Для постоянной настройки добавьте ключи в существующую секцию `config.toml`:
+
+```toml
+[library]
+upgrade_from = "/mnt/masters"
+original = "backup"
+```
+
+- `--original backup` (по умолчанию) сохраняет оригинал под `.backup/`
+  с тем же относительным путём. `scan` пропускает `.backup` и `.tmp`.
+- `--original keep` оставляет старый файл рядом как дубль. Если расширение то
+  же, новая копия получает суффикс `.upgrade` перед расширением.
+- `--original delete` удаляет оригинал только при `--apply --yes`. Это касается
+  и значения `delete` в конфиге. В режиме `backup` занятый путь не затирается.
+
+`--artist` и `--album` сравнивают полные строки без учёта регистра. `--limit N`
+ограничивает число проверяемых записей после фильтров. `--json` выводит
+`checked`, `available`, `applied`, `skipped`, `failed` и `items`. При ошибках
+отдельных файлов отчёт сохраняется, код выхода ненулевой. `--resume` с первого
+запуска сохраняет в `state.db` контрольные точки на семь дней. Повторный запуск
+пропускает успешные проверки, если не изменились файлы или настройки сравнения.
+Для просмотра и применения точки разные. При этом каталог оригиналов читается
+заново, чтобы найти новые версии.
+
+По умолчанию улучшаются только lossy-записи: переход на lossless или больший
+аудиобитрейт в том же формате. `--lossless-only` требует lossless на выходе,
+`--lossy-only` ограничивает вход. При `download.quality_policy = "ask"` или
+`"lossless_only"` автоматическая замена на lossy отключена. `--hi-res` разрешает
+улучшать lossless, только если разрядность или частота выше, а другая величина
+не уменьшилась. Это сравнение параметров, не распознавание апсемплинга.
+
+Сверяются исполнитель, версия названия, длительность и ISRC. При отсутствии
+кода учитываются также альбом и номер трека. Для записи требуется `ffmpeg`:
+он декодирует результат для проверки, не перекодируя файл. Основной тег и
+встроенные обложки переносятся с оригинала. Если читаемые поля не удаётся
+перенести, замена отменяется. Нестандартные поля, которые не читает библиотека
+тегов, могут остаться только в резервной копии. Идентификатор трека и папка
+альбома не меняются. Нужна файловая система с поддержкой жёстких ссылок.
+При прерывании до фиксации записи следующий `--apply` восстановит оригинал
+из журнала и проверит его заново. При конфликте сначала проверьте файлы,
+не очищайте `.tmp` вручную.
 
 ### Повторная загрузка
 
