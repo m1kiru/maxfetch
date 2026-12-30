@@ -400,6 +400,8 @@ mod tests {
         intent.publish(false).unwrap();
         assert_eq!(fs::read(&old).unwrap(), b"replacement");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
+        let scan = crate::dedup::scan_library(&db, &root);
+        assert!(scan.is_err(), "scan must not index uncommitted files");
         recover(&db, &root).unwrap();
         recover(&db, &root).unwrap();
         assert_eq!(fs::read(old).unwrap(), b"original");

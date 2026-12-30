@@ -39,11 +39,16 @@ fn audio(path: &Path, fixture: &str, title: &str, code: &str) {
 
 impl Collection {
     fn new() -> Self {
+        Self::with_original(|_| {})
+    }
+
+    fn with_original(edit: impl FnOnce(&Path)) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("music");
         let masters = home.path().join("masters");
         let old = root.join("Мой альбом/07 - звезда.mp3");
         audio(&old, "sine_128k.mp3", "Звезда", "USABC1200001");
+        edit(&old);
         audio(
             &masters.join("original.flac"),
             "sine_44100_s16.flac",
@@ -247,4 +252,37 @@ fn upgrade_does_not_write_through_a_redirected_backup_directory() {
     assert!(c.old.exists());
     assert!(!c.old.with_extension("flac").exists());
     assert_eq!(fs::read_dir(external).unwrap().count(), 0);
+}
+
+#[test]
+fn upgrade_preserves_cover_and_personal_comment_across_containers() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lofty::config::WriteOptions;
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::{Picture, PictureType};
+    use lofty::tag::{ItemKey, TagExt};
+
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNIKf8MAAMRAc/6MRcFAAAAAElFTkSuQmCC")
+        .unwrap();
+    let comment = "Мой комментарий (☆▽☆)";
+    let c = Collection::with_original(|path| {
+        let mut picture = Picture::from_reader(&mut png.as_slice()).unwrap();
+        picture.set_pic_type(PictureType::CoverFront);
+        let mut file = lofty::read_from_path(path).unwrap();
+        let tag = file.primary_tag_mut().unwrap();
+        tag.push_picture(picture);
+        tag.insert_text(ItemKey::Comment, comment.into());
+        tag.save_to_path(path, WriteOptions::new()).unwrap();
+    });
+    let original = fs::read(&c.old).unwrap();
+    assert_eq!(c.json("upgrade", &["--apply"])["applied"], 1);
+    let new = lofty::read_from_path(c.old.with_extension("flac")).unwrap();
+    let tag = new.primary_tag().unwrap();
+    assert_eq!(tag.get_string(ItemKey::Comment), Some(comment));
+    assert_eq!(tag.pictures()[0].pic_type(), PictureType::CoverFront);
+    assert_eq!(tag.pictures()[0].data(), png);
+    let saved = c.root.join(".backup/Мой альбом/07 - звезда.mp3");
+    assert_eq!(fs::read(saved).unwrap(), original);
 }

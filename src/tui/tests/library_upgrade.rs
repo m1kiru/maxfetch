@@ -139,3 +139,25 @@ async fn library_upgrade_rejects_a_changed_offer_after_preview() {
         assert!(lib.root.join(name).exists());
     }
 }
+
+#[tokio::test]
+async fn library_upgrade_delete_needs_a_separate_confirmation() {
+    let mut lib = Library::new();
+    lib.preview().await;
+    lib.press(KeyCode::Char('o'));
+    lib.press(KeyCode::Char('o'));
+    lib.press(KeyCode::Char('a'));
+    lib.wait("удалить оригинал").await;
+    lib.press(KeyCode::Char('y'));
+    lib.wait("Замена отменена").await;
+    assert!(lib.root.join("Один.mp3").exists());
+    assert!(lib.root.join("Два.mp3").exists());
+    lib.press(KeyCode::Char('a'));
+    lib.press(KeyCode::Char('D'));
+    lib.wait("Применено: 1").await;
+    assert!(!lib.root.join(".backup").exists());
+    assert_ne!(
+        lib.root.join("Один.mp3").exists(),
+        lib.root.join("Два.mp3").exists()
+    );
+}
