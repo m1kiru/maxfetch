@@ -200,6 +200,30 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_keeps_the_stream_reason_without_request_context() {
+        use crate::sources::soundcloud::{SoundCloudSource, parse_track};
+
+        let src = SoundCloudSource::without_credentials();
+        let input = include_str!("../../tests/fixtures/soundcloud/track_progressive.json");
+        let track = parse_track(input).unwrap();
+        let release = track.release_from_track();
+        for (protocol, kind) in [
+            ("progressive", SourceIssue::Auth),
+            ("unknown", SourceIssue::Unsupported),
+        ] {
+            let mut stream = track.transcodings[0].clone();
+            stream.protocol = protocol.into();
+            let error = src
+                .candidates_from_transcodings(&release, &[stream])
+                .unwrap_err();
+            let reason = error.to_string();
+            let wrapped = error.context("request https://example.invalid/?key=private");
+            assert_eq!(SourceIssue::classify(&wrapped), kind);
+            assert_eq!(kind.message(&wrapped), reason);
+        }
+    }
+
+    #[test]
     fn unclassified_url_errors_never_repeat_the_request() {
         let error = anyhow::anyhow!("provider returned https://example.invalid/?key=private");
         let issue = SourceIssue::classify(&error);
