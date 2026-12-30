@@ -1,0 +1,176 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use maxfetch::model::{Container, Quality, SourceId};
+use maxfetch::tags::{TagMeta, read_tags, write_tags};
+use serde_json::Value;
+
+struct Collection {
+    home: tempfile::TempDir,
+    root: PathBuf,
+    masters: PathBuf,
+    old: PathBuf,
+}
+
+fn audio(path: &Path, fixture: &str, title: &str, code: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::copy(Path::new("tests/fixtures/probe").join(fixture), path).unwrap();
+    let container = Container::from_ext(path.extension().unwrap().to_str().unwrap()).unwrap();
+    let mp3 = container == Container::Mp3;
+    let meta = TagMeta {
+        title: title.into(),
+        artist: "Автор".into(),
+        album: Some(if mp3 { "(☆▽☆)" } else { "Reissue" }.into()),
+        track_no: Some(if mp3 { 7 } else { 2 }),
+        year: Some(2020),
+        isrc: Some(code.into()),
+        quality: Quality {
+            container,
+            lossless: container.is_lossless(),
+            ..Quality::default()
+        },
+        source: SourceId::Bandcamp,
+        acquired_at: String::new(),
+        quality_comment: String::new(),
+    };
+    write_tags(path, &meta).unwrap();
+}
+
+impl Collection {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("music");
+        let masters = home.path().join("masters");
+        let old = root.join("Мой альбом/07 - звезда.mp3");
+        audio(&old, "sine_128k.mp3", "Звезда", "USABC1200001");
+        audio(
+            &masters.join("original.flac"),
+            "sine_44100_s16.flac",
+            "Звезда",
+            "US-ABC-12-00001",
+        );
+        let c = Self {
+            home,
+            root,
+            masters,
+            old,
+        };
+        assert_eq!(c.json("scan", &[])["indexed"], 1);
+        c
+    }
+
+    fn run(&self, action: &str, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_maxfetch"));
+        cmd.env("XDG_CONFIG_HOME", self.home.path())
+            .env("XDG_DATA_HOME", self.home.path())
+            .env("XDG_CACHE_HOME", self.home.path())
+            .args(["--json", "--library"])
+            .arg(&self.root)
+            .args(["library", action]);
+        if action == "upgrade" {
+            cmd.arg("--from").arg(&self.masters);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn json(&self, action: &str, args: &[&str]) -> Value {
+        let out = self.run(action, args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn upgrade_defaults_to_preview_and_preserves_manual_tags_and_track_id() {
+    let c = Collection::new();
+    let original = fs::read(&c.old).unwrap();
+    let before = c.json("list", &[]);
+    for args in [&[][..], &["--dry-run", "--apply"]] {
+        let plan = c.json("upgrade", args);
+        assert_eq!(plan["available"], 1);
+        assert_eq!(plan["applied"], 0);
+        assert_eq!(plan["items"][0]["source"], "local");
+        assert_eq!(fs::read(&c.old).unwrap(), original);
+        assert_eq!(c.json("list", &[]), before);
+        assert!(!c.root.join(".backup").exists());
+    }
+    let result = c.json("upgrade", &["--apply", "--lossless-only"]);
+    assert_eq!(result["applied"], 1);
+    let backup = c.root.join(".backup/Мой альбом/07 - звезда.mp3");
+    assert_eq!(fs::read(backup).unwrap(), original);
+    assert!(!c.old.exists());
+    let new_path = c.old.with_extension("flac");
+    let meta = read_tags(&new_path).unwrap();
+    assert_eq!(meta.album.as_deref(), Some("(☆▽☆)"));
+    assert_eq!(meta.track_no, Some(7));
+    assert!(!meta.quality_comment.contains("source=lossy"));
+    assert_eq!(c.json("scan", &[])["indexed"], 0);
+    let after = c.json("list", &[]);
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["id"], before[0]["id"]);
+    assert_eq!(after[0]["path"], new_path.to_str().unwrap());
+    assert_eq!(after[0]["quality"]["container"], "flac");
+    assert_eq!(c.json("upgrade", &["--apply"])["applied"], 0);
+}
+
+#[test]
+fn upgrade_keep_marks_only_the_original_as_duplicate() {
+    let c = Collection::new();
+    let report = c.json("upgrade", &["--apply", "--original", "keep"]);
+    assert_eq!(report["applied"], 1);
+    assert!(c.old.exists());
+    let rows = c.json("list", &[]);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let old = rows.iter().find(|r| r["quality"]["lossless"] == false).unwrap();
+    let new = rows.iter().find(|r| r["quality"]["lossless"] == true).unwrap();
+    assert_eq!(old["duplicate_of"], new["id"]);
+    assert!(new["duplicate_of"].is_null());
+    assert_eq!(c.json("upgrade", &["--lossy-only"])["checked"], 0);
+}
+
+#[test]
+fn upgrade_delete_requires_both_apply_and_yes() {
+    let c = Collection::new();
+    let args = ["--original", "delete", "--apply"];
+    assert!(!c.run("upgrade", &args).status.success());
+    assert!(c.old.exists());
+    let args = ["--original", "delete", "--yes"];
+    assert_eq!(c.json("upgrade", &args)["applied"], 0);
+    assert!(c.old.exists());
+    let args = ["--original", "delete", "--apply", "--yes"];
+    assert_eq!(c.json("upgrade", &args)["applied"], 1);
+    assert!(!c.old.exists());
+    assert!(!c.root.join(".backup").exists());
+    assert!(c.old.with_extension("flac").exists());
+}
+
+#[test]
+fn upgrade_rejects_other_versions_conflicting_codes_and_unknown_paths() {
+    let c = Collection::new();
+    let file = c.masters.join("original.flac");
+    for (title, isrc) in [("Звезда (Live)", "USABC1200001"), ("Звезда", "USABC1200002")] {
+        audio(&file, "sine_44100_s16.flac", title, isrc);
+        assert_eq!(c.json("upgrade", &["--apply"])["available"], 0);
+        assert!(c.old.exists());
+    }
+    audio(&file, "sine_44100_s16.flac", "Звезда", "USABC1200001");
+    let other = c.old.with_extension("flac");
+    fs::write(&other, b"unrelated").unwrap();
+    assert!(!c.run("upgrade", &["--apply"]).status.success());
+    assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+    assert!(c.old.exists());
+}
+
+#[test]
+fn upgrade_filters_before_limit_and_resumes_without_rechecking() {
+    let c = Collection::new();
+    let args = ["--artist", "другой", "--limit", "1"];
+    assert_eq!(c.json("upgrade", &args)["checked"], 0);
+    let args = ["--artist", "автор", "--album", "(☆▽☆)", "--resume"];
+    assert_eq!(c.json("upgrade", &args)["checked"], 1);
+    assert_eq!(c.json("upgrade", &args)["checked"], 0);
+    let args = ["--apply", "--resume"];
+    assert_eq!(c.json("upgrade", &args)["applied"], 1);
+}
