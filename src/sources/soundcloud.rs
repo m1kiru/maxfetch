@@ -630,35 +630,27 @@ pub fn search_arg(query: &str, limit: u32) -> String {
     format!("scsearch{limit}:{query}")
 }
 
-/// Reads track ids out of a `yt-dlp -J` body: the top-level `id` first, then
-/// every `entries[].id` in document order. Ids arrive as strings; values that
-/// do not parse as `u64` (for example the `scsearch10:...` search id) are
-/// skipped silently. A missing `entries` is fine: that is the single-track
-/// shape.
+fn ytdlp_tracks(value: &Value) -> impl Iterator<Item = (usize, u64)> + '_ {
+    let entries: &[Value] = match value.get("entries") {
+        Some(Value::Array(entries)) => entries,
+        Some(_) => &[],
+        None => std::slice::from_ref(value),
+    };
+    entries.iter().enumerate().filter_map(|(index, entry)| {
+        let id = match entry.get("id")? {
+            Value::String(text) => text.parse().ok()?,
+            number => number.as_u64()?,
+        };
+        Some((index + 1, id))
+    })
+}
+
+/// A set's own numeric id belongs to the set, not to a track.
 pub fn parse_ytdlp_ids(json: &str) -> Vec<u64> {
     let Ok(value) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
     };
-    let mut ids = Vec::new();
-    if let Some(id) = value
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| id.parse().ok())
-    {
-        ids.push(id);
-    }
-    if let Some(entries) = value.get("entries").and_then(Value::as_array) {
-        for entry in entries {
-            if let Some(id) = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| id.parse().ok())
-            {
-                ids.push(id);
-            }
-        }
-    }
-    ids
+    ytdlp_tracks(&value).map(|(_, id)| id).collect()
 }
 
 /// The original file `yt-dlp -J` reported for a track.
@@ -1153,9 +1145,20 @@ impl SoundCloudSource {
                 return Ok(Vec::new());
             }
         };
+        let album = match json.get("album_type").and_then(Value::as_str) {
+            Some("album" | "ep") if json.get("entries").is_some() => json
+                .get("album")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty()),
+            _ => None,
+        };
         let mut releases = Vec::new();
-        for id in parse_ytdlp_ids(&json.to_string()) {
-            releases.push(self.fetch_track(&id.to_string()).await?);
+        for (position, id) in ytdlp_tracks(&json) {
+            let mut release = self.fetch_track(&id.to_string()).await?;
+            if let Some(name) = album {
+                fill_album(&mut release, Some(name), u32::try_from(position).ok());
+            }
+            releases.push(release);
         }
         Ok(releases)
     }
