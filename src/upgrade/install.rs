@@ -31,7 +31,8 @@ fn copy_tags(old: &Path, new: &Path, quality: &Quality) -> Result<()> {
                 .text()
                 .is_some_and(|s| s.starts_with("maxfetch: source=lossy;"))
     });
-    let target = tag_type_for_container(quality.container).context("формат не поддерживает теги")?;
+    let target =
+        tag_type_for_container(quality.container).context("формат не поддерживает теги")?;
     if tag.tag_type() != target {
         let count = tag.items().len();
         tag.re_map(target);
@@ -39,7 +40,9 @@ fn copy_tags(old: &Path, new: &Path, quality: &Quality) -> Result<()> {
     }
     tag.save_to_path(new, WriteOptions::new())?;
     let saved = lofty::read_from_path(new)?;
-    let saved = saved.tag(target).context("не удалось прочитать новые теги")?;
+    let saved = saved
+        .tag(target)
+        .context("не удалось прочитать новые теги")?;
     for item in tag.items() {
         ensure!(
             saved
@@ -68,7 +71,15 @@ fn verify_audio(config: &Config, old: &TrackRecord, staged: &Path, offer: &Offer
         "изменились параметры аудио"
     );
     let output = Command::new(&config.media.ffmpeg_path)
-        .args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i"])
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
         .arg(staged)
         .args(["-map", "0:a:0", "-progress", "pipe:1", "-f", "null", "-"])
         .output()
@@ -173,7 +184,10 @@ impl Intent {
                 parent.display()
             );
         }
-        ensure!(digest(&self.saved)? == self.old_hash, "изменена копия оригинала");
+        ensure!(
+            digest(&self.saved)? == self.old_hash,
+            "изменена копия оригинала"
+        );
         if self.new.try_exists()? && same_file(&self.new, &self.staged)? {
             ensure!(digest(&self.new)? == self.new_hash, "новый файл изменён");
             fs::remove_file(&self.new)?;
@@ -218,7 +232,10 @@ pub(super) fn recover(db: &Db, root: &Path) -> Result<()> {
             pending.push(intent);
         }
     }
-    tx.execute("DELETE FROM upgrade_pending WHERE root=?1", [root.to_string_lossy()])?;
+    tx.execute(
+        "DELETE FROM upgrade_pending WHERE root=?1",
+        [root.to_string_lossy()],
+    )?;
     tx.commit()?;
     for intent in pending {
         intent.cleanup();
@@ -295,9 +312,15 @@ pub(super) fn apply(
             )? == 1,
             "замена уже отменена"
         );
-        ensure!(db.track_by_path(path)?.as_ref() == Some(row), "индекс изменился");
+        ensure!(
+            db.track_by_path(path)?.as_ref() == Some(row),
+            "индекс изменился"
+        );
         if path != target {
-            ensure!(db.track_by_path(&target)?.is_none(), "путь уже зарегистрирован");
+            ensure!(
+                db.track_by_path(&target)?.is_none(),
+                "путь уже зарегистрирован"
+            );
         }
         let q = &offer.quality;
         let size = fs::metadata(&intent.staged)?.len();
@@ -325,7 +348,9 @@ pub(super) fn apply(
         }
         db.log_download(row.source, Some(row.id), "upgraded", Some("local"))?;
         intent.publish(keep)?;
-        let updated = db.track_by_path(&target)?.context("нет записи после замены")?;
+        let updated = db
+            .track_by_path(&target)?
+            .context("нет записи после замены")?;
         verify_registered(&updated).context("проверка после замены")?;
         tx.commit()?;
         Ok(())

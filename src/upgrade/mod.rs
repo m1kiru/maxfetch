@@ -146,7 +146,9 @@ fn audio_quality(row: &TrackRecord) -> Result<Quality> {
     let mut quality = row.quality();
     if !quality.lossless {
         // File size also counts embedded artwork and padding.
-        quality.bitrate_kbps = lofty::read_from_path(&row.path)?.properties().audio_bitrate();
+        quality.bitrate_kbps = lofty::read_from_path(&row.path)?
+            .properties()
+            .audio_bitrate();
     }
     Ok(quality)
 }
@@ -154,7 +156,10 @@ fn audio_quality(row: &TrackRecord) -> Result<Quality> {
 fn checked_file(root: &Path, path: &Path) -> Result<PathBuf> {
     let relative = path.strip_prefix(root)?;
     let resolved = path.canonicalize()?;
-    ensure!(resolved == root.canonicalize()?.join(relative), "ссылка в пути");
+    ensure!(
+        resolved == root.canonicalize()?.join(relative),
+        "ссылка в пути"
+    );
     ensure!(fs::symlink_metadata(path)?.is_file(), "необычный файл");
     Ok(resolved)
 }
@@ -262,7 +267,10 @@ pub(crate) fn check(
     let policy = opts.original.unwrap_or(config.library.original);
     let root = &config.library.path;
     if opts.apply {
-        ensure!(policy != Original::Delete || opts.yes, "для удаления нужен --yes");
+        ensure!(
+            policy != Original::Delete || opts.yes,
+            "для удаления нужен --yes"
+        );
         install::recover(db, root)?;
     }
     let mut report = Report::default();
@@ -327,7 +335,9 @@ pub(crate) fn check(
             error: None,
         };
         let outcome = best(config, opts, dir, &row, matches).and_then(|offer| {
-            if opts.apply && let Some(selection) = selected {
+            if opts.apply
+                && let Some(selection) = selected
+            {
                 ensure!(selection.get(&row.id) == Some(&offer), "план изменился");
             }
             item.offer = offer;

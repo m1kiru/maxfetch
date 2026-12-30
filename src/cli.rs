@@ -1245,7 +1245,11 @@ fn library(
                         (_, Some(err)) => format!("ошибка: {err}"),
                         (Some(offer), _) => format!(
                             "{} {} ({})",
-                            if item.applied { "обновлён:" } else { "доступно:" },
+                            if item.applied {
+                                "обновлён:"
+                            } else {
+                                "доступно:"
+                            },
                             show_quality(&offer.quality),
                             offer.path.display()
                         ),
