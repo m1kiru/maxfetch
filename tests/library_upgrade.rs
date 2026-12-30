@@ -183,3 +183,32 @@ fn upgrade_filters_before_limit_and_resumes_without_rechecking() {
     let args = ["--apply", "--resume"];
     assert_eq!(c.json("upgrade", &args)["applied"], 1);
 }
+
+#[test]
+fn upgrade_does_not_clobber_existing_backup_or_cross_library_boundaries() {
+    let c = Collection::new();
+    let original = fs::read(&c.old).unwrap();
+    let backup = c.root.join(".backup/Мой альбом/07 - звезда.mp3");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, b"other recording").unwrap();
+    let out = c.run("upgrade", &["--apply"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&backup).unwrap(), b"other recording");
+    assert_eq!(fs::read(&c.old).unwrap(), original);
+    assert!(!c.old.with_extension("flac").exists());
+    fs::remove_file(backup).unwrap();
+    let args = ["--library", c.masters.to_str().unwrap(), "--apply"];
+    assert_eq!(c.json("upgrade", &args)["checked"], 0);
+    assert_eq!(fs::read(&c.old).unwrap(), original);
+}
+
+#[test]
+fn upgrade_resume_rechecks_a_newly_available_recording() {
+    let c = Collection::new();
+    let path = c.masters.join("original.flac");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(c.json("upgrade", &["--resume"])["available"], 0);
+    assert_eq!(c.json("upgrade", &["--resume"])["skipped"], 1);
+    audio(&path, "sine_44100_s16.flac", "Звезда", "USABC1200001");
+    assert_eq!(c.json("upgrade", &["--resume"])["available"], 1);
+}

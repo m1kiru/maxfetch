@@ -323,7 +323,7 @@ pub(super) fn apply(
             );
         }
         let q = &offer.quality;
-        let size = fs::metadata(&intent.staged)?.len();
+        let size = i64::try_from(fs::metadata(&intent.staged)?.len())?;
         tx.execute(
             "UPDATE tracks SET path=?1, lossless=?2, container=?3, bit_depth=?4,
              sample_rate=?5, bitrate_kbps=?6, size_bytes=?7, duration_sec=?8,
@@ -360,4 +360,50 @@ pub(super) fn apply(
         Err(_) => recover(db, library)?,
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_recovery_restores_a_replaced_file_before_sql_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let old = root.join("song.mp3");
+        let tmp = directory(&root, Path::new(".tmp/upgrade")).unwrap();
+        let saved = tmp.join("saved");
+        let staged = tmp.join("new.mp3");
+        let backup = directory(&root, Path::new(".backup"))
+            .unwrap()
+            .join("song.mp3");
+        fs::write(&old, b"original").unwrap();
+        fs::write(&staged, b"replacement").unwrap();
+        fs::hard_link(&old, &saved).unwrap();
+        let intent = Intent {
+            old: old.clone(),
+            new: old.clone(),
+            backup: Some(backup.clone()),
+            old_hash: digest(&saved).unwrap(),
+            new_hash: digest(&staged).unwrap(),
+            saved,
+            staged,
+        };
+        let json = serde_json::to_string(&intent).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO upgrade_pending VALUES (1, ?1, ?2)",
+                params![root.to_string_lossy(), json],
+            )
+            .unwrap();
+        intent.publish(false).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"replacement");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        recover(&db, &root).unwrap();
+        recover(&db, &root).unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"original");
+        assert!(!backup.exists());
+        assert!(!tmp.exists());
+    }
 }
