@@ -198,3 +198,60 @@ async fn explicit_playlist_keeps_distinct_editions() {
     let (summary, _) = run_fetch(&pipeline, request).await;
     assert_eq!(summary["acquired"], 2);
 }
+
+#[tokio::test]
+async fn csv_reuses_a_verified_alternative_even_if_it_is_not_first_anymore() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = vec![edition("Collection", 120.0), edition("Studio", 145.0)];
+    let (pipeline, attempts) = catalogue(dir.path(), releases);
+    run_fetch(&pipeline, csv(dir.path(), "Artist,Track,Studio")).await;
+    let (summary, _) = run_fetch(&pipeline, csv(dir.path(), "Artist,Track")).await;
+    assert_eq!(attempts.lock().unwrap().as_slice(), ["Studio"]);
+    assert_eq!(summary["acquired"], 0);
+    assert_eq!(summary["existing"], 1);
+    assert_eq!(pipeline.db().all_tracks().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn csv_exact_recording_beats_a_partial_title_in_an_earlier_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut partial = edition("Collection", 140.0);
+    partial.title = "Track 2".into();
+    let (pipeline, attempts) = catalogue(dir.path(), vec![partial, edition("Studio", 160.0)]);
+    let (summary, _) = run_fetch(&pipeline, csv(dir.path(), "Artist,Track")).await;
+    assert_eq!(attempts.lock().unwrap().as_slice(), ["Studio"]);
+    assert_eq!(summary["tracks"][0]["title"], "Track");
+}
+
+#[tokio::test]
+async fn csv_recording_code_excludes_conflicting_editions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = edition("Collection", 140.0);
+    other.isrc = Some("FR123400002".into());
+    let mut wanted = edition("Studio", 160.0);
+    wanted.isrc = Some("FR123400001".into());
+    let (pipeline, attempts) = catalogue(dir.path(), vec![other, wanted]);
+    let request = csv(dir.path(), "Artist,Track,,fr-123-40-0001");
+    run_fetch(&pipeline, request).await;
+    let request = csv(dir.path(), "Artist,Track,,FR123499999");
+    let (miss, _) = run_fetch(&pipeline, request).await;
+    assert_eq!(attempts.lock().unwrap().as_slice(), ["Studio"]);
+    assert_eq!(miss["failed"], 1);
+    assert_eq!(miss["acquired"], 0);
+}
+
+#[tokio::test]
+async fn csv_preserves_separate_rows_and_reports_one_outcome_per_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut next = edition("other", 160.0);
+    next.title = "Another".into();
+    let releases = vec![edition("first", 140.0), edition("second", 170.0), next];
+    let (pipeline, _) = catalogue(dir.path(), releases);
+    let request = csv(dir.path(), "Artist,Track\nArtist,Another\nArtist,Missing");
+    let (summary, events) = run_fetch(&pipeline, request).await;
+    assert_eq!(summary["planned"], 3);
+    assert_eq!(summary["acquired"], 2);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(events.matches("\"event\":\"failed\"").count(), 1);
+    assert_eq!(pipeline.db().all_tracks().unwrap().len(), 2);
+}
