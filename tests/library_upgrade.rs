@@ -123,8 +123,14 @@ fn upgrade_keep_marks_only_the_original_as_duplicate() {
     let rows = c.json("list", &[]);
     let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    let old = rows.iter().find(|r| r["quality"]["lossless"] == false).unwrap();
-    let new = rows.iter().find(|r| r["quality"]["lossless"] == true).unwrap();
+    let old = rows
+        .iter()
+        .find(|r| r["quality"]["lossless"] == false)
+        .unwrap();
+    let new = rows
+        .iter()
+        .find(|r| r["quality"]["lossless"] == true)
+        .unwrap();
     assert_eq!(old["duplicate_of"], new["id"]);
     assert!(new["duplicate_of"].is_null());
     assert_eq!(c.json("upgrade", &["--lossy-only"])["checked"], 0);
@@ -150,7 +156,10 @@ fn upgrade_delete_requires_both_apply_and_yes() {
 fn upgrade_rejects_other_versions_conflicting_codes_and_unknown_paths() {
     let c = Collection::new();
     let file = c.masters.join("original.flac");
-    for (title, isrc) in [("Звезда (Live)", "USABC1200001"), ("Звезда", "USABC1200002")] {
+    for (title, isrc) in [
+        ("Звезда (Live)", "USABC1200001"),
+        ("Звезда", "USABC1200002"),
+    ] {
         audio(&file, "sine_44100_s16.flac", title, isrc);
         assert_eq!(c.json("upgrade", &["--apply"])["available"], 0);
         assert!(c.old.exists());
