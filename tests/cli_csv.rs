@@ -235,3 +235,29 @@ fn rows_progress_reaches_the_ndjson_stream() {
         assert!(events.contains(step), "missing {step} in: {events}");
     }
 }
+
+#[test]
+fn a_valid_csv_without_downloads_is_not_a_row_parsing_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.csv");
+    fs::write(&path, "artist,title\nExample,Suite\n").unwrap();
+    let path = path.to_str().unwrap();
+    let args = ["fetch", "--source", "qobuz", "--input", path];
+    let (status, stdout, stderr) = run_binary(&args, &dir);
+    assert!(!status.success());
+    assert!(stdout.contains("нет доступных источников"), "{stdout}");
+    assert!(stderr.contains("не загружено"), "{stderr}");
+    assert!(!stderr.contains("0 строк"), "{stderr}");
+}
+
+#[test]
+fn header_alone_is_reported_as_empty_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.csv");
+    fs::write(&path, "artist,title\n").unwrap();
+    let args = ["fetch", "--dry-run", "--input", path.to_str().unwrap()];
+    let (status, _, stderr) = run_binary(&args, &dir);
+    assert!(!status.success());
+    assert!(stderr.contains("нет строк с треками"), "{stderr}");
+    assert!(!stderr.contains("0 строк"), "{stderr}");
+}

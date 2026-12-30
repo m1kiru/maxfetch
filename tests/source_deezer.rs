@@ -69,20 +69,24 @@ fn release() -> Release {
     }
 }
 
-// The tier lookup must never fail a release: an `arl` the crate rejects
-// locally (the `account()` call never happens, no network is touched) still
-// yields the MP3 128 candidate instead of an error.
 #[tokio::test]
-async fn a_failed_account_lookup_still_yields_the_mp3_candidate() {
+async fn rejected_account_is_not_a_verified_mp3_subscription() {
     let source = DeezerSource::new(DeezerCredentials {
         arl: "FIXTURE_ARL".into(),
         secret: None,
     });
-    let candidates = source.candidates(&release()).await.unwrap();
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].quality, mp3_128_quality());
-    assert_eq!(source.auth_state(), AuthState::Ok);
-    // The tier is resolved once and cached as "no HiFi".
-    let again = source.candidates(&release()).await.unwrap();
-    assert_eq!(again[0].quality, mp3_128_quality());
+    for _ in 0..2 {
+        let error = source.candidates(&release()).await.unwrap_err();
+        assert!(error.to_string().contains("авторизац"), "{error}");
+        assert!(!error.to_string().contains("FIXTURE_ARL"));
+        assert_eq!(source.auth_state(), AuthState::Expired);
+    }
+}
+
+#[tokio::test]
+async fn missing_account_cannot_offer_audio() {
+    let source = DeezerSource::new(DeezerCredentials::default());
+    let result = source.candidates(&release()).await;
+    assert!(result.is_err() || result.unwrap().is_empty());
+    assert_eq!(source.auth_state(), AuthState::Missing);
 }

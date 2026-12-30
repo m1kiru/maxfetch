@@ -11,7 +11,7 @@ use maxfetch::config::{
     BeatportCredentials, Config, Credentials, DeezerCredentials, TidalCredentials,
 };
 use maxfetch::model::SourceId;
-use maxfetch::sources::deezer::{DeezerSource, detail_for_tier};
+use maxfetch::sources::deezer::DeezerSource;
 use maxfetch::sources::{AuthState, Source, registry, source_statuses};
 
 fn options(dir: &tempfile::TempDir, input: &[&str]) -> LoginOptions {
@@ -209,10 +209,12 @@ fn the_stage3_sources_explain_their_missing_sections() {
         Some("Deezer: нужна авторизация (cookie arl протухла)")
     );
 
-    // A live account without HiFi reports the downgrade.
+    // Local configuration alone does not establish a subscription tier.
     let live = DeezerSource::new(DeezerCredentials {
         arl: "FIXTURE_ARL".into(),
         secret: None,
     });
-    assert_eq!(live.status().detail, detail_for_tier(false));
+    let detail = live.status().detail.unwrap();
+    assert!(detail.contains("не проверен"), "{detail}");
+    assert!(!detail.contains("MP3"));
 }

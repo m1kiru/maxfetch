@@ -730,3 +730,45 @@ fn empty_and_unavailable_catalogues_are_different_outcomes() {
     assert!(missing.contains("qobuz") && missing.contains("авторизац"));
     assert!(!missing.contains("ничего не найдено"));
 }
+
+#[test]
+fn direct_video_links_keep_long_recordings_in_search_and_fetch() {
+    for seconds in [1449, 1701] {
+        let video = serde_json::json!({
+            "id": "abc123", "title": "Suite", "artist": "Test", "duration": seconds
+        });
+        let dir = search_tool(&format!("echo '{video}'"));
+        let link = "https://youtu.be/abc123";
+        let args = ["search", "--source", "youtube", "--json", link];
+        let (out, _) = run_binary(&args, &dir);
+        let rows: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows[0]["title"], "Suite", "{out}");
+        let args = ["fetch", "--source", "youtube", "--dry-run", link];
+        let (plan, _) = run_binary(&args, &dir);
+        assert!(plan.contains("Suite"), "{plan}");
+    }
+}
+
+#[test]
+fn youtube_duration_limit_only_filters_known_lengths_in_text_search() {
+    let items = serde_json::json!({"entries": [
+        {"id":"a", "title":"Test - Unknown"},
+        {"id":"b", "title":"Test - Boundary", "duration":900},
+        {"id":"c", "title":"Test - Suite", "duration":1701},
+        {"id":"d", "title":"Test - Broadcast", "duration":10800}
+    ]});
+    let dir = search_tool(&format!("echo '{items}'"));
+    let config = dir.path().join("xdg/maxfetch/config.toml");
+    let default = fs::read_to_string(&config).unwrap();
+    let args = ["search", "--source", "youtube", "--json", "Test"];
+    for (setting, count) in [("", 2), ("1800", 3), ("0", 4)] {
+        if !setting.is_empty() {
+            let content = format!("{default}max_search_duration_sec = {setting}\\n");
+            fs::write(&config, content).unwrap();
+        }
+        let (out, _) = run_binary(&args, &dir);
+        let rows: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), count, "{out}");
+        assert!(out.contains("Boundary") && out.contains("Unknown"));
+    }
+}
