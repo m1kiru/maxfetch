@@ -31,7 +31,7 @@ use crate::dedup::{self, DeletionPlan};
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::links::Link;
-use crate::matching::{GroupKind, ReleaseGroup, norm, recording_title};
+use crate::matching::{GroupKind, ReleaseGroup, isrc_chars, norm, recording_title};
 use crate::model::{Candidate, Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::soulseek::is_relevant_to;
@@ -995,39 +995,51 @@ pub fn row_query(row: &TrackInput) -> Query {
     }
 }
 
-/// Keeps the groups that the row from `--input` actually names.
-///
-/// An ISRC in the row is the strongest evidence available: when any group
-/// carries exactly that ISRC, only those groups survive, so a same-name cover
-/// cannot win. Without an ISRC — or when no source reported one — the fuzzy
-/// artist/title rule of [`is_relevant_to`] decides, which is what a row
-/// without an ISRC always got.
-pub fn select_for_row(row: &TrackInput, groups: Vec<ReleaseGroup>) -> Vec<ReleaseGroup> {
-    if let Some(isrc) = row.isrc.as_deref() {
-        let exact: Vec<ReleaseGroup> = groups
-            .iter()
-            .filter(|group| group.primary.isrc.as_deref() == Some(isrc))
-            .cloned()
-            .collect();
-        if !exact.is_empty() {
-            return exact;
+fn group_isrc(group: &ReleaseGroup) -> Option<&str> {
+    std::iter::once(&group.primary)
+        .chain(&group.members)
+        .filter_map(|release| release.isrc.as_deref())
+        .find(|code| isrc_chars(code).next().is_some())
+}
+
+/// Prefer a confirmed recording over a fuzzy hit, regardless of audio quality.
+/// A missing ISRC permits a name match; a conflicting ISRC does not.
+pub fn select_for_row(row: &TrackInput, mut groups: Vec<ReleaseGroup>) -> Vec<ReleaseGroup> {
+    if let Some(wanted) = row.isrc.as_deref()
+        && isrc_chars(wanted).next().is_some()
+    {
+        let exact = |group: &ReleaseGroup| {
+            group_isrc(group).is_some_and(|code| isrc_chars(code).eq(isrc_chars(wanted)))
+        };
+        if groups.iter().any(exact) {
+            groups.retain(exact);
+            return groups;
         }
+        groups.retain(|group| group_isrc(group).is_none());
     }
-    let mut matches: Vec<_> = groups
-        .into_iter()
-        .filter(|group| is_relevant_to(&row.artist, &row.title, &group.primary))
-        .collect();
+    groups.retain(|group| is_relevant_to(&row.artist, &row.title, &group.primary));
+    let artist = norm(&row.artist);
+    let title = recording_title(&row.title);
+    let exact = |group: &ReleaseGroup| {
+        norm(&group.primary.artist) == artist && recording_title(&group.primary.title) == title
+    };
+    if groups.iter().any(exact) {
+        groups.retain(exact);
+    }
     if let Some(album) = row.album.as_deref() {
         let requested = norm(album);
-        matches.sort_by_key(|group| {
-            !group
+        let on_album = |group: &ReleaseGroup| {
+            group
                 .primary
                 .album
                 .as_deref()
                 .is_some_and(|name| norm(name) == requested)
-        });
+        };
+        if groups.iter().any(on_album) {
+            groups.retain(on_album);
+        }
     }
-    matches
+    groups
 }
 
 async fn search_for_fetch(session: &mut Session<'_, '_>, query: &Query) -> Result<SearchReport> {
@@ -1077,6 +1089,9 @@ fn fetch_targets(
 }
 
 async fn target_candidates(pipeline: &Pipeline, target: &[ReleaseGroup]) -> CandidateReport {
+    if let [single] = target {
+        return pipeline.candidates_reporting(single).await;
+    }
     let mut report = CandidateReport::default();
     for group in target {
         let part = pipeline.candidates_reporting(group).await;
@@ -1085,13 +1100,12 @@ async fn target_candidates(pipeline: &Pipeline, target: &[ReleaseGroup]) -> Cand
         report.rejected.extend(part.rejected);
         report.transient_error |= part.transient_error;
     }
-    if target.len() > 1 {
-        report
-            .candidates
-            .sort_by(|a, b| crate::quality::compare_quality(b, a));
-    }
+    report
+        .candidates
+        .sort_by(|a, b| crate::quality::compare_quality(b, a));
     report
 }
+
 async fn download_groups(
     session: &mut Session<'_, '_>,
     query: &Query,

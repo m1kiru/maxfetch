@@ -636,7 +636,10 @@ impl Pipeline {
         // separate even for an unranked slice, preserving order within each.
         let lossless = candidates.iter().filter(|c| c.quality.lossless);
         let lossy = candidates.iter().filter(|c| !c.quality.lossless);
-        for candidate in lossless.chain(lossy.clone()) {
+        let choices = lossless.chain(lossy.clone());
+        // A previous run may have saved a fallback whose rank has since changed.
+        // Verify every possible library path before starting the first transfer.
+        for candidate in choices.clone() {
             let expected = absolute_path(
                 &self.config.library.path,
                 &candidate.release,
@@ -665,6 +668,9 @@ impl Pipeline {
                     attempts,
                 }));
             }
+        }
+
+        for candidate in choices {
             if !candidate.quality.lossless && lossy_reason.is_none() {
                 if !retryable.is_empty() {
                     retryable.extend(lossy.clone().cloned());
@@ -828,10 +834,9 @@ impl Pipeline {
                 &selected.release,
                 measured.container.as_str(),
             );
-            if final_path != expected
-                && let Some((quality, probe)) = self
-                    .existing_track(&final_path, &selected.release, &measured, round.ticket)
-                    .await?
+            if let Some((quality, probe)) = self
+                .existing_track(&final_path, &selected.release, &measured, round.ticket)
+                .await?
             {
                 return Ok(Outcome::Done(DownloadResult {
                     path: final_path,

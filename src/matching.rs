@@ -190,10 +190,11 @@ pub fn match_key(r: &Release) -> String {
 }
 
 pub(crate) fn code_chars(r: &Release) -> impl Iterator<Item = char> {
-    r.isrc
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
+    isrc_chars(r.isrc.as_deref().unwrap_or_default())
+}
+
+pub(crate) fn isrc_chars(code: &str) -> impl Iterator<Item = char> {
+    code.chars()
         .filter(|c| *c != '-' && !c.is_whitespace())
         .map(|c| c.to_ascii_uppercase())
 }
