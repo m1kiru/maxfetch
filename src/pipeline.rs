@@ -641,7 +641,12 @@ impl Pipeline {
             if (candidate.quality.lossless
                 || self.config.download.quality_policy != QualityPolicy::LosslessOnly)
                 && let Some((quality, probe)) = self
-                    .existing_track(&expected, &candidate.release, &candidate.quality, round.ticket)
+                    .existing_track(
+                        &expected,
+                        &candidate.release,
+                        &candidate.quality,
+                        round.ticket,
+                    )
                     .await?
             {
                 return Ok(Outcome::Done(DownloadResult {
@@ -755,7 +760,10 @@ impl Pipeline {
             let checked = tokio::task::spawn_blocking(move || {
                 let probed = probe(&tmp_path)?;
                 if selected.source == SourceId::SoundCloud {
-                    crate::sources::soundcloud::fill_embedded_album(&mut selected.release, &tmp_path);
+                    crate::sources::soundcloud::fill_embedded_album(
+                        &mut selected.release,
+                        &tmp_path,
+                    );
                 }
                 Ok::<_, anyhow::Error>((probed, selected))
             })

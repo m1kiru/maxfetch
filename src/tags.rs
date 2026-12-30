@@ -51,7 +51,10 @@ pub(crate) fn embedded_album(path: &Path) -> Option<(Option<String>, Option<u32>
     let file = lofty::read_from(&mut input).ok()?;
     let tag = file.primary_tag().or_else(|| file.first_tag())?;
     let album = tag.album().filter(|s| !s.trim().is_empty());
-    Some((album.map(|s| s.into_owned()), tag.track().filter(|n| *n > 0)))
+    Some((
+        album.map(|s| s.into_owned()),
+        tag.track().filter(|n| *n > 0),
+    ))
 }
 
 fn text_item(key: ItemKey, value: String) -> TagItem {

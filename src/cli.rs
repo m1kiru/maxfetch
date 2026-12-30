@@ -853,6 +853,13 @@ async fn search(session: &mut Session<'_, '_>, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct FetchStats {
+    acquired: Vec<serde_json::Value>,
+    existing: Vec<serde_json::Value>,
+    failed: usize,
+}
+
 async fn fetch(
     session: &mut Session<'_, '_>,
     library_root: &Path,
@@ -868,14 +875,13 @@ async fn fetch(
     };
 
     let mut planned = 0usize;
-    let mut acquired: Vec<serde_json::Value> = Vec::new();
-    let mut failed = 0usize;
+    let mut stats = FetchStats::default();
 
     match request {
         Request::Rows(rows, errors) => {
             // A row that could not be parsed is a failed row, not a reason to
             // throw away the rest of the file.
-            failed += errors.len();
+            stats.failed += errors.len();
             let total = rows.len();
             for (index, row) in rows.iter().enumerate() {
                 let step = format!("[{}/{}]", index + 1, total);
@@ -901,7 +907,7 @@ async fn fetch(
                     session.human(&label)?;
                 }
                 let query = row_query(row);
-                download_groups(session, &query, Some(row), &mut acquired, &mut failed).await?;
+                download_groups(session, &query, Some(row), &mut stats).await?;
             }
             for error in &errors {
                 if session.mode.ndjson {
@@ -910,7 +916,7 @@ async fn fetch(
                     session.human(&format!("ошибка: {}", error.message))?;
                 }
             }
-            write_fetch_summary(session, planned, &acquired, failed, dry_run)?;
+            write_fetch_summary(session, planned, &stats, dry_run)?;
 
             if rows.is_empty() {
                 if errors.is_empty() {
@@ -918,7 +924,7 @@ async fn fetch(
                 }
                 anyhow::bail!("CSV: нет корректных строк, ошибок ввода: {}", errors.len());
             }
-            if !dry_run && acquired.is_empty() {
+            if !dry_run && stats.acquired.is_empty() && stats.existing.is_empty() {
                 anyhow::bail!("обработано строк: {planned}, не загружено ни одного трека");
             }
             return Ok(());
@@ -964,12 +970,12 @@ async fn fetch(
                 }
             } else {
                 planned += 1;
-                download_groups(session, &query, None, &mut acquired, &mut failed).await?;
+                download_groups(session, &query, None, &mut stats).await?;
             }
         }
     }
 
-    write_fetch_summary(session, planned, &acquired, failed, dry_run)
+    write_fetch_summary(session, planned, &stats, dry_run)
 }
 
 /// The query of one `--input` row.
@@ -1032,8 +1038,7 @@ async fn download_groups(
     session: &mut Session<'_, '_>,
     query: &Query,
     request: Option<&TrackInput>,
-    acquired: &mut Vec<serde_json::Value>,
-    failed: &mut usize,
+    stats: &mut FetchStats,
 ) -> Result<()> {
     let report = search_for_fetch(session, query).await?;
     let answered = report.answered();
@@ -1046,7 +1051,7 @@ async fn download_groups(
     if let Some(row) = request
         && groups.is_empty()
     {
-        *failed += 1;
+        stats.failed += 1;
         let reason = if report.progress.is_empty() {
             "нет доступных источников для поиска"
         } else if !answered {
@@ -1080,7 +1085,7 @@ async fn download_groups(
 
         if result.path.as_os_str().is_empty() {
             let reason = download_failure_reason(result.reason.as_deref(), &report);
-            *failed += 1;
+            stats.failed += 1;
             if session.mode.ndjson {
                 session.event(
                     "failed",
@@ -1103,6 +1108,13 @@ async fn download_groups(
             "title": group.primary.title,
             "path": result.path,
         });
+        if result.existing {
+            let detail = format!("уже в библиотеке: {}", result.path.display());
+            session.human(&detail)?;
+            session.event("existing", detail)?;
+            stats.existing.push(track);
+            continue;
+        }
         if let Some(why) = result.lossy_reason {
             let detail = format!("{}: {why}, сохранён lossy", group.primary.title);
             session.human(&detail)?;
@@ -1110,7 +1122,7 @@ async fn download_groups(
             track["lossy_reason"] = why.into();
         }
         session.human(&format!("добыто: {}", result.path.display()))?;
-        acquired.push(track);
+        stats.acquired.push(track);
     }
     Ok(())
 }
@@ -1131,26 +1143,32 @@ pub fn download_failure_reason(reason: Option<&str>, report: &CandidateReport) -
 fn write_fetch_summary(
     session: &mut Session<'_, '_>,
     planned: usize,
-    acquired: &[serde_json::Value],
-    failed: usize,
+    stats: &FetchStats,
     dry_run: bool,
 ) -> Result<()> {
-    let acquired_count = acquired.len();
+    let acquired = stats.acquired.len();
+    let existing = stats.existing.len();
+    let failed = stats.failed;
+    let mut totals = format!("добыто: {acquired}, пропущено: {failed}");
+    if existing > 0 {
+        totals.push_str(&format!(", уже в библиотеке: {existing}"));
+    }
     // The event stream and the JSON payload own different channels (`run` points
     // the events at stderr), so `--json --ndjson-progress` yields both.
     if session.mode.ndjson {
-        session.event(
-            "summary",
-            format!("запланировано: {planned}, добыто: {acquired_count}, пропущено: {failed}"),
-        )?;
+        session.event("summary", format!("запланировано: {planned}, {totals}"))?;
     }
     if session.mode.json {
-        let summary = serde_json::json!({
+        let mut summary = serde_json::json!({
             "planned": planned,
-            "acquired": acquired_count,
+            "acquired": acquired,
             "failed": failed,
-            "tracks": acquired,
+            "tracks": stats.acquired,
         });
+        if existing > 0 {
+            summary["existing"] = existing.into();
+            summary["existing_tracks"] = serde_json::to_value(&stats.existing)?;
+        }
         writeln!(session.out, "{}", serde_json::to_string(&summary)?)?;
         return Ok(());
     }
@@ -1159,7 +1177,7 @@ fn write_fetch_summary(
     if dry_run {
         session.human(&format!("запланировано: {planned}"))
     } else {
-        session.human(&format!("добыто: {acquired_count}, пропущено: {failed}"))
+        session.human(&totals)
     }
 }
 
