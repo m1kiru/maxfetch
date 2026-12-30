@@ -22,7 +22,9 @@ use tokio::sync::Mutex;
 use crate::config::{Config, Credentials, SoundCloudCredentials};
 use crate::fetch::{ProgressSink, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceIssue, SourceStatus};
+use crate::sources::{
+    AuthState, Capabilities, Query, QueryItem, Source, SourceIssue, SourceStatus,
+};
 use crate::youtube::run_json;
 
 /// The one `client_id` pattern shared by the scraper and its documentation.
@@ -948,8 +950,9 @@ impl SoundCloudSource {
                     .with_detail("форматы потоков этого трека SoundCloud не поддерживаются"));
             }
             if self.oauth_token.is_empty() {
-                return Err(SourceIssue::Auth
-                    .with_detail("для оригинала SoundCloud нужна авторизация, доступного AAC нет"));
+                return Err(SourceIssue::Auth.with_detail(
+                    "для оригинала SoundCloud нужна авторизация, доступного AAC нет",
+                ));
             }
         }
         let mut candidates = Vec::with_capacity(2);
