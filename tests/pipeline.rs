@@ -1601,7 +1601,10 @@ async fn repeated_download_reuses_only_an_intact_registered_recording() {
     candidate.release = release;
     std::fs::write(&first.path, b"not the registered file").unwrap();
     assert!(pipeline.download_one(&candidate, &NoopSink).await.is_err());
-    assert_eq!(std::fs::read(&first.path).unwrap(), b"not the registered file");
+    assert_eq!(
+        std::fs::read(&first.path).unwrap(),
+        b"not the registered file"
+    );
     std::fs::remove_file(&first.path).unwrap();
     assert!(pipeline.download_one(&candidate, &NoopSink).await.is_err());
     assert!(!first.path.exists());
