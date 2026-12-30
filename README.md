@@ -52,10 +52,10 @@ inputs.maxfetch = {
 [Releases](https://github.com/m1kiru/maxfetch/releases). В каталоге загрузки выполните:
 
 ```sh
-sha256sum -c maxfetch-v0.7.1-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf maxfetch-v0.7.1-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c maxfetch-v0.8.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf maxfetch-v0.8.0-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p ~/.local/bin
-install -m 755 maxfetch-v0.7.1-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
+install -m 755 maxfetch-v0.8.0-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
 ```
 
 Сборка из исходников:
