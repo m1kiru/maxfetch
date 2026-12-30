@@ -8,6 +8,46 @@
 
 ## Установка
 
+### NixOS и Nix (x86_64-linux)
+
+С включёнными `nix-command` и `flakes` можно запустить TUI без установки
+или добавить `maxfetch` в пользовательский профиль:
+
+```sh
+nix run github:m1kiru/maxfetch
+nix profile add github:m1kiru/maxfetch
+```
+
+Flake использует готовый релиз с проверкой SHA-256. `yt-dlp` и `ffmpeg`
+доступны в `PATH` обёртки. Устанавливать Rust или собирать проект не нужно.
+
+Для системной установки добавьте вход в `flake.nix` конфигурации NixOS:
+
+```nix
+inputs.maxfetch = {
+  url = "github:m1kiru/maxfetch";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Передайте `inputs` в модуль через `specialArgs = { inherit inputs; };`
+в `nixpkgs.lib.nixosSystem`. В самом модуле подключите пакет:
+
+```nix
+{ inputs, pkgs, ... }:
+{
+  environment.systemPackages = [
+    inputs.maxfetch.packages.${pkgs.stdenv.hostPlatform.system}.default
+  ];
+}
+```
+
+Чтобы обновить только `maxfetch`, выполните `nix flake update maxfetch` в
+каталоге системной конфигурации и примените её обычным способом. Версию и
+хеш архива в своей конфигурации менять не нужно.
+
+### Архив и исходники
+
 Для Linux x86_64 скачайте архив и файл `.sha256` со страницы
 [Releases](https://github.com/m1kiru/maxfetch/releases). В каталоге загрузки выполните:
 
