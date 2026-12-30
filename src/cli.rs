@@ -38,6 +38,9 @@ use crate::sources::{
     self, Capabilities, Query, QueryItem, SearchObserver, SearchProgress, SearchState, SourceIssue,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Parsed command line of the `maxfetch` binary.
 #[derive(Debug, Parser)]
 #[command(
