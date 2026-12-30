@@ -1568,3 +1568,85 @@ async fn an_existing_library_file_is_never_replaced() {
     assert_eq!(std::fs::read(path).unwrap(), b"original");
     assert!(pipeline.db().all_tracks().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn repeated_download_reuses_only_an_intact_registered_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = rel(SourceId::Soulseek);
+    let fake = Fake::flac(
+        release.source,
+        vec![release.clone()],
+        quality(16, 44100),
+        "sine_44100_s16.flac",
+    );
+    let mut candidate = fake.candidates(&release).await.unwrap().remove(0);
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(fake)],
+    );
+    let first = pipeline.download_one(&candidate, &NoopSink).await.unwrap();
+    let original = std::fs::read(&first.path).unwrap();
+    let tracks = pipeline.db().all_tracks().unwrap();
+    let second = pipeline.download_one(&candidate, &NoopSink).await.unwrap();
+    assert_eq!(second.path, first.path);
+    assert_eq!(second.attempts, 0);
+    assert!(!second.rejected);
+    assert_eq!(second.quality, first.quality);
+    assert_eq!(pipeline.db().all_tracks().unwrap(), tracks);
+
+    candidate.release.isrc = Some("ZZ0000000000".into());
+    assert!(pipeline.download_one(&candidate, &NoopSink).await.is_err());
+    assert_eq!(std::fs::read(&first.path).unwrap(), original);
+    candidate.release = release;
+    std::fs::write(&first.path, b"not the registered file").unwrap();
+    assert!(pipeline.download_one(&candidate, &NoopSink).await.is_err());
+    assert_eq!(std::fs::read(&first.path).unwrap(), b"not the registered file");
+    std::fs::remove_file(&first.path).unwrap();
+    assert!(pipeline.download_one(&candidate, &NoopSink).await.is_err());
+    assert!(!first.path.exists());
+    assert_eq!(pipeline.db().all_tracks().unwrap(), tracks);
+}
+
+#[tokio::test]
+async fn soundcloud_keeps_unicode_album_and_track_number_from_embedded_mp3_tags() {
+    use maxfetch::tags::{read_tags, write_tags};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut release = rel(SourceId::SoundCloud);
+    release.album = None;
+    release.track_no = None;
+    let path = dir.path().join("input.mp3");
+    std::fs::copy(fixture("sine_128k.mp3"), &path).unwrap();
+    let mut tags = read_tags(&path).unwrap();
+    tags.title = release.title.clone();
+    tags.artist = release.artist.clone();
+    tags.album = Some("(☆▽☆)".into());
+    tags.track_no = Some(7);
+    tags.source = release.source;
+    write_tags(&path, &tags).unwrap();
+    assert_eq!(read_tags(&path).unwrap().album, tags.album);
+
+    let mut fake = Fake::flac(
+        release.source,
+        vec![release.clone()],
+        lossy_quality(96, 44100),
+        "sine_128k.mp3",
+    );
+    fake.bytes = std::fs::read(path).unwrap();
+    let candidate = fake.candidates(&release).await.unwrap().remove(0);
+    let pipeline = Pipeline::new(
+        cfg_in(dir.path()),
+        Db::open_in_memory().unwrap(),
+        vec![Box::new(fake)],
+    );
+    let saved = pipeline.download_one(&candidate, &NoopSink).await.unwrap();
+    assert!(saved.path.ends_with("(☆▽☆)/07 Get Lucky.mp3"), "{saved:?}");
+    let saved_tags = read_tags(&saved.path).unwrap();
+    assert_eq!(saved_tags.album, tags.album);
+    assert_eq!(saved_tags.track_no, Some(7));
+    let tracks = pipeline.db().all_tracks().unwrap();
+    assert_eq!(tracks[0].album, tags.album);
+    assert_eq!(tracks[0].track_no, Some(7));
+    assert_eq!(Path::new(&tracks[0].path), saved.path);
+}

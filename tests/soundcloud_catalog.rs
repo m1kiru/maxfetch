@@ -197,3 +197,22 @@ fn the_locator_format_names_the_picked_stream() {
         SoundCloudFormat::Original
     );
 }
+
+#[test]
+fn publisher_album_and_track_number_are_not_discarded_or_renamed() {
+    let mut json: serde_json::Value = serde_json::from_str(&read("soundcloud/track.json")).unwrap();
+    for (album, number) in [("Confused", serde_json::json!(3)), ("(☆▽☆)", "03".into())] {
+        json["publisher_metadata"]["album_title"] = album.into();
+        json["publisher_metadata"]["track_number"] = number;
+        let track = parse_track(&json.to_string()).unwrap();
+        assert_eq!(track.release_from_track().album.as_deref(), Some(album));
+        assert_eq!(track.release_from_track().track_no, Some(3));
+    }
+    json["publisher_metadata"]["album_title"] = " ".into();
+    for invalid in ["0", "-1", "4294967296", "??"] {
+        json["publisher_metadata"]["track_number"] = invalid.into();
+        let release = parse_track(&json.to_string()).unwrap().release_from_track();
+        assert_eq!(release.album, None);
+        assert_eq!(release.track_no, None);
+    }
+}

@@ -398,3 +398,9 @@ async fn a_source_with_an_oauth_token_advertises_lossless() {
     });
     assert!(!SoundCloudSource::new(&cfg, &creds).capabilities().lossless);
 }
+
+#[test]
+fn a_set_id_is_not_the_first_track_of_an_album() {
+    let json = r#"{"id":"999","album_type":"ep","entries":[{"id":"22"},{"id":"33"}]}"#;
+    assert_eq!(parse_ytdlp_ids(json), vec![22, 33]);
+}

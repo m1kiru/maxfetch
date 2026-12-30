@@ -284,3 +284,20 @@ async fn a_track_with_no_usable_transcoding_is_an_error() {
         .unwrap_err();
     assert!(format!("{err}").contains("нет доступных потоков"));
 }
+
+#[test]
+fn missing_account_and_unknown_streams_have_distinct_diagnostics() {
+    let src = SoundCloudSource::without_credentials();
+    let track = parse_track(&fixture("track_progressive.json")).unwrap();
+    let mut stream = track.transcodings[0].clone();
+    stream.protocol = "progressive".into();
+    let error = src
+        .candidates_from_transcodings(&release(), &[stream.clone()])
+        .unwrap_err();
+    assert!(error.to_string().contains("авторизац"), "{error}");
+    stream.protocol = "unknown".into();
+    let error = src
+        .candidates_from_transcodings(&release(), &[stream])
+        .unwrap_err();
+    assert!(error.to_string().contains("не поддержива"), "{error}");
+}
