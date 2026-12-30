@@ -1,4 +1,4 @@
-//! Deduplication: the only place where `tracks` gains new rows.
+//! Deduplication and indexing of new tracks.
 //!
 //! The stage contract has two halves:
 //!
@@ -7,7 +7,7 @@
 //!   tolerance, compares the measured quality and marks the loser with
 //!   `duplicate_of`. Files are never read, renamed or deleted here.
 //! * [`plan_deletion`] is read-only and [`apply_deletion`] is the only function
-//!   in the crate that removes files. It is reached solely through the explicit
+//!   here that removes files. It is reached solely through the explicit
 //!   `library dedupe --apply --delete --yes` command.
 
 use std::cmp::Ordering;
@@ -165,7 +165,7 @@ pub fn scan_library(db: &Db, root: &Path) -> Result<usize> {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                if entry.file_name() == ".tmp" {
+                if entry.file_name() == ".tmp" || entry.file_name() == ".backup" {
                     continue;
                 }
                 pending.push(path);

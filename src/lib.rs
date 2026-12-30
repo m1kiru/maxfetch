@@ -18,4 +18,5 @@ mod queue;
 pub mod sources;
 pub mod tags;
 pub mod tui;
+pub mod upgrade;
 pub mod youtube;

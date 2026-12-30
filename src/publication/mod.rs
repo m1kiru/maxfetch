@@ -38,7 +38,7 @@ pub(crate) struct Prepared {
     intent: Intent,
 }
 
-fn digest(path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn digest(path: &Path) -> Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 64 * 1024];

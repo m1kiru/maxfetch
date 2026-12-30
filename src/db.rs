@@ -208,6 +208,18 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_tracks_isrc     ON tracks(isrc);
              CREATE INDEX IF NOT EXISTS idx_tracks_matchkey ON tracks(match_key);
              CREATE INDEX IF NOT EXISTS idx_tracks_dup      ON tracks(duplicate_of);
+             CREATE TABLE IF NOT EXISTS upgrade_checks (
+               track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+               applying INTEGER NOT NULL,
+               fingerprint BLOB NOT NULL,
+               checked_at INTEGER NOT NULL,
+               PRIMARY KEY (track_id, applying)
+             );
+             CREATE TABLE IF NOT EXISTS upgrade_pending (
+               track_id INTEGER PRIMARY KEY,
+               root TEXT NOT NULL,
+               intent TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS releases (
                key        TEXT PRIMARY KEY,
                match_key  TEXT NOT NULL,

@@ -35,7 +35,7 @@ pub fn lossy_comment(source: SourceId, container: Container, acquired_at: &str) 
     )
 }
 
-fn tag_type_for_container(container: Container) -> Option<TagType> {
+pub(crate) fn tag_type_for_container(container: Container) -> Option<TagType> {
     Some(match container {
         Container::Flac | Container::Opus => TagType::VorbisComments,
         Container::Mp3 => TagType::Id3v2,

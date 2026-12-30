@@ -8,9 +8,7 @@
 //!
 //! Three rules run through the whole module:
 //!
-//! * nothing here deletes a file on its own: the only deletion path is
-//!   [`crate::dedup::apply_deletion`], reached from
-//!   `library dedupe --apply --delete` (plus `--yes` or a confirmation);
+//! * destructive library actions require explicit application and consent;
 //! * `--json` and `--ndjson-progress` own stdout completely, so every line a
 //!   machine consumer reads is data. Diagnostic messages, including the
 //!   credentials-permission warning, go to stderr;
@@ -150,6 +148,8 @@ pub enum LibraryCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Compare indexed tracks with an authorized collection. Preview unless --apply.
+    Upgrade(crate::upgrade::Options),
     /// List every indexed track.
     List,
 }
@@ -1234,6 +1234,42 @@ fn library(
     dry_run: bool,
 ) -> Result<()> {
     match command {
+        LibraryCommand::Upgrade(mut options) => {
+            options.apply &= !dry_run;
+            let report = crate::upgrade::run(session.pipeline, &options)?;
+            if session.mode.json {
+                writeln!(session.out, "{}", serde_json::to_string(&report)?)?;
+            } else {
+                for item in &report.items {
+                    let result = match (&item.offer, &item.error) {
+                        (_, Some(err)) => format!("ошибка: {err}"),
+                        (Some(offer), _) => format!(
+                            "{} {} ({})",
+                            if item.applied { "обновлён:" } else { "доступно:" },
+                            show_quality(&offer.quality),
+                            offer.path.display()
+                        ),
+                        _ => "улучшений нет".to_string(),
+                    };
+                    session.human(&format!(
+                        "{} [{}] → {result}",
+                        item.path,
+                        show_quality(&item.current)
+                    ))?;
+                }
+                session.human(&format!(
+                    "{}Проверено: {} · улучшений: {} · применено: {} · пропущено: {} · ошибок: {}",
+                    if options.apply { "" } else { "План. " },
+                    report.checked,
+                    report.available,
+                    report.applied,
+                    report.skipped,
+                    report.failed
+                ))?;
+            }
+            anyhow::ensure!(report.failed == 0, "ошибок обновления: {}", report.failed);
+            Ok(())
+        }
         LibraryCommand::Scan => {
             let inserted = dedup::scan_library(session.pipeline.db(), library_root)?;
             if session.mode.json {

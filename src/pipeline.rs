@@ -203,6 +203,10 @@ impl Pipeline {
         &self.config.download
     }
 
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// The library database, for callers that record or read tracks.
     pub fn db(&self) -> &Db {
         &self.db

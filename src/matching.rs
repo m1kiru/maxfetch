@@ -156,7 +156,7 @@ pub fn norm(s: &str) -> String {
 }
 
 // Unlike library keys, search results must retain the edition and remix name.
-fn recording_title(title: &str) -> String {
+pub(crate) fn recording_title(title: &str) -> String {
     let lower = title.nfc().collect::<String>().to_lowercase();
     words(&strip_bracketed_markers(&lower, |label| {
         matches!(
@@ -189,7 +189,7 @@ pub fn match_key(r: &Release) -> String {
     format!("{}|{}|{}", norm(&r.artist), norm(&r.title), album)
 }
 
-fn code_chars(r: &Release) -> impl Iterator<Item = char> {
+pub(crate) fn code_chars(r: &Release) -> impl Iterator<Item = char> {
     r.isrc
         .as_deref()
         .unwrap_or_default()

@@ -60,12 +60,27 @@ fn default_ffmpeg_path() -> String {
 pub struct LibraryConfig {
     #[serde(default = "default_library_path")]
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_from: Option<PathBuf>,
+    #[serde(default)]
+    pub original: Original,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Original {
+    #[default]
+    Backup,
+    Keep,
+    Delete,
 }
 
 impl Default for LibraryConfig {
     fn default() -> Self {
         Self {
             path: default_library_path(),
+            upgrade_from: None,
+            original: Original::Backup,
         }
     }
 }
