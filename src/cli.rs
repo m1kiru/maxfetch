@@ -912,15 +912,14 @@ async fn fetch(
             }
             write_fetch_summary(session, planned, &acquired, failed, dry_run)?;
 
-            // Partial success keeps exit 0: the caller can rerun only the rows
-            // that were reported. Only a file where nothing at all was
-            // planned or acquired is a failed run.
-            let processed = if dry_run { planned } else { acquired.len() };
-            if processed == 0 {
-                anyhow::bail!(
-                    "ни одна строка не обработана: {} строк(и) с ошибкой, файл не дал ни одного трека",
-                    errors.len()
-                );
+            if rows.is_empty() {
+                if errors.is_empty() {
+                    anyhow::bail!("CSV: нет строк с треками");
+                }
+                anyhow::bail!("CSV: нет корректных строк, ошибок ввода: {}", errors.len());
+            }
+            if !dry_run && acquired.is_empty() {
+                anyhow::bail!("обработано строк: {planned}, не загружено ни одного трека");
             }
             return Ok(());
         }
@@ -1038,6 +1037,7 @@ async fn download_groups(
 ) -> Result<()> {
     let report = search_for_fetch(session, query).await?;
     let answered = report.answered();
+    let no_hits = report.groups.is_empty();
     let groups: Vec<ReleaseGroup> = match request {
         Some(row) => select_for_row(row, report.groups),
         None => report.groups,
@@ -1047,10 +1047,14 @@ async fn download_groups(
         && groups.is_empty()
     {
         *failed += 1;
-        let reason = if answered {
-            "ни один результат поиска не совпал с запрошенным артистом и треком"
-        } else {
+        let reason = if report.progress.is_empty() {
             "нет доступных источников для поиска"
+        } else if !answered {
+            "поиск завершился ошибкой во всех источниках"
+        } else if no_hits {
+            "ничего не найдено"
+        } else {
+            "ни один результат поиска не совпал с запрошенным артистом и треком"
         };
         if session.mode.ndjson {
             session.event(
