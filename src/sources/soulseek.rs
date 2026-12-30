@@ -6,6 +6,8 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -13,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult};
+use soulseek_rs::{Client, ClientSettings, DownloadStatus, SearchResult, SessionLoss};
+use tokio::sync::watch;
 
 use crate::config::{DownloadConfig, SoulseekCredentials};
 use crate::fetch::{NoopSink, ProgressSink};
@@ -197,11 +200,16 @@ pub fn drain_transfer(
             Ok(DownloadStatus::Failed(Some(message))) => anyhow::bail!("{message}"),
             Ok(DownloadStatus::Failed(None)) => anyhow::bail!("transfer failed"),
             Ok(DownloadStatus::Cancelled) => anyhow::bail!("transfer cancelled"),
-            Ok(DownloadStatus::TimedOut) => anyhow::bail!("transfer timed out"),
-            Err(RecvTimeoutError::Timeout) => {
-                anyhow::bail!("transfer stalled after {}s", stall_timeout.as_secs())
+            Ok(DownloadStatus::TimedOut) => {
+                return Err(io::Error::new(ErrorKind::TimedOut, "transfer timed out").into());
             }
-            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("peer disconnected"),
+            Err(RecvTimeoutError::Timeout) => {
+                let reason = format!("transfer stalled after {}s", stall_timeout.as_secs());
+                return Err(io::Error::new(ErrorKind::TimedOut, reason).into());
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::new(ErrorKind::ConnectionReset, "peer disconnected").into());
+            }
         }
     }
 }
@@ -231,12 +239,8 @@ pub fn download_ranked(
     dest: &Path,
     sink: &dyn ProgressSink,
 ) -> anyhow::Result<PeerCandidate> {
-    if ranked.is_empty() {
-        anyhow::bail!("нет кандидатов со свободными слотами");
-    }
-
     let part = dest.with_extension("part");
-    let mut last_err: Option<(String, anyhow::Error)> = None;
+    let mut last_err = None;
 
     for peer in ranked {
         // The crate streams into `dir/<basename>.part` and renames it to
@@ -261,17 +265,12 @@ pub fn download_ranked(
                 if part.exists() {
                     let _ = std::fs::remove_file(&part);
                 }
-                last_err = Some((peer.username.clone(), err));
+                last_err = Some(err);
             }
         }
     }
 
-    match last_err {
-        // The message stays a plain string so the peer's own text is visible
-        // in `Display`; `anyhow::Context` would hide it behind the outer text.
-        Some((username, err)) => Err(anyhow::anyhow!("peer {username} failed: {err}")),
-        None => anyhow::bail!("нет кандидатов со свободными слотами"),
-    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("нет кандидатов со свободными слотами")))
 }
 
 /// [`download_ranked`], then the winner's extras written next to the audio.
@@ -780,17 +779,54 @@ fn connect_client(credentials: &SoulseekCredentials) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-/// Blocking search: connect, login, search, map files to peers, and collect
-/// the extras shared next to the audio.
-fn search_peers(
-    credentials: &SoulseekCredentials,
-    download: &DownloadConfig,
-    query: &str,
-) -> anyhow::Result<(Vec<PeerCandidate>, HashMap<String, Vec<PeerExtra>>)> {
-    // untested: requires network
-    let client = connect_client(credentials)?;
-    let results = client.search(query, Duration::from_secs(download.timeout_sec))?;
-    Ok((peers_from_results(&results), extras_from_results(&results)))
+/// Hold the same lock for searches and transfers, including separate CLI processes.
+async fn session_slot(path: &Path, wait: Duration) -> anyhow::Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
+            Err(TryLockError::WouldBlock) => {
+                let left = wait.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    let reason = "Soulseek: сессия занята другой операцией maxfetch";
+                    return Err(io::Error::new(ErrorKind::WouldBlock, reason).into());
+                }
+                tokio::time::sleep(left.min(Duration::from_millis(100))).await;
+            }
+        }
+    }
+}
+
+struct SearchHits {
+    peers: Vec<PeerCandidate>,
+    extras: HashMap<String, Vec<PeerExtra>>,
+    loss: Option<SessionLoss>,
+}
+
+fn check_session(loss: Option<SessionLoss>, has_hits: bool) -> anyhow::Result<()> {
+    if has_hits {
+        return Ok(());
+    }
+    match loss {
+        Some(SessionLoss::Displaced) => {
+            anyhow::bail!("Soulseek: другой клиент вошёл под тем же именем")
+        }
+        Some(SessionLoss::Disconnected) => {
+            let reason = "Soulseek: сервер закрыл соединение";
+            Err(io::Error::new(ErrorKind::ConnectionAborted, reason).into())
+        }
+        None => Ok(()),
+    }
 }
 
 /// Live search: one `FileSearch` on the wire for the whole window, results
@@ -805,14 +841,20 @@ fn search_peers(
 /// does not touch the search registration.
 fn search_streaming(
     credentials: &SoulseekCredentials,
-    download: &DownloadConfig,
     query: &str,
-    observer: &dyn SearchObserver,
-) -> anyhow::Result<(Vec<PeerCandidate>, HashMap<String, Vec<PeerExtra>>)> {
-    // untested: requires network
+    start: Instant,
+    budget: Duration,
+    snapshots: &watch::Sender<Vec<PeerCandidate>>,
+) -> anyhow::Result<SearchHits> {
+    if snapshots.is_closed() || start.elapsed() >= budget {
+        return Err(io::Error::from(ErrorKind::TimedOut).into());
+    }
     let client = Arc::new(connect_client(credentials)?);
-    let window = Duration::from_secs(download.timeout_sec);
-
+    let cleanup = Duration::from_secs(1).min(budget / 4);
+    let window = budget.saturating_sub(start.elapsed() + cleanup);
+    if window.is_zero() || snapshots.is_closed() {
+        return Err(io::Error::from(ErrorKind::TimedOut).into());
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let search_thread = {
         let client = Arc::clone(&client);
@@ -821,21 +863,14 @@ fn search_streaming(
         std::thread::spawn(move || client.search_with_cancel(&query, window, Some(cancel)))
     };
 
-    // Soulseek releases carry no duration, so grouping tolerance is moot here;
-    // the pipeline regroups the final answer with the configured tolerance.
-    let (_peers, _reason) = stream_until_idle(
+    stream_until_idle(
         || client.get_search_results_count(query),
         || peers_from_results(&client.get_search_results(query)),
         |snapshot| {
-            let releases: Vec<Release> = snapshot
-                .iter()
-                .map(release_from_peer)
-                .filter(|release| matches_query(query, release))
-                .collect();
-            observer.on_partial(&group_releases(releases, 0.0));
+            let _ = snapshots.send(snapshot.to_vec());
         },
         Instant::now,
-        || search_thread.is_finished(),
+        || search_thread.is_finished() || snapshots.is_closed() || client.session_loss().is_some(),
         PollWindows::default(),
     );
 
@@ -846,16 +881,19 @@ fn search_streaming(
         Ok(Ok(_results)) => {}
         // The final read below is authoritative; the crate's answer is only
         // used to surface a failure.
-        Ok(Err(err)) => return Err(anyhow::Error::new(err).context("soulseek search failed")),
+        Ok(Err(err)) if client.session_loss().is_none() => {
+            return Err(anyhow::Error::new(err).context("soulseek search failed"));
+        }
+        Ok(Err(_)) => {}
         Err(_) => anyhow::bail!("soulseek search thread panicked"),
     }
 
     let final_results = client.get_search_results(query);
-    let peers = peers_from_results(&final_results)
-        .into_iter()
-        .filter(|peer| matches_query(query, &release_from_peer(peer)))
-        .collect();
-    Ok((peers, extras_from_results(&final_results)))
+    Ok(SearchHits {
+        peers: peers_from_results(&final_results),
+        extras: extras_from_results(&final_results),
+        loss: client.session_loss(),
+    })
 }
 
 /// Maps one search hit onto the pipeline's [`Release`].
@@ -936,29 +974,74 @@ impl SoulseekSource {
             .unwrap_or_default()
     }
 
-    /// Blocking search behind [`tokio::task::block_in_place`].
-    fn search_blocking(&self, query: &str) -> anyhow::Result<Vec<PeerCandidate>> {
-        // untested: requires network
-        let credentials = &self.credentials;
-        let download = &self.download;
-        let (peers, extras) =
-            tokio::task::block_in_place(|| search_peers(credentials, download, query))?;
-        self.store_search(peers.clone(), extras);
-        Ok(peers)
+    async fn reserve_session(&self) -> anyhow::Result<File> {
+        let path = crate::config::state_path().with_extension("soulseek.lock");
+        let wait = Duration::from_secs(self.download.timeout_sec) / 2;
+        session_slot(&path, wait).await
     }
 
-    /// Live search behind [`tokio::task::block_in_place`].
-    fn search_stream_blocking(
+    async fn find_peers(
         &self,
         query: &str,
-        observer: &dyn SearchObserver,
+        observer: Option<&dyn SearchObserver>,
+        accept: impl Fn(&PeerCandidate) -> bool + Send,
     ) -> anyhow::Result<Vec<PeerCandidate>> {
-        // untested: requires network
-        let (peers, extras) = tokio::task::block_in_place(|| {
-            search_streaming(&self.credentials, &self.download, query, observer)
-        })?;
-        self.store_search(peers.clone(), extras);
-        Ok(peers)
+        let start = Instant::now();
+        let slot = self.reserve_session().await?;
+        let credentials = self.credentials.clone();
+        let budget = Duration::from_secs(self.download.timeout_sec);
+        let text = query.to_owned();
+        let (updates, mut snapshots) = watch::channel(Vec::new());
+        let task = tokio::task::spawn_blocking(move || {
+            // A cancelled request must not release the slot before the client disconnects.
+            let _slot = slot;
+            search_streaming(&credentials, &text, start, budget, &updates)
+        });
+        while snapshots.changed().await.is_ok() {
+            if let Some(observer) = observer {
+                let releases = snapshots
+                    .borrow_and_update()
+                    .iter()
+                    .filter(|peer| accept(peer))
+                    .map(release_from_peer)
+                    .collect();
+                observer.on_partial(&group_releases(releases, 0.0));
+            }
+        }
+        let mut hits = task.await??;
+        hits.peers.retain(accept);
+        check_session(hits.loss, !hits.peers.is_empty())?;
+        self.store_search(hits.peers.clone(), hits.extras);
+        Ok(hits.peers)
+    }
+
+    async fn text_search(
+        &self,
+        q: &Query,
+        observer: Option<&dyn SearchObserver>,
+    ) -> anyhow::Result<Vec<Release>> {
+        let query = q
+            .text
+            .as_deref()
+            .or(q.url.as_deref())
+            .unwrap_or_default()
+            .trim();
+        if query.is_empty() {
+            anyhow::bail!("пустой поисковый запрос");
+        }
+        // One canonical string, so the wire registration and the filter agree.
+        let query = strip_format_words(query);
+        if query.is_empty() {
+            anyhow::bail!(
+                "запрос состоит только из форматных слов, укажите исполнителя или название"
+            );
+        }
+        let peers = self
+            .find_peers(&query, observer, |peer| {
+                matches_query(&query, &release_from_peer(peer))
+            })
+            .await?;
+        Ok(peers.iter().map(release_from_peer).collect())
     }
 }
 
@@ -986,56 +1069,15 @@ impl Source for SoulseekSource {
     }
 
     async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
-        let query = q
-            .text
-            .as_deref()
-            .or(q.url.as_deref())
-            .unwrap_or_default()
-            .trim();
-        if query.is_empty() {
-            anyhow::bail!("пустой поисковый запрос");
-        }
-        // One canonical string, so the wire registration and the filter agree.
-        let query = strip_format_words(query);
-        if query.is_empty() {
-            anyhow::bail!(
-                "запрос состоит только из форматных слов, укажите исполнителя или название"
-            );
-        }
-        let peers = self.search_blocking(&query)?;
-        Ok(peers
-            .iter()
-            .map(release_from_peer)
-            .filter(|release| matches_query(&query, release))
-            .collect())
+        self.text_search(q, None).await
     }
 
-    /// Live search: the partial snapshots are the whole point, so this one
-    /// streams through [`search_streaming`] instead of waiting for the window
-    /// to close before reporting anything.
     async fn search_observed(
         &self,
         q: &Query,
         observer: &dyn SearchObserver,
     ) -> anyhow::Result<Vec<Release>> {
-        let query = q
-            .text
-            .as_deref()
-            .or(q.url.as_deref())
-            .unwrap_or_default()
-            .trim();
-        if query.is_empty() {
-            anyhow::bail!("пустой поисковый запрос");
-        }
-        // One canonical string, so the wire registration and the filter agree.
-        let query = strip_format_words(query);
-        if query.is_empty() {
-            anyhow::bail!(
-                "запрос состоит только из форматных слов, укажите исполнителя или название"
-            );
-        }
-        let peers = self.search_stream_blocking(&query, observer)?;
-        Ok(peers.iter().map(release_from_peer).collect())
+        self.text_search(q, Some(observer)).await
     }
 
     async fn resolve(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
@@ -1043,21 +1085,18 @@ impl Source for SoulseekSource {
         if query.is_empty() {
             anyhow::bail!("пустой поисковый запрос");
         }
-        let peers = self.search_blocking(query)?;
+        let peers = self.find_peers(query, None, |_| true).await?;
         Ok(peers.iter().map(release_from_peer).collect())
     }
 
     async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
         let query = format!("{} {}", release.artist, release.title);
-        let peers = self.search_blocking(query.trim())?;
-        // A Soulseek search is a fuzzy text match: every peer that shared a
-        // word can answer, so the result set is filtered down to hits that
-        // actually name the requested artist and title before ranking.
-        let ranked: Vec<PeerCandidate> = rank_peers(&peers)
-            .into_iter()
-            .filter(|peer| is_relevant(release, &release_from_peer(peer)))
-            .collect();
-        Ok(ranked
+        let peers = self
+            .find_peers(query.trim(), None, |peer| {
+                is_relevant(release, &release_from_peer(peer))
+            })
+            .await?;
+        Ok(rank_peers(&peers)
             .iter()
             .map(|peer| into_candidate(peer, release))
             .collect())
@@ -1078,6 +1117,7 @@ impl Source for SoulseekSource {
             anyhow::bail!("кандидат не принадлежит Soulseek");
         };
 
+        let _slot = self.reserve_session().await?;
         let mut peers: Vec<PeerCandidate> = rank_peers(&self.peers())
             .into_iter()
             .filter(|peer| peer.filename == *filename)
@@ -1108,6 +1148,34 @@ impl Source for SoulseekSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn competing_operations_wait_for_disconnect_and_release_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.soulseek.lock");
+        let first = session_slot(&path, Duration::ZERO).await.unwrap();
+        let busy = session_slot(&path, Duration::ZERO).await.unwrap_err();
+        assert!(busy.to_string().contains("занята"));
+        assert!(crate::pipeline::transient(&busy));
+        let second = session_slot(&path, Duration::from_secs(1));
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(first);
+        drop(second.await.unwrap());
+        assert!(session_slot(&path, Duration::ZERO).await.is_ok());
+    }
+
+    #[test]
+    fn a_lost_session_is_not_an_empty_search_or_a_reason_to_discard_hits() {
+        assert!(check_session(None, false).is_ok());
+        let lost = Some(SessionLoss::Disconnected);
+        let err = check_session(lost, false).unwrap_err();
+        assert!(crate::pipeline::transient(&err));
+        assert!(check_session(lost, true).is_ok());
+        let displaced = check_session(Some(SessionLoss::Displaced), false).unwrap_err();
+        assert!(!crate::pipeline::transient(&displaced));
+        assert!(displaced.to_string().contains("другой клиент"));
+    }
 
     #[test]
     fn dropped_peer_and_transfer_timeouts_reach_the_retry_policy() {

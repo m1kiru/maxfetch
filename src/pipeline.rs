@@ -141,6 +141,7 @@ pub(crate) fn transient(error: &anyhow::Error) -> bool {
             matches!(
                 io.kind(),
                 ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
                     | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::ConnectionRefused
