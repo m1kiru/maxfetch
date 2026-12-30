@@ -52,10 +52,6 @@ fn default_jamendo_max_results() -> usize {
     30
 }
 
-fn default_yt_dlp_path() -> String {
-    "yt-dlp".to_string()
-}
-
 fn default_ffmpeg_path() -> String {
     "ffmpeg".to_string()
 }
@@ -156,15 +152,17 @@ impl Default for DownloadConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct YoutubeConfig {
-    #[serde(default = "default_yt_dlp_path")]
     pub yt_dlp_path: String,
+    pub max_search_duration_sec: u64,
 }
 
 impl Default for YoutubeConfig {
     fn default() -> Self {
         Self {
             yt_dlp_path: "yt-dlp".to_string(),
+            max_search_duration_sec: crate::youtube::MAX_TRACK_SECONDS,
         }
     }
 }

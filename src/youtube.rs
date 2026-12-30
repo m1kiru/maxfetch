@@ -31,7 +31,7 @@ pub struct YoutubeTrackMeta {
     pub album: Option<String>,
 }
 
-/// Anything longer than this is a DJ set or a radio broadcast, not a track.
+/// Default length limit for automatic text search, not explicit links.
 pub const MAX_TRACK_SECONDS: u64 = 900;
 
 /// Placeholder for a track whose uploader carries no usable artist name.
@@ -118,16 +118,6 @@ pub fn parse_flat_playlist(json: &serde_json::Value) -> anyhow::Result<Vec<Youtu
 pub fn parse_video(json: &serde_json::Value) -> anyhow::Result<YoutubeTrackMeta> {
     let id = json.get("id").and_then(|v| v.as_str());
 
-    if let Some(secs) = number(json.get("duration"))
-        && secs > MAX_TRACK_SECONDS as f64
-    {
-        anyhow::bail!(
-            "слишком длинное видео ({} с): DJ-сет или радиопередача",
-            secs as u64
-        );
-    }
-
-    // untested: no plan test covers a missing title
     let title = non_empty(json.get("track"))
         .or_else(|| non_empty(json.get("title")))
         .ok_or_else(|| match id {

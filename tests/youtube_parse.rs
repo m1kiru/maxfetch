@@ -52,13 +52,11 @@ fn a_topic_channel_is_a_loader_not_an_artist() {
 }
 
 #[test]
-fn a_three_hour_dj_set_is_rejected() {
+fn parsing_explicit_metadata_does_not_guess_the_video_type_from_length() {
     let json: serde_json::Value =
         serde_json::from_str(r#"{"title":"Boiler Room Set","channel":"Some DJ","duration":10800}"#)
             .unwrap();
-    let err = parse_video(&json).unwrap_err();
-    assert!(format!("{err}").contains("DJ"));
-    assert_eq!(maxfetch::youtube::MAX_TRACK_SECONDS, 900);
+    assert_eq!(parse_video(&json).unwrap().title, "Boiler Room Set");
 }
 
 #[test]

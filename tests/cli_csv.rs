@@ -261,3 +261,38 @@ fn header_alone_is_reported_as_empty_input() {
     assert!(stderr.contains("нет строк с треками"), "{stderr}");
     assert!(!stderr.contains("0 строк"), "{stderr}");
 }
+
+#[cfg(unix)]
+#[test]
+fn empty_failed_and_irrelevant_searches_give_different_row_reasons() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.csv");
+    fs::write(&path, "artist,title\nExample,Suite\n").unwrap();
+    let root = dir.path().join("xdg/maxfetch");
+    fs::create_dir_all(&root).unwrap();
+    let tool = dir.path().join("yt-dlp");
+    fs::write(
+        root.join("config.toml"),
+        format!("[youtube]\nyt_dlp_path = '{}'\n", tool.display()),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let args = ["fetch", "--source", "youtube", "--input", path];
+    for (script, reason) in [
+        ("exit 1", "поиск завершился ошибкой"),
+        ("echo '{\"entries\":[]}'", "ничего не найдено"),
+        (
+            r#"echo '{"entries":[{"id":"a","title":"Other - Track"}]}'"#,
+            "не совпал",
+        ),
+    ] {
+        fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let (status, stdout, stderr) = run_binary(&args, &dir);
+        assert!(!status.success());
+        assert!(stdout.contains(reason), "{stdout}\n{stderr}");
+        assert!(!stderr.contains("0 строк"), "{stderr}");
+    }
+}

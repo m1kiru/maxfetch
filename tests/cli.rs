@@ -763,7 +763,7 @@ fn youtube_duration_limit_only_filters_known_lengths_in_text_search() {
     let args = ["search", "--source", "youtube", "--json", "Test"];
     for (setting, count) in [("", 2), ("1800", 3), ("0", 4)] {
         if !setting.is_empty() {
-            let content = format!("{default}max_search_duration_sec = {setting}\\n");
+            let content = format!("{default}max_search_duration_sec = {setting}\n");
             fs::write(&config, content).unwrap();
         }
         let (out, _) = run_binary(&args, &dir);

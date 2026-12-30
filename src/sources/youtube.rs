@@ -67,6 +67,7 @@ pub struct YoutubeSource {
     yt_dlp_path: String,
     ffmpeg_path: String,
     timeout_sec: u64,
+    max_search_duration_sec: u64,
 }
 
 impl YoutubeSource {
@@ -83,6 +84,7 @@ impl YoutubeSource {
             yt_dlp_path: config.yt_dlp_path.clone(),
             ffmpeg_path: media.ffmpeg_path.clone(),
             timeout_sec: download.timeout_sec,
+            max_search_duration_sec: config.max_search_duration_sec,
         }
     }
 
@@ -157,17 +159,18 @@ impl Source for YoutubeSource {
             )
             .await?;
             let videos = parse_flat_playlist(&json)?;
-            // An empty hit list means the spelling missed, not that YouTube has
-            // nothing; the next variant gets its own call and deadline.
-            if videos.is_empty() {
-                continue;
-            }
+            let limit = self.max_search_duration_sec;
             for video in &videos {
+                if limit != 0 && video.duration_sec.is_some_and(|secs| secs > limit as f64) {
+                    continue;
+                }
                 if seen.insert(video.video_id.clone()) {
                     releases.push(release_from_video(video));
                 }
             }
-            break;
+            if !releases.is_empty() {
+                break;
+            }
         }
         Ok(releases)
     }

@@ -44,6 +44,7 @@ cargo install --path .
   `download.quality_policy`,
   `matching.require_isrc`, `download.max_concurrency`, `download.retry_attempts`,
   `download.timeout_sec`, `download.stall_timeout_sec`, `youtube.yt_dlp_path`,
+  `youtube.max_search_duration_sec`,
   `media.ffmpeg_path`, `telegram.channels`, `telegram.max_search_results`,
   `archive.max_results`, `jamendo.max_results`.
 - `$XDG_CONFIG_HOME/maxfetch/credentials.toml` - секреты. Файл создаётся с
@@ -204,6 +205,20 @@ maxfetch auth status
 maxfetch sources check
 maxfetch config set library <path>
 ```
+
+### Длинные записи YouTube
+
+При поиске по тексту `maxfetch` по умолчанию пропускает видео длиннее 900 секунд.
+Запись с неизвестной длительностью остаётся в выдаче. Для поиска длинных треков
+измените параметр в секции `[youtube]` файла `config.toml`:
+
+```toml
+[youtube]
+max_search_duration_sec = 1800
+```
+
+`1800` означает 30 минут, `0` снимает ограничение. На прямые ссылки на видео
+и плейлисты этот фильтр не действует. Правила выбора качества сохраняются.
 
 ### Поиск по ссылке
 
