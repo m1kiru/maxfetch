@@ -293,6 +293,8 @@ pub struct SoundCloudTrack {
     pub permalink_url: String,
     pub isrc: Option<String>,
     pub publisher_artist: Option<String>,
+    pub album: Option<String>,
+    pub track_no: Option<u32>,
     pub label_name: Option<String>,
     pub user_id: u64,
     pub username: String,
@@ -313,8 +315,8 @@ impl SoundCloudTrack {
         Release {
             title: self.title.clone(),
             artist,
-            album: None,
-            track_no: None,
+            album: self.album.clone(),
+            track_no: self.track_no,
             duration_sec: Some(self.duration_ms as f64 / 1000.0),
             isrc: self.isrc.clone(),
             year: self.created_at.get(..4).and_then(|s| s.parse::<i32>().ok()),
@@ -426,6 +428,20 @@ pub fn parse_track(json: &str) -> anyhow::Result<SoundCloudTrack> {
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let album = publisher_metadata
+        .and_then(|metadata| metadata.get("album_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let track_no = publisher_metadata
+        .and_then(|metadata| metadata.get("track_number"))
+        .and_then(|value| match value {
+            Value::String(text) => text.trim().parse::<u32>().ok(),
+            _ => u32::try_from(value.as_u64()?).ok(),
+        })
+        .filter(|number| *number > 0);
+
     Ok(SoundCloudTrack {
         id,
         title,
@@ -442,6 +458,8 @@ pub fn parse_track(json: &str) -> anyhow::Result<SoundCloudTrack> {
         permalink_url,
         isrc,
         publisher_artist,
+        album,
+        track_no,
         label_name: value
             .get("label_name")
             .and_then(Value::as_str)

@@ -49,13 +49,14 @@ fn neither_source_needs_credentials_in_stage1b() {
         .unwrap();
     assert_eq!(bandcamp.auth, maxfetch::sources::AuthState::NotNeeded);
     assert_eq!(soundcloud.auth, maxfetch::sources::AuthState::NotNeeded);
+    assert!(!soundcloud.capabilities.lossless);
     assert_eq!(
         bandcamp.detail.as_deref(),
         Some("без учётной записи: только бесплатное промо")
     );
     assert_eq!(
         soundcloud.detail.as_deref(),
-        Some("без учётной записи: только AAC 160k")
+        Some("без входа: AAC 96/160 кбит/с, если есть")
     );
 }
 

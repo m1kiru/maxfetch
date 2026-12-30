@@ -404,3 +404,58 @@ fn a_set_id_is_not_the_first_track_of_an_album() {
     let json = r#"{"id":"999","album_type":"ep","entries":[{"id":"22"},{"id":"33"}]}"#;
     assert_eq!(parse_ytdlp_ids(json), vec![22, 33]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_release_sets_supply_the_album_and_original_track_position() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start(vec![
+        Route::new(
+            "/tracks/880017",
+            vec![Reply::ok("application/json", read("soundcloud/track.json"))],
+        ),
+        Route::new(
+            "/users/77",
+            vec![Reply::ok("application/json", read("soundcloud/user.json"))],
+        ),
+        Route::new(
+            "/",
+            vec![Reply::ok("text/html", read("soundcloud/home.html"))],
+        ),
+        Route::new(
+            "/assets/50-late.js",
+            vec![Reply::ok(
+                "application/javascript",
+                read("soundcloud/bundle_late.js"),
+            )],
+        ),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("yt-dlp");
+    for kind in ["playlist", "ep", "album"] {
+        let info = serde_json::json!({
+            "album": "(☆▽☆)", "album_type": kind,
+            "entries": [null, {"id": "880017"}]
+        });
+        std::fs::write(&tool, format!("#!/bin/sh\necho '{info}'\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = tool.to_str().unwrap();
+        let src = SoundCloudSource::with_api_base(&server.base_url(), dir.path(), binary);
+        let query = Query {
+            url: Some("https://soundcloud.com/nightwave/sets/test".into()),
+            ..Query::default()
+        };
+        let releases = src.resolve(&query).await.unwrap();
+        assert_eq!(releases.len(), 1);
+        let track = &releases[0];
+        if kind == "playlist" {
+            assert_eq!(track.album, None);
+            assert_eq!(track.track_no, None);
+        } else {
+            assert_eq!(track.album.as_deref(), Some("(☆▽☆)"));
+            assert_eq!(track.track_no, Some(2));
+        }
+    }
+}

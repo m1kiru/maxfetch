@@ -233,7 +233,7 @@ async fn bandcamp_and_soundcloud_status_details_name_the_limit() {
     let cloud = SoundCloudSource::without_credentials();
     assert_eq!(
         cloud.status().detail.as_deref(),
-        Some("только AAC 160k: нет oauth_token")
+        Some("без входа: AAC 96/160 кбит/с, если есть")
     );
 
     let with_token = SoundCloudSource::with_ytdlp(
@@ -245,6 +245,26 @@ async fn bandcamp_and_soundcloud_status_details_name_the_limit() {
     );
     assert_eq!(
         with_token.status().detail.as_deref(),
-        Some("оригинал доступен")
+        Some("вход настроен, оригинал зависит от трека")
     );
+}
+
+#[test]
+fn local_soundcloud_status_agrees_with_the_source_without_promising_an_original() {
+    for token in ["", "local-test"] {
+        let credentials = Credentials {
+            soundcloud: Some(SoundCloudCredentials {
+                oauth_token: token.into(),
+                ..SoundCloudCredentials::default()
+            }),
+            ..Credentials::default()
+        };
+        let source = SoundCloudSource::new(&Config::default(), &credentials);
+        let status = maxfetch::auth::auth_status(&credentials)
+            .into_iter()
+            .find(|status| status.id == source.id())
+            .unwrap();
+        assert_eq!(status.detail, source.status().detail);
+        assert_eq!(status.capabilities.lossless, !token.is_empty());
+    }
 }
