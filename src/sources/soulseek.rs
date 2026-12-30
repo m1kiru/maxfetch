@@ -1109,6 +1109,19 @@ impl Source for SoulseekSource {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dropped_peer_and_transfer_timeouts_reach_the_retry_policy() {
+        for status in [None, Some(DownloadStatus::TimedOut)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(status) = status {
+                tx.send(status).unwrap();
+            }
+            drop(tx);
+            let error = drain_transfer(rx, Duration::ZERO, &NoopSink).unwrap_err();
+            assert!(crate::pipeline::transient(&error), "{error}");
+        }
+    }
+
     /// The live search reads the same client from the poller while a helper
     /// thread owns the search window; without `Sync` that split is unsound.
     #[test]

@@ -144,7 +144,8 @@ impl Transfer for HalfWriter {
         _sink: &dyn maxfetch::fetch::ProgressSink,
     ) -> anyhow::Result<u64> {
         std::fs::write(dest, vec![0u8; 4096])?;
-        anyhow::bail!("peer {} dropped after 4096 bytes", peer.username)
+        let reason = format!("peer {} dropped after 4096 bytes", peer.username);
+        Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, reason).into())
     }
 }
 
@@ -154,6 +155,8 @@ fn an_interrupted_transfer_leaves_no_partial_file_behind() {
     let dest = dir.path().join("track.flac");
     let err = download_ranked(&HalfWriter, &[peer("half")], &dest, &NoopSink).unwrap_err();
     assert!(format!("{err}").contains("4096"));
+    let cause = err.downcast_ref::<std::io::Error>().unwrap();
+    assert_eq!(cause.kind(), std::io::ErrorKind::ConnectionReset);
     assert!(!dir.path().join("track.part").exists());
     assert!(!dest.exists());
 }
