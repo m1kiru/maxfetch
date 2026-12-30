@@ -2486,6 +2486,7 @@ mod tests {
     mod candidates;
     mod downloads;
     mod journal;
+    mod library_upgrade;
     mod queue;
     mod source_controls;
     mod streaming;
