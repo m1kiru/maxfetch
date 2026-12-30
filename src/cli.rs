@@ -16,6 +16,7 @@
 //!   hands it to [`crate::tui::run`], unless `--no-tui` asked for a headless
 //!   run, which then has nothing to do and fails with a hint.
 
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,7 @@ use crate::dedup::{self, DeletionPlan};
 use crate::fetch::ProgressSink;
 use crate::library::absolute_path;
 use crate::links::Link;
-use crate::matching::ReleaseGroup;
+use crate::matching::{GroupKind, ReleaseGroup, norm, recording_title};
 use crate::model::{Candidate, Quality, SourceId};
 use crate::pipeline::{CandidateReport, Pipeline, candidate_error_line};
 use crate::sources::soulseek::is_relevant_to;
@@ -944,8 +945,8 @@ async fn fetch(
                 planned += 1;
                 session.plan(&label)?;
                 let report = search_for_fetch(session, &query).await?;
-                for group in &report.groups {
-                    let candidates = session.pipeline.candidates_reporting(group).await;
+                for target in fetch_targets(&query, None, report.groups) {
+                    let candidates = target_candidates(session.pipeline, &target).await;
                     // Ruling 5: a dry run that silently drops a broken source
                     // looks like a source with nothing to offer.
                     for (id, error) in &candidates.errors {
@@ -955,7 +956,6 @@ async fn fetch(
                         session.plan(&candidates.absence_reason())?;
                     }
                     for candidate in &candidates.candidates {
-                        planned += 1;
                         let path = absolute_path(
                             library_root,
                             &candidate.release,
@@ -1013,10 +1013,21 @@ pub fn select_for_row(row: &TrackInput, groups: Vec<ReleaseGroup>) -> Vec<Releas
             return exact;
         }
     }
-    groups
+    let mut matches: Vec<_> = groups
         .into_iter()
         .filter(|group| is_relevant_to(&row.artist, &row.title, &group.primary))
-        .collect()
+        .collect();
+    if let Some(album) = row.album.as_deref() {
+        let requested = norm(album);
+        matches.sort_by_key(|group| {
+            !group
+                .primary
+                .album
+                .as_deref()
+                .is_some_and(|name| norm(name) == requested)
+        });
+    }
+    matches
 }
 
 async fn search_for_fetch(session: &mut Session<'_, '_>, query: &Query) -> Result<SearchReport> {
@@ -1031,12 +1042,56 @@ async fn search_for_fetch(session: &mut Session<'_, '_>, query: &Query) -> Resul
     Ok(report)
 }
 
-/// Searches `query`, downloads the best candidate of every group and records
-/// the outcome. A rejected download is "not acquired", never an error.
-///
-/// With `request`, the row from `--input` names one exact recording: groups for
-/// another artist or another title are dropped before any download, so a fuzzy
-/// text search cannot put somebody else's track under the requested name.
+/// A CSV row requests one track even when the search split it by duration.
+/// Text search may name several songs. Explicit lists keep their own entries.
+fn fetch_targets(
+    query: &Query,
+    row: Option<&TrackInput>,
+    groups: Vec<ReleaseGroup>,
+) -> Vec<Vec<ReleaseGroup>> {
+    if let Some(row) = row {
+        let matches = select_for_row(row, groups);
+        return if matches.is_empty() {
+            Vec::new()
+        } else {
+            vec![matches]
+        };
+    }
+    let mut targets: Vec<Vec<ReleaseGroup>> = Vec::new();
+    let mut positions = HashMap::new();
+    for group in groups {
+        if query.text.is_some() && group.kind == GroupKind::Release {
+            let artist = norm(&group.primary.artist);
+            let title = recording_title(&group.primary.title);
+            if !artist.is_empty() && !title.is_empty() {
+                let index = *positions.entry((artist, title)).or_insert(targets.len());
+                if index < targets.len() {
+                    targets[index].push(group);
+                    continue;
+                }
+            }
+        }
+        targets.push(vec![group]);
+    }
+    targets
+}
+
+async fn target_candidates(pipeline: &Pipeline, target: &[ReleaseGroup]) -> CandidateReport {
+    let mut report = CandidateReport::default();
+    for group in target {
+        let part = pipeline.candidates_reporting(group).await;
+        report.candidates.extend(part.candidates);
+        report.errors.extend(part.errors);
+        report.rejected.extend(part.rejected);
+        report.transient_error |= part.transient_error;
+    }
+    if target.len() > 1 {
+        report
+            .candidates
+            .sort_by(|a, b| crate::quality::compare_quality(b, a));
+    }
+    report
+}
 async fn download_groups(
     session: &mut Session<'_, '_>,
     query: &Query,
@@ -1046,13 +1101,10 @@ async fn download_groups(
     let report = search_for_fetch(session, query).await?;
     let answered = report.answered();
     let no_hits = report.groups.is_empty();
-    let groups: Vec<ReleaseGroup> = match request {
-        Some(row) => select_for_row(row, report.groups),
-        None => report.groups,
-    };
+    let targets = fetch_targets(query, request, report.groups);
 
     if let Some(row) = request
-        && groups.is_empty()
+        && targets.is_empty()
     {
         stats.failed += 1;
         let reason = if report.progress.is_empty() {
@@ -1078,8 +1130,8 @@ async fn download_groups(
         return Ok(());
     }
 
-    for group in &groups {
-        let report = session.pipeline.candidates_reporting(group).await;
+    for target in targets {
+        let report = target_candidates(session.pipeline, &target).await;
         let result = session
             .pipeline
             .download(&report.candidates, &session.sink)
@@ -1087,28 +1139,31 @@ async fn download_groups(
         session.drain()?;
 
         if result.path.as_os_str().is_empty() {
+            let primary = &target[0].primary;
             let reason = download_failure_reason(result.reason.as_deref(), &report);
             stats.failed += 1;
             if session.mode.ndjson {
                 session.event(
                     "failed",
-                    format!(
-                        "{} — {}: {reason}",
-                        group.primary.artist, group.primary.title
-                    ),
+                    format!("{} — {}: {reason}", primary.artist, primary.title),
                 )?;
             } else {
                 session.human(&format!(
                     "пропущено: {} — {} ({reason})",
-                    group.primary.artist, group.primary.title
+                    primary.artist, primary.title
                 ))?;
             }
             continue;
         }
 
+        let saved = session
+            .pipeline
+            .db()
+            .track_by_path(&result.path)?
+            .context("сохранённый трек отсутствует в библиотеке")?;
         let mut track = serde_json::json!({
-            "artist": group.primary.artist,
-            "title": group.primary.title,
+            "artist": saved.artist,
+            "title": saved.title,
             "path": result.path,
         });
         if result.existing {
@@ -1119,7 +1174,7 @@ async fn download_groups(
             continue;
         }
         if let Some(why) = result.lossy_reason {
-            let detail = format!("{}: {why}, сохранён lossy", group.primary.title);
+            let detail = format!("{}: {why}, сохранён lossy", saved.title);
             session.human(&detail)?;
             session.event("lossy", detail)?;
             track["lossy_reason"] = why.into();
