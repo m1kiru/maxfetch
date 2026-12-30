@@ -2257,6 +2257,9 @@ impl App {
             Ok(result) if !result.path.as_os_str().is_empty() => {
                 item.state = "готово".into();
                 let mut path = result.path.display().to_string();
+                if result.existing {
+                    path = format!("уже в библиотеке · {path}");
+                }
                 if let Some(why) = result.lossy_reason {
                     path = format!("lossy ({why}) · {path}");
                 }
@@ -2814,6 +2817,7 @@ mod tests {
     fn empty_result(reason: &str) -> DownloadResult {
         DownloadResult {
             path: PathBuf::new(),
+            existing: false,
             quality: Quality::default(),
             lossy_reason: None,
             probe: crate::probe::ProbeResult {
@@ -3430,6 +3434,7 @@ mod tests {
             source: SourceId::Soulseek,
             result: Ok(DownloadResult {
                 path: PathBuf::new(),
+                existing: false,
                 quality: Quality::default(),
                 lossy_reason: None,
                 probe: crate::probe::ProbeResult {
@@ -3497,6 +3502,7 @@ mod tests {
             source: SourceId::Soulseek,
             result: Ok(DownloadResult {
                 path: path.clone(),
+                existing: false,
                 quality: Quality::default(),
                 lossy_reason: None,
                 probe: crate::probe::ProbeResult {

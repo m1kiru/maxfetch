@@ -201,6 +201,17 @@ pub(crate) fn begin(db: &Db, id: i64) -> Result<Ticket> {
 }
 
 impl Ticket {
+    pub(crate) fn reuse(self, db: &Db, track: &crate::db::TrackRecord) -> Result<()> {
+        let changed = db.conn().execute(
+            "UPDATE download_queue SET state = 'completed', track_id = ?3, intent = NULL
+             WHERE id = ?1 AND run = ?2 AND state = 'running'
+             AND EXISTS(SELECT 1 FROM tracks WHERE id = ?3 AND path = ?4 AND acquired_at = ?5)",
+            params![self.id, self.run, track.id, track.path, track.acquired_at],
+        )?;
+        ensure!(changed == 1, "устаревшая попытка завершения загрузки");
+        Ok(())
+    }
+
     pub fn fail(self, db: &Db, skipped: bool) -> Result<()> {
         let (state, reason) = if skipped {
             (

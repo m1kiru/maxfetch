@@ -13,6 +13,7 @@ use crate::config::Config;
 use crate::db::{Db, TrackRecord};
 use crate::dedup;
 use crate::model::{Candidate, Quality, SourceId};
+use crate::probe::{ProbeResult, probe};
 use crate::queue::Ticket;
 use crate::tags::{TagMeta, write_tags};
 
@@ -54,6 +55,34 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
+}
+
+pub(crate) fn verify_registered(record: &TrackRecord) -> Option<ProbeResult> {
+    let path = Path::new(&record.path);
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || record.size_bytes != Some(metadata.len()) {
+        return None;
+    }
+    let measured = probe(path).ok()?;
+    if measured.container != record.container
+        || measured.bit_depth != record.bit_depth
+        || measured.sample_rate != record.sample_rate
+    {
+        return None;
+    }
+    let tags = crate::tags::read_tags(path).ok()?;
+    if tags.artist != record.artist || tags.title != record.title {
+        return None;
+    }
+    if tags.album != record.album || tags.track_no != record.track_no {
+        return None;
+    }
+    if let (Some(tag), Some(code)) = (&tags.isrc, &record.isrc)
+        && tag.trim() != code
+    {
+        return None;
+    }
+    Some(measured)
 }
 
 pub(crate) fn prepare(

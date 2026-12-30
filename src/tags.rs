@@ -1,7 +1,7 @@
 use anyhow::Result;
 use lofty::config::WriteOptions;
 use lofty::file::{FileType, TaggedFile, TaggedFileExt};
-use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use std::path::Path;
 
 use crate::model::{Container, Quality, SourceId};
@@ -44,6 +44,14 @@ fn tag_type_for_container(container: Container) -> Option<TagType> {
         Container::Aiff => TagType::AiffText,
         Container::Webm => return None,
     })
+}
+
+pub(crate) fn embedded_album(path: &Path) -> Option<(Option<String>, Option<u32>)> {
+    let mut input = std::fs::File::open(path).ok()?;
+    let file = lofty::read_from(&mut input).ok()?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let album = tag.album().filter(|s| !s.trim().is_empty());
+    Some((album.map(|s| s.into_owned()), tag.track().filter(|n| *n > 0)))
 }
 
 fn text_item(key: ItemKey, value: String) -> TagItem {

@@ -324,6 +324,26 @@ impl SoundCloudTrack {
     }
 }
 
+fn fill_album(release: &mut Release, album: Option<&str>, number: Option<u32>) {
+    if let Some(album) = album.map(str::trim).filter(|name| !name.is_empty()) {
+        if release.album.as_deref().is_some_and(|name| name != album) {
+            return;
+        }
+        release.album.get_or_insert_with(|| album.to_owned());
+    }
+    if release.track_no.is_none() {
+        release.track_no = number.filter(|n| *n > 0);
+    }
+}
+
+pub(crate) fn fill_embedded_album(release: &mut Release, path: &Path) {
+    if (release.album.is_none() || release.track_no.is_none())
+        && let Some((album, number)) = crate::tags::embedded_album(path)
+    {
+        fill_album(release, album.as_deref(), number);
+    }
+}
+
 /// A required track field by dot path (`user.id`), missing as in `parse_user`.
 fn track_field<'a>(value: &'a Value, path: &str) -> anyhow::Result<&'a Value> {
     let mut current = value;

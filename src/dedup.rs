@@ -404,7 +404,7 @@ fn as_candidate(quality: Quality) -> Candidate {
 }
 
 /// A [`Release`] reconstructed from a stored row, for `match_key`/`artist_title_key`.
-fn release_of(record: &TrackRecord) -> Release {
+pub(crate) fn release_of(record: &TrackRecord) -> Release {
     Release {
         title: record.title.clone(),
         artist: record.artist.clone(),

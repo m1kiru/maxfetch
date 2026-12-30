@@ -336,6 +336,18 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
+    pub(crate) fn track_by_path(&self, path: &Path) -> Result<Option<TrackRecord>> {
+        let path = path.to_str().context("неверный путь файла")?;
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE path = ?1"),
+                [path],
+                track_from_row,
+            )
+            .optional()?)
+    }
+
     pub fn find_by_isrc(&self, isrc: &str) -> Result<Vec<TrackRecord>> {
         self.query_tracks(
             &format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE isrc = ?1"),

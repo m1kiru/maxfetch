@@ -15,7 +15,7 @@
 
 mod search;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +52,8 @@ pub struct Pipeline {
 pub struct DownloadResult {
     /// Final library path; empty when every candidate was rejected.
     pub path: PathBuf,
+    /// The file was already in the library. No new download was registered.
+    pub existing: bool,
     /// Measured quality of the accepted file.
     pub quality: Quality,
     /// Safe to persist: only source names and failure categories, never download URLs.
@@ -576,6 +578,36 @@ impl Pipeline {
         }
     }
 
+    async fn existing_track(
+        &self,
+        path: &Path,
+        release: &Release,
+        claim: &Quality,
+        ticket: Option<Ticket>,
+    ) -> anyhow::Result<Option<(Quality, ProbeResult)>> {
+        let Some(record) = self.db.track_by_path(path)? else {
+            return Ok(None);
+        };
+        let tolerance = self.config.matching.duration_tolerance_sec;
+        let quality = record.quality();
+        if !matches_recording(&crate::dedup::release_of(&record), release, tolerance)
+            || is_worse_than_claim(&quality, claim)
+        {
+            return Ok(None);
+        }
+        let verified = tokio::task::spawn_blocking(move || {
+            publication::verify_registered(&record).map(|probe| (record, probe))
+        })
+        .await?;
+        let Some((record, probe)) = verified else {
+            return Ok(None);
+        };
+        if let Some(ticket) = ticket {
+            self.session.write(|| ticket.reuse(&self.db, &record))?;
+        }
+        Ok(Some((quality, probe)))
+    }
+
     pub(crate) async fn download_queued(
         &self,
         candidates: &[Candidate],
@@ -601,6 +633,29 @@ impl Pipeline {
         let lossless = candidates.iter().filter(|c| c.quality.lossless);
         let lossy = candidates.iter().filter(|c| !c.quality.lossless);
         for candidate in lossless.chain(lossy.clone()) {
+            let expected = absolute_path(
+                &self.config.library.path,
+                &candidate.release,
+                candidate.quality.container.as_str(),
+            );
+            if (candidate.quality.lossless
+                || self.config.download.quality_policy != QualityPolicy::LosslessOnly)
+                && let Some((quality, probe)) = self
+                    .existing_track(&expected, &candidate.release, &candidate.quality, round.ticket)
+                    .await?
+            {
+                return Ok(Outcome::Done(DownloadResult {
+                    path: expected,
+                    existing: true,
+                    quality,
+                    lossy_reason: None,
+                    probe,
+                    rejected,
+                    reason,
+                    rejected_reasons,
+                    attempts,
+                }));
+            }
             if !candidate.quality.lossless && lossy_reason.is_none() {
                 if !retryable.is_empty() {
                     retryable.extend(lossy.clone().cloned());
@@ -696,11 +751,17 @@ impl Pipeline {
                 }
             };
 
-            let probe_input = tmp_path.clone();
-            let probed = tokio::task::spawn_blocking(move || probe(&probe_input))
-                .await
-                .context("probing the downloaded file")?;
-            let probed = match probed {
+            let mut selected = candidate.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                let probed = probe(&tmp_path)?;
+                if selected.source == SourceId::SoundCloud {
+                    crate::sources::soundcloud::fill_embedded_album(&mut selected.release, &tmp_path);
+                }
+                Ok::<_, anyhow::Error>((probed, selected))
+            })
+            .await
+            .context("probing the downloaded file")?;
+            let (probed, selected) = match checked {
                 Ok(result) => result,
                 Err(err) => {
                     record_failure("ошибка проверки файла");
@@ -752,9 +813,26 @@ impl Pipeline {
 
             let final_path = absolute_path(
                 &self.config.library.path,
-                &candidate.release,
+                &selected.release,
                 measured.container.as_str(),
             );
+            if final_path != expected
+                && let Some((quality, probe)) = self
+                    .existing_track(&final_path, &selected.release, &measured, round.ticket)
+                    .await?
+            {
+                return Ok(Outcome::Done(DownloadResult {
+                    path: final_path,
+                    existing: true,
+                    quality,
+                    lossy_reason: None,
+                    probe,
+                    rejected,
+                    reason,
+                    rejected_reasons,
+                    attempts,
+                }));
+            }
             if let Some(parent) = final_path.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await
@@ -763,7 +841,6 @@ impl Pipeline {
             if measured.lossless {
                 lossy_reason = None;
             }
-            let selected = candidate.clone();
             let quality = measured.clone();
             let target = final_path.clone();
             let why = lossy_reason.clone();
@@ -777,6 +854,7 @@ impl Pipeline {
 
             return Ok(Outcome::Done(DownloadResult {
                 path: final_path,
+                existing: false,
                 quality: measured,
                 lossy_reason,
                 probe: probed,
@@ -792,6 +870,7 @@ impl Pipeline {
         }
         Ok(Outcome::Done(DownloadResult {
             path: PathBuf::new(),
+            existing: false,
             quality: Quality::default(),
             lossy_reason: None,
             probe: last_probe.unwrap_or_else(neutral_probe),
