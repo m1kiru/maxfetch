@@ -296,3 +296,67 @@ fn empty_failed_and_irrelevant_searches_give_different_row_reasons() {
         assert!(!stderr.contains("0 строк"), "{stderr}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_already_indexed_csv_row_is_successful_but_not_a_new_download() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("xdg/maxfetch");
+    let library = dir.path().join("library");
+    let file = library.join("Example/Suite/01 Suite.opus");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-i"])
+        .arg("tests/fixtures/probe/sine_128k.mp3")
+        .args(["-metadata", "title=Suite", "-metadata", "artist=Example"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::create_dir_all(&root).unwrap();
+    let tool = dir.path().join("yt-dlp");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+if [ "$1" != '-J' ]; then touch "$0.attempted"; exit 1; fi
+echo '{"entries":[{"id":"test1","title":"Example - Suite"}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            "[library]\npath = '{}'\n[youtube]\nyt_dlp_path = '{}'\n",
+            library.display(),
+            tool.display()
+        ),
+    )
+    .unwrap();
+    let (status, stdout, stderr) = run_binary(&["library", "scan", "--json"], &dir);
+    assert!(
+        status.success() && stdout.contains("\"indexed\":1"),
+        "{stdout}{stderr}"
+    );
+    let csv = dir.path().join("input.csv");
+    fs::write(&csv, "artist,title\nExample,Suite\n").unwrap();
+    let args = [
+        "fetch",
+        "--source",
+        "youtube",
+        "--json",
+        "--ndjson-progress",
+        "--input",
+        csv.to_str().unwrap(),
+    ];
+    let (status, stdout, stderr) = run_binary(&args, &dir);
+    assert!(status.success(), "{stdout}{stderr}");
+    let summary: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(summary["acquired"], 0);
+    assert_eq!(summary["failed"], 0);
+    assert_eq!(summary["existing"], 1);
+    assert!(stderr.contains("\"event\":\"existing\""), "{stderr}");
+    assert!(!dir.path().join("yt-dlp.attempted").exists());
+}

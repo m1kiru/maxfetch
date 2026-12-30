@@ -374,3 +374,44 @@ async fn short_suffix_without_a_length_is_retryable_not_complete() {
     assert_eq!(fs::read(&server.parts()[0]).unwrap(), AUDIO[..2 * CUT]);
     assert!(pipeline.db().all_tracks().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn another_job_for_the_same_file_completes_without_a_second_transfer() {
+    let server = Server::new().await;
+    server.finish(200, TAG, 0).await;
+    let db = server.db();
+    let candidate = server.candidate("unused");
+    let mut config = Config::default();
+    config.library.path = server.root.path().canonicalize().unwrap();
+    let batch = [(&candidate.release, QualityPolicy::Best)];
+    let id = enqueue(&db, &config.library.path, batch).unwrap()[0];
+    let round = Round {
+        ticket: Some(begin(&db, id).unwrap()),
+        ..Round::default()
+    };
+    let source = JamendoSource::new(
+        Some(JamendoCredentials {
+            client_id: "local-test".into(),
+        }),
+        &config.jamendo,
+    );
+    let pipeline = Pipeline::new(config.clone(), db, vec![Box::new(source)]);
+    drop(server.listener);
+    let sink = Progress::default();
+    let outcome = pipeline.download_queued(&[candidate], &sink, round).await;
+    let Ok(Outcome::Done(done)) = outcome else {
+        panic!("expected the indexed file");
+    };
+    assert!(done.path.is_file());
+    assert_eq!(done.attempts, 0);
+    let jobs = restore(pipeline.db(), &config).unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].state, "completed");
+    assert_eq!(jobs[1].detail, jobs[0].detail);
+    let count: i64 = pipeline
+        .db()
+        .conn()
+        .query_row("SELECT count(*) FROM downloads", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
