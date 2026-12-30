@@ -12,10 +12,10 @@
 [Releases](https://github.com/m1kiru/maxfetch/releases). В каталоге загрузки выполните:
 
 ```sh
-sha256sum -c maxfetch-v0.7.0-x86_64-unknown-linux-gnu.tar.gz.sha256
-tar -xzf maxfetch-v0.7.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c maxfetch-v0.7.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar -xzf maxfetch-v0.7.1-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p ~/.local/bin
-install -m 755 maxfetch-v0.7.0-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
+install -m 755 maxfetch-v0.7.1-x86_64-unknown-linux-gnu/maxfetch ~/.local/bin/
 ```
 
 Сборка из исходников:
@@ -543,7 +543,3 @@ Qobuz участвует в поиске, но не предлагает ауд�
 определяется локальной пробой после загрузки.
 
 Включение: добавьте `telegram` в `sources.enabled` или передайте `--source telegram`.
-
-## Правовая оговорка
-
-> Скачивание с Qobuz и Deezer нарушает их условия использования. Bandcamp и Beatport легальны для уже купленного контента. Soulseek находится в серой зоне. Скачивание через торренты может нарушать правила трекеров и авторское право: ответственность за использование несёт пользователь. Internet Archive публикует материалы под разными лицензиями, включая общественное достояние и CC; Jamendo публикует треки, если автор разрешил загрузку. Соблюдение лицензий (например, указание автора в метаданных) остаётся на пользователе.
