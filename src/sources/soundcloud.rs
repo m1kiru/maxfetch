@@ -943,23 +943,27 @@ impl SoundCloudSource {
         release: &Release,
         transcodings: &[Transcoding],
     ) -> anyhow::Result<Vec<Candidate>> {
-        let classified: Vec<AudioFormat> = transcodings
-            .iter()
-            .filter_map(AudioFormat::from_transcoding)
-            .collect();
-        let original = classified
-            .iter()
-            .find(|format| matches!(format, AudioFormat::ProgressiveOriginal { .. }))
-            .filter(|_| !self.oauth_token.is_empty());
-        let aac = self.aac_fallback(release, transcodings);
-        if original.is_none() && aac.is_none() {
+        if transcodings.is_empty() {
             anyhow::bail!(
                 "у трека SoundCloud {} нет доступных потоков",
                 release.source_item_id
             );
         }
+        let original = transcodings
+            .iter()
+            .filter_map(AudioFormat::from_transcoding)
+            .find(|format| matches!(format, AudioFormat::ProgressiveOriginal { .. }));
+        let aac = self.aac_fallback(release, transcodings);
+        if aac.is_none() {
+            if original.is_none() {
+                anyhow::bail!("форматы потоков этого трека SoundCloud не поддерживаются");
+            }
+            if self.oauth_token.is_empty() {
+                anyhow::bail!("для оригинала SoundCloud нужна авторизация, доступного AAC нет");
+            }
+        }
         let mut candidates = Vec::with_capacity(2);
-        if let Some(original) = original {
+        if let Some(original) = original.as_ref().filter(|_| !self.oauth_token.is_empty()) {
             candidates.push(Candidate {
                 source: SourceId::SoundCloud,
                 release: release.clone(),
