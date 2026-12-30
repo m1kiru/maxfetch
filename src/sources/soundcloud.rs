@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use crate::config::{Config, Credentials, SoundCloudCredentials};
 use crate::fetch::{ProgressSink, http_client};
 use crate::model::{Candidate, Container, Locator, Quality, Release, SourceId};
-use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceStatus};
+use crate::sources::{AuthState, Capabilities, Query, QueryItem, Source, SourceIssue, SourceStatus};
 use crate::youtube::run_json;
 
 /// The one `client_id` pattern shared by the scraper and its documentation.
@@ -783,7 +783,7 @@ impl SoundCloudSource {
             oauth_token: credentials
                 .soundcloud
                 .as_ref()
-                .map(|section| section.oauth_token.clone())
+                .map(|section| section.oauth_token.trim().to_owned())
                 .unwrap_or_default(),
             timeout_sec: config.download.timeout_sec,
             profile: Mutex::new(None),
@@ -825,7 +825,7 @@ impl SoundCloudSource {
             client: reqwest::Client::new(),
             credentials_dir: crate::config::config_dir(),
             yt_dlp_path,
-            oauth_token: creds.oauth_token,
+            oauth_token: creds.oauth_token.trim().to_owned(),
             timeout_sec: DEFAULT_YTDLP_TIMEOUT_SEC,
             profile: Mutex::new(None),
         }
@@ -906,11 +906,7 @@ impl SoundCloudSource {
         }
     }
 
-    /// The stage 1b `aac_160k` HLS transcode as a lossy candidate.
-    ///
-    /// Always `Some`: every public track carries `aac_160k` (§8.9), and a
-    /// `Release` does not hold `transcodings`, so absence cannot be proven
-    /// without an HTTP call. The `Option` is kept for the planned signature.
+    /// Legacy nominal AAC candidate. Live selection checks the track's actual streams.
     pub fn aac_candidate(&self, release: &Release) -> Option<Candidate> {
         Some(Candidate {
             source: SourceId::SoundCloud,
@@ -948,10 +944,12 @@ impl SoundCloudSource {
         let aac = self.aac_fallback(release, transcodings);
         if aac.is_none() {
             if original.is_none() {
-                anyhow::bail!("форматы потоков этого трека SoundCloud не поддерживаются");
+                return Err(SourceIssue::Unsupported
+                    .with_detail("форматы потоков этого трека SoundCloud не поддерживаются"));
             }
             if self.oauth_token.is_empty() {
-                anyhow::bail!("для оригинала SoundCloud нужна авторизация, доступного AAC нет");
+                return Err(SourceIssue::Auth
+                    .with_detail("для оригинала SoundCloud нужна авторизация, доступного AAC нет"));
             }
         }
         let mut candidates = Vec::with_capacity(2);
@@ -1204,6 +1202,23 @@ async fn body_text(response: reqwest::Response, url: &str) -> anyhow::Result<Str
         .with_context(|| format!("не удалось прочитать тело {url}"))
 }
 
+pub(crate) const fn local_capabilities(has_login: bool) -> Capabilities {
+    Capabilities {
+        audio: true,
+        metadata_only: false,
+        lossless: has_login,
+        needs_auth: false,
+    }
+}
+
+pub(crate) fn local_detail(has_login: bool) -> &'static str {
+    if has_login {
+        "вход настроен, оригинал зависит от трека"
+    } else {
+        "без входа: AAC 96/160 кбит/с, если есть"
+    }
+}
+
 #[async_trait]
 impl Source for SoundCloudSource {
     fn id(&self) -> SourceId {
@@ -1211,33 +1226,19 @@ impl Source for SoundCloudSource {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            audio: true,
-            metadata_only: false,
-            // Lossless originals sit behind OAuth-protected downloads; an
-            // anonymous client only ever sees the lossy AAC transcodes.
-            lossless: !self.oauth_token.is_empty(),
-            needs_auth: false,
-        }
+        local_capabilities(!self.oauth_token.is_empty())
     }
 
     fn auth_state(&self) -> AuthState {
         AuthState::NotNeeded
     }
 
-    /// SoundCloud needs no login either, but the token decides whether the
-    /// lossless originals are reachable, so the line says which mode it is in.
     fn status(&self) -> SourceStatus {
-        let detail = if self.oauth_token.is_empty() {
-            "только AAC 160k: нет oauth_token"
-        } else {
-            "оригинал доступен"
-        };
         SourceStatus {
-            id: SourceId::SoundCloud,
+            id: self.id(),
             capabilities: self.capabilities(),
             auth: self.auth_state(),
-            detail: Some(detail.to_string()),
+            detail: Some(local_detail(!self.oauth_token.is_empty()).into()),
         }
     }
 

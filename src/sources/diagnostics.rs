@@ -18,8 +18,32 @@ pub enum SourceIssue {
     Other,
 }
 
+#[derive(Debug)]
+struct SourceDetail {
+    kind: SourceIssue,
+    message: &'static str,
+}
+
+impl std::fmt::Display for SourceDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for SourceDetail {}
+
 impl SourceIssue {
+    pub(crate) fn with_detail(self, message: &'static str) -> anyhow::Error {
+        anyhow::Error::new(SourceDetail {
+            kind: self,
+            message,
+        })
+    }
+
     pub(crate) fn classify(error: &anyhow::Error) -> Self {
+        if let Some(detail) = error.downcast_ref::<SourceDetail>() {
+            return detail.kind;
+        }
         if error.is::<tokio::time::error::Elapsed>() {
             return Self::Timeout;
         }
@@ -162,6 +186,9 @@ impl SourceIssue {
     }
 
     pub(crate) fn message(self, error: &anyhow::Error) -> String {
+        if let Some(detail) = error.downcast_ref::<SourceDetail>() {
+            return detail.message.to_owned();
+        }
         let detail = format!("{error:#}");
         if matches!(self, Self::Other | Self::Configuration) && !sensitive(&detail) {
             return detail;

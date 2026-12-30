@@ -21,6 +21,7 @@ use crate::config::{
 use crate::model::SourceId;
 use crate::oauth::{LoopbackServer, Pkce, authorization_url, form_body};
 use crate::sources::qobuz::{DEFAULT_HTTP_TIMEOUT_SEC, HttpQobuzClient, QobuzClient, QobuzSource};
+use crate::sources::soundcloud;
 use crate::sources::spotify::TokenResponse;
 use crate::sources::{AuthState, Capabilities, SourceStatus};
 
@@ -182,10 +183,7 @@ pub const TELEGRAM_LOGIN_HINT: &str = "нужны API ID и API hash с my.teleg
 /// Every source this build knows, in the order of [`SourceId::as_str`].
 const ALL: [SourceId; 13] = SourceId::ALL;
 
-/// Static capabilities of `id`, until the registry starts returning sources.
-///
-/// Values come from the design spec, section 6.6 ("Состав источников").
-const fn capabilities(id: SourceId) -> Capabilities {
+const fn capabilities(id: SourceId, soundcloud_login: bool) -> Capabilities {
     match id {
         SourceId::Soulseek => Capabilities {
             audio: true,
@@ -211,12 +209,7 @@ const fn capabilities(id: SourceId) -> Capabilities {
             lossless: false,
             needs_auth: true,
         },
-        SourceId::SoundCloud => Capabilities {
-            audio: true,
-            metadata_only: false,
-            lossless: true,
-            needs_auth: false,
-        },
+        SourceId::SoundCloud => soundcloud::local_capabilities(soundcloud_login),
         SourceId::Qobuz => Capabilities {
             audio: true,
             metadata_only: false,
@@ -276,26 +269,22 @@ const fn capabilities(id: SourceId) -> Capabilities {
 
 /// Reports, per source, whether credentials are present. No I/O.
 pub fn auth_status(credentials: &Credentials) -> Vec<SourceStatus> {
+    let soundcloud_login = credentials
+        .soundcloud
+        .as_ref()
+        .is_some_and(|account| !account.oauth_token.trim().is_empty());
     ALL.iter()
         .map(|id| SourceStatus {
             id: *id,
-            capabilities: capabilities(*id),
+            capabilities: capabilities(*id, soundcloud_login),
             auth: auth_state(*id, credentials),
-            detail: stage1b_detail(*id).map(str::to_string),
+            detail: match id {
+                SourceId::Bandcamp => Some("без учётной записи: только бесплатное промо".into()),
+                SourceId::SoundCloud => Some(soundcloud::local_detail(soundcloud_login).into()),
+                _ => None,
+            },
         })
         .collect()
-}
-
-/// The Stage 1b detail line: both sources work without an account.
-///
-/// Bandcamp serves free promo downloads and SoundCloud serves AAC 160k over a
-/// public `client_id`, so neither cares about its credentials section yet.
-fn stage1b_detail(id: SourceId) -> Option<&'static str> {
-    match id {
-        SourceId::Bandcamp => Some("без учётной записи: только бесплатное промо"),
-        SourceId::SoundCloud => Some("без учётной записи: только AAC 160k"),
-        _ => None,
-    }
 }
 
 /// One Russian line for a source: id, auth state and the detail when present.

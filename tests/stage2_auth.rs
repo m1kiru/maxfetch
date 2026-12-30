@@ -251,7 +251,7 @@ async fn bandcamp_and_soundcloud_status_details_name_the_limit() {
 
 #[test]
 fn local_soundcloud_status_agrees_with_the_source_without_promising_an_original() {
-    for token in ["", "local-test"] {
+    for token in ["", "  ", "local-test"] {
         let credentials = Credentials {
             soundcloud: Some(SoundCloudCredentials {
                 oauth_token: token.into(),
@@ -265,6 +265,7 @@ fn local_soundcloud_status_agrees_with_the_source_without_promising_an_original(
             .find(|status| status.id == source.id())
             .unwrap();
         assert_eq!(status.detail, source.status().detail);
-        assert_eq!(status.capabilities.lossless, !token.is_empty());
+        assert_eq!(status.capabilities, source.capabilities());
+        assert_eq!(status.capabilities.lossless, !token.trim().is_empty());
     }
 }
