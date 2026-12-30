@@ -8,12 +8,14 @@
 //! and keeps no client field: each catalogue call builds an anonymous client
 //! of its own (D9).
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
-use deezer_client::{AudioQuality, DeezerClient, DeezerError, Track};
+use deezer_client::{Account, AudioQuality, DeezerClient, DeezerError, Track};
 use futures_util::StreamExt;
 use tokio::sync::OnceCell;
 
@@ -80,14 +82,17 @@ pub fn detail_for_tier(hifi: bool) -> Option<String> {
     }
 }
 
-/// The Deezer source: catalogue reads, the `arl` state machine and the
-/// decryption-backed download.
+#[derive(Debug)]
+enum AccountAccess {
+    Audio { hifi: bool },
+    MetadataOnly(&'static str),
+}
+
 pub struct DeezerSource {
     credentials: DeezerCredentials,
-    /// The tier is read from the account once, on the first catalogue or
-    /// download call; an unfilled cell means "not asked yet".
-    has_hifi: OnceCell<bool>,
-    state: std::sync::Mutex<AuthState>,
+    account: OnceCell<AccountAccess>,
+    state: Mutex<AuthState>,
+    unreadable: Mutex<HashSet<i64>>,
 }
 
 /// Prints neither the `arl` cookie nor the key-derivation secret (D6); only
@@ -107,9 +112,7 @@ impl std::fmt::Debug for DeezerSource {
         f.debug_struct("DeezerSource")
             .field("arl", &arl)
             .field("secret", &secret)
-            // The resolved tier (`None` until the first catalogue or download
-            // call); the cell alone would print its own type name.
-            .field("has_hifi", &self.has_hifi.get())
+            .field("account", &self.account.get())
             .field("state", &self.state)
             .finish()
     }
@@ -120,49 +123,59 @@ impl DeezerSource {
     /// a present one starts `Ok`. The client is built per call, not here, and
     /// the tier is resolved on the first call that needs it.
     pub fn new(credentials: DeezerCredentials) -> DeezerSource {
-        let state = if credentials.arl.is_empty() {
+        let state = if credentials.arl.trim().is_empty() {
             AuthState::Missing
         } else {
             AuthState::Ok
         };
         DeezerSource {
             credentials,
-            has_hifi: OnceCell::new(),
-            state: std::sync::Mutex::new(state),
+            account: OnceCell::new(),
+            state: Mutex::new(state),
+            unreadable: Mutex::new(HashSet::new()),
         }
     }
 
-    /// The tier, resolved once from the signed-in account and cached.
-    ///
-    /// Every failure (no `arl`, a rejected login, a broken account answer)
-    /// reads as "no HiFi" and is logged once, so the source keeps working on
-    /// the MP3 128 tier instead of failing the release.
-    async fn has_hifi(&self) -> bool {
-        *self
-            .has_hifi
-            .get_or_init(|| async {
-                if self.credentials.arl.is_empty() {
-                    return false;
-                }
-                match self.account_web_lossless().await {
-                    Ok(web_lossless) => hifi_from_account(web_lossless),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            "deezer: не удалось определить тариф аккаунта, отдано MP3 128"
-                        );
-                        false
-                    }
-                }
-            })
-            .await
+    fn check_access(&self, reply: Result<Account, DeezerError>) -> anyhow::Result<AccountAccess> {
+        match reply {
+            Ok(account) if account.user_id != 0 && account.web_streaming => {
+                Ok(AccountAccess::Audio {
+                    hifi: hifi_from_account(account.web_lossless),
+                })
+            }
+            Ok(account) if account.user_id != 0 => Ok(AccountAccess::MetadataOnly(
+                "Deezer: для аккаунта недоступно воспроизведение",
+            )),
+            Ok(_) | Err(DeezerError::Auth(_) | DeezerError::SessionExpired(_)) => {
+                self.set_auth_state(AuthState::Expired);
+                bail!("Deezer: нужна авторизация")
+            }
+            Err(DeezerError::JsonDecode(error)) if error.is_data() => {
+                Ok(AccountAccess::MetadataOnly(
+                    "Deezer: неполный ответ при проверке аккаунта, доступны только метаданные",
+                ))
+            }
+            Err(DeezerError::Http(error)) => Err(error.without_url().into()),
+            Err(_) => bail!("Deezer: не удалось проверить аккаунт"),
+        }
     }
 
-    /// The one account read behind [`Self::has_hifi`]: log in with the `arl`
-    /// and take `web_lossless` from the session.
-    async fn account_web_lossless(&self) -> anyhow::Result<bool> {
-        let client = DeezerClient::connect(&self.credentials.arl).await?;
-        Ok(client.account()?.web_lossless)
+    async fn has_hifi(&self) -> anyhow::Result<bool> {
+        self.ensure_authorized()?;
+        let access = self
+            .account
+            .get_or_try_init(|| async {
+                self.ensure_authorized()?;
+                let reply = DeezerClient::connect(&self.credentials.arl)
+                    .await
+                    .and_then(|client| client.account());
+                self.check_access(reply)
+            })
+            .await?;
+        match access {
+            AccountAccess::Audio { hifi } => Ok(*hifi),
+            AccountAccess::MetadataOnly(reason) => bail!("{reason}"),
+        }
     }
 
     /// The Deezer source id; pure, no I/O.
@@ -170,14 +183,14 @@ impl DeezerSource {
         SourceId::Deezer
     }
 
-    /// Deezer serves audio, never lossless through this path, and needs the
-    /// `arl` cookie for the download half.
     pub fn capabilities(&self) -> Capabilities {
+        let metadata_only = self.auth_state() == AuthState::Expired
+            || matches!(self.account.get(), Some(AccountAccess::MetadataOnly(_)));
         Capabilities {
-            audio: true,
-            metadata_only: false,
+            audio: !metadata_only,
+            metadata_only,
             lossless: false,
-            needs_auth: true,
+            needs_auth: !metadata_only,
         }
     }
 
@@ -226,6 +239,31 @@ impl DeezerSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
 
+    fn catalogue_release(&self, track: &Track) -> Release {
+        if let Some(readable) = track.readable {
+            let mut blocked = self.unreadable.lock().unwrap_or_else(|e| e.into_inner());
+            if readable {
+                blocked.remove(&track.id);
+            } else {
+                blocked.insert(track.id);
+            }
+        }
+        release_from_track(track)
+    }
+
+    fn check_readable(&self, track_id: &str) -> anyhow::Result<()> {
+        if let Ok(id) = track_id.parse::<i64>()
+            && self
+                .unreadable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id)
+        {
+            bail!("Deezer: каталог пометил трек как недоступный для воспроизведения");
+        }
+        Ok(())
+    }
+
     /// Free-text (or URL) track search over the public catalogue.
     pub async fn search(&self, q: &Query) -> anyhow::Result<Vec<Release>> {
         let text = q
@@ -243,7 +281,7 @@ impl DeezerSource {
             .search(&text)
             .await
             .map_err(|error| self.note_client_error(&error))?;
-        Ok(results.iter().map(release_from_track).collect())
+        Ok(results.iter().map(|t| self.catalogue_release(t)).collect())
     }
 
     /// Resolves explicit Deezer track items; other items are skipped.
@@ -272,19 +310,17 @@ impl DeezerSource {
                 .get_track(id)
                 .await
                 .map_err(|error| self.note_client_error(&error))?;
-            releases.push(release_from_track(&track));
+            releases.push(self.catalogue_release(&track));
         }
         Ok(releases)
     }
 
-    /// One candidate for `release`, without a network call: the catalogue
-    /// already told us the track exists, Deezer advertises no size before
-    /// the transfer (D10), and the quality follows the account's tier.
     pub async fn candidates(&self, release: &Release) -> anyhow::Result<Vec<Candidate>> {
+        self.check_readable(&release.source_item_id)?;
         Ok(vec![Candidate {
             source: SourceId::Deezer,
             release: release.clone(),
-            quality: quality_for_tier(self.has_hifi().await),
+            quality: quality_for_tier(self.has_hifi().await?),
             size_bytes: None,
             locator: Locator::Deezer {
                 track_id: release.source_item_id.clone(),
@@ -318,10 +354,11 @@ impl DeezerSource {
     /// Refuses to start a download while the `arl` is known to be rejected:
     /// before any network call and before `dest` is touched.
     fn ensure_authorized(&self) -> anyhow::Result<()> {
-        if self.auth_state() == AuthState::Expired {
-            bail!("Deezer: нужна авторизация (cookie arl протухла)");
+        match self.auth_state() {
+            AuthState::Missing => bail!("Deezer: нет авторизации"),
+            AuthState::Expired => bail!("Deezer: нужна авторизация (cookie arl протухла)"),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Classifies the answer that carried the encrypted payload.
@@ -354,7 +391,7 @@ impl DeezerSource {
         let id: i64 = track_id
             .parse()
             .map_err(|_| anyhow!("Deezer: некорректный идентификатор трека: {track_id}"))?;
-        let quality = if self.has_hifi().await {
+        let quality = if self.has_hifi().await? {
             AudioQuality::Flac
         } else {
             AudioQuality::Mp3_128
@@ -484,7 +521,11 @@ impl Source for DeezerSource {
             AuthState::Expired => {
                 Some("Deezer: нужна авторизация (cookie arl протухла)".to_string())
             }
-            _ => detail_for_tier(self.has_hifi.get().copied().unwrap_or(false)),
+            _ => match self.account.get() {
+                None => Some("аккаунт Deezer не проверен".to_string()),
+                Some(AccountAccess::Audio { hifi }) => detail_for_tier(*hifi),
+                Some(AccountAccess::MetadataOnly(reason)) => Some(reason.to_string()),
+            },
         }
     }
 
@@ -510,6 +551,7 @@ impl Source for DeezerSource {
             bail!("deezer: локатор не принадлежит этому источнику");
         };
         self.ensure_authorized()?;
+        self.check_readable(track_id)?;
         let plain = self.fetch_plaintext(track_id).await?;
         self.finish_plaintext(&plain, dest)?;
         // The one place progress is reported: the file is on disk (D7).
@@ -533,5 +575,73 @@ fn release_from_track(track: &Track) -> Release {
         year: None,
         source: SourceId::Deezer,
         source_item_id: track.id.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> DeezerSource {
+        DeezerSource::new(DeezerCredentials {
+            arl: "fixture".into(),
+            secret: None,
+        })
+    }
+
+    fn account(user_id: u64, streaming: bool) -> Account {
+        serde_json::from_value(serde_json::json!({
+            "user_id": user_id, "name": "test", "lovedtracks_id": 0,
+            "web_streaming": streaming, "web_hq": false, "web_lossless": false,
+            "license_country": "US", "audio_quality_default_preset": "fast",
+            "license_expiration": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn anonymous_account_cannot_claim_a_streaming_tier() {
+        let source = source();
+        assert!(source.check_access(Ok(account(0, true))).is_err());
+        assert_eq!(source.auth_state(), AuthState::Expired);
+        assert!(source.capabilities().metadata_only);
+        assert!(crate::sources::skip_reason(&source).is_none());
+    }
+
+    #[tokio::test]
+    async fn account_schema_and_streaming_denial_are_not_mp3_tiers() {
+        let missing = serde::de::Error::missing_field("BLOG_NAME");
+        for reply in [Err(DeezerError::JsonDecode(missing)), Ok(account(7, false))] {
+            let source = source();
+            let access = source.check_access(reply).unwrap();
+            source.account.set(access).unwrap();
+            assert!(source.has_hifi().await.is_err());
+            assert!(source.capabilities().metadata_only);
+            assert_ne!(source.auth_state(), AuthState::Expired);
+            assert!(!source.detail().unwrap().contains("MP3"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_is_per_track_and_a_later_catalogue_reply_can_clear_it() {
+        let source = source();
+        let access = source.check_access(Ok(account(7, true))).unwrap();
+        source.account.set(access).unwrap();
+        let mut track: Track = serde_json::from_value(serde_json::json!({
+            "id": 17, "readable": false, "title": "Suite", "title_short": "Suite",
+            "isrc": "AA0000000000", "rank": 1, "explicit_lyrics": false,
+            "explicit_content_lyrics": 0, "explicit_content_cover": 0, "md5_image": "",
+            "artist": {"id": 2, "name": "Test", "tracklist": "https://example.invalid/"}
+        }))
+        .unwrap();
+        let release = source.catalogue_release(&track);
+        assert_eq!(release.isrc.as_deref(), Some("AA0000000000"));
+        let error = source.candidates(&release).await.unwrap_err();
+        assert!(error.to_string().contains("недоступный"));
+        assert!(source.check_readable("18").is_ok());
+        track.readable = Some(true);
+        let release = source.catalogue_release(&track);
+        let candidates = source.candidates(&release).await.unwrap();
+        assert_eq!(candidates[0].quality, mp3_128_quality());
     }
 }

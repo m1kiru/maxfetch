@@ -60,6 +60,12 @@ pub struct Capabilities {
     pub needs_auth: bool,
 }
 
+impl Capabilities {
+    pub(crate) fn public_catalogue(self) -> bool {
+        self.metadata_only && !self.needs_auth
+    }
+}
+
 /// Current authorisation state of a source.
 ///
 /// Obtained without any I/O: the TUI calls it on every redraw.
@@ -405,6 +411,9 @@ fn credential_hint(id: SourceId, auth: AuthState) -> Option<String> {
 
 /// Why `source` is skipped in this run; `None` when it can be used.
 pub fn skip_reason(source: &dyn Source) -> Option<String> {
+    if source.capabilities().public_catalogue() {
+        return None;
+    }
     match source.auth_state() {
         AuthState::Missing => Some(format!(
             "источник {} пропущен: нет авторизации",

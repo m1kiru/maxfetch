@@ -1050,7 +1050,9 @@ impl App {
         if crate::sources::enabled_in(&[source], &self.config).is_empty() {
             return Err(anyhow!("Источник {name} отключён"));
         }
-        if let Some(status) = self.status.iter().find(|s| s.id == source) {
+        if let Some(status) = self.status.iter().find(|s| s.id == source)
+            && !status.capabilities.public_catalogue()
+        {
             match status.auth {
                 AuthState::Missing => return Err(anyhow!("{name}: нет авторизации")),
                 AuthState::Expired => return Err(anyhow!("{name}: войдите снова")),

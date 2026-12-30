@@ -43,7 +43,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
             "[ ]"
         };
         let auth = match status.auth {
-            AuthState::Ok => "вход выполнен",
+            AuthState::Ok => "настроен",
             AuthState::NotNeeded => "вход не нужен",
             AuthState::Missing => "нет авторизации",
             AuthState::Expired => "войдите снова",

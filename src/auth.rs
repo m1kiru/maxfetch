@@ -304,6 +304,7 @@ fn stage1b_detail(id: SourceId) -> Option<&'static str> {
 /// string for the same source.
 pub fn describe_status(status: &SourceStatus) -> String {
     let state = match status.auth {
+        AuthState::Ok if status.id == SourceId::Deezer => "настроен",
         AuthState::Ok | AuthState::NotNeeded => "доступен",
         AuthState::Missing => "нет авторизации",
         AuthState::Expired => "ключ протух",
@@ -326,7 +327,10 @@ fn auth_state(id: SourceId, credentials: &Credentials) -> AuthState {
         SourceId::Spotify => credentials.spotify.is_some(),
         SourceId::Qobuz => credentials.qobuz.is_some(),
         SourceId::Tidal => credentials.tidal.is_some(),
-        SourceId::Deezer => credentials.deezer.is_some(),
+        SourceId::Deezer => credentials
+            .deezer
+            .as_ref()
+            .is_some_and(|deezer| !deezer.arl.trim().is_empty()),
         SourceId::Beatport => credentials.beatport.is_some(),
         SourceId::Torrent => credentials
             .prowlarr
