@@ -11,6 +11,7 @@ mod background;
 #[doc(hidden)]
 pub use background::{OWNER_ARG, run_owner};
 mod journal;
+mod library;
 mod queue_ui;
 mod selection;
 mod views;
@@ -64,6 +65,7 @@ pub enum Screen {
     Results,
     Candidates,
     Downloads,
+    Library,
     Sources,
     Settings,
     Log,
@@ -71,11 +73,12 @@ pub enum Screen {
 
 impl Screen {
     /// Every screen, in `Tab` order.
-    const ALL: [Screen; 7] = [
+    const ALL: [Screen; 8] = [
         Screen::Search,
         Screen::Results,
         Screen::Candidates,
         Screen::Downloads,
+        Screen::Library,
         Screen::Sources,
         Screen::Settings,
         Screen::Log,
@@ -88,6 +91,7 @@ impl Screen {
             Screen::Results => "Результаты",
             Screen::Candidates => "Кандидаты",
             Screen::Downloads => "Загрузки",
+            Screen::Library => "Библиотека",
             Screen::Sources => "Источники",
             Screen::Settings => "Настройки",
             Screen::Log => "Журнал",
@@ -116,6 +120,9 @@ impl Screen {
             Screen::Downloads => {
                 "↑↓ трек · p пауза · P все · ! первым · x отмена · r повтор · ? помощь · q выход"
             }
+            Screen::Library => {
+                "s скан · f фильтр · Space метка · u проверить · a применить · o оригинал · ?"
+            }
             Screen::Sources => {
                 "↑↓ выбор · Space вкл/выкл · c обновить статус · Tab сохранить · ? справка"
             }
@@ -136,7 +143,7 @@ impl Screen {
     // Search has no list cursor; Downloads and Sources have their own highlights.
     fn cursor_slot(self) -> usize {
         match self {
-            Self::Candidates | Self::Settings | Self::Log => self.ordinal(),
+            Self::Candidates | Self::Settings | Self::Library | Self::Log => self.ordinal(),
             _ => Self::Results.ordinal(),
         }
     }
@@ -230,6 +237,7 @@ pub(crate) enum Action {
         index: usize,
         candidates: Vec<Candidate>,
     },
+    Library(library::Task),
     Manage(Operation),
     SaveConfig,
 }
@@ -323,6 +331,7 @@ pub struct App {
     /// switching to the Candidates screen.
     pub pending_download: Option<usize>,
     pub downloads: Vec<DownloadItem>,
+    library: library::Library,
     pub log: Vec<LogEntry>,
     journal: journal::JournalFilter,
     pub config: Config,
@@ -388,6 +397,7 @@ impl App {
             rejected: Vec::new(),
             pending_download: None,
             downloads: Vec::new(),
+            library: library::Library::new(config.library.original),
             log: Vec::new(),
             journal: journal::JournalFilter::default(),
             config,
@@ -544,7 +554,7 @@ impl App {
         if self.help
             && matches!(
                 self.screen,
-                Screen::Downloads | Screen::Log | Screen::Sources
+                Screen::Downloads | Screen::Log | Screen::Sources | Screen::Library
             )
             && key.code != KeyCode::Char('q')
         {
@@ -594,6 +604,13 @@ impl App {
                 KeyCode::Enter => self.commit_edit(),
                 _ => {}
             }
+            return Ok(());
+        }
+
+        if self.screen == Screen::Library
+            && (self.library.confirm.is_some() || key.code == KeyCode::Char('s'))
+        {
+            self.library_key(key.code);
             return Ok(());
         }
 
@@ -753,6 +770,7 @@ impl App {
                 }
                 _ => {}
             },
+            Screen::Library => self.library_key(key.code),
             Screen::Sources => match key.code {
                 KeyCode::Char(' ') => {
                     if let Some(status) = self.status.get(self.sources_selected) {
@@ -822,6 +840,7 @@ impl App {
             return Err(anyhow!("library path must not be empty"));
         }
         self.config.library.path = PathBuf::from(trimmed);
+        self.library = library::Library::new(self.config.library.original);
         self.dirty = true;
         Ok(())
     }
@@ -885,7 +904,11 @@ impl App {
         if self.expand_job.is_some() {
             self.expand_in_background = true;
         }
+        self.library.confirm = None;
         self.focus(screen);
+        if screen == Screen::Library && self.library.job.is_none() {
+            self.pending.push(Action::Library(library::Task::List));
+        }
         self.results_scroll.reset();
         self.downloads_scroll.reset();
         // Both panels start from the top; the Downloads highlight follows the
@@ -1277,6 +1300,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         Screen::Results => viewport = views::results::render(frame, body, app),
         Screen::Candidates => viewport = views::candidates::render(frame, body, app),
         Screen::Downloads => views::downloads::render(frame, body, app),
+        Screen::Library => viewport = views::library::render(frame, body, app),
         Screen::Sources => viewport = views::sources::render(frame, body, app),
         Screen::Settings => views::settings::render(frame, body, app),
         Screen::Log => viewport = views::log::render(frame, body, app),
@@ -1301,6 +1325,7 @@ fn render_frame(frame: &mut Frame, app: &App) -> usize {
         }
         (Screen::Results, 0..76) => "↑↓ выбор · Space метка · Enter трек · ?",
         (Screen::Candidates, 0..76) => "↑↓ сравнить · Enter скачать · Esc назад",
+        (Screen::Library, 0..76) => "s скан · u план · a применить · ?",
         (Screen::Sources, 0..74) => "Space вкл · c статус · Tab сохранить",
         (Screen::Log, _) if app.editing => "Enter применить · Esc отменить",
         (Screen::Log, 0..74) => "f категория · / фильтр · Esc сброс",
@@ -1400,6 +1425,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("a — скачать лучшее, c — проверить источники"),
         Line::from("e — правка пути библиотеки, s — настройки"),
         Line::from("↑↓ — прокрутка списков, PgUp/PgDn — страница"),
+        Line::from("Библиотека: s скан, r перечитать, f фильтр"),
+        Line::from("u проверить выбор, U весь фильтр, a применить"),
+        Line::from("o судьба оригинала, Esc сбросить отметки"),
         Line::from("Источники: Space вкл/выкл, c статус"),
         Line::from("Журнал: f категория, / фильтр, Esc сброс"),
         Line::from("Загрузки: p пауза/пуск, P вся очередь"),
@@ -1792,6 +1820,20 @@ fn apply_action(app: &mut App, worker: &WorkerHandle, action: Action) {
             app.sources_job = Some(id);
             Some(Work::CheckSources)
         }
+        Action::Library(task) => {
+            if app.library.job.is_some() {
+                return;
+            }
+            app.library.job = Some(id);
+            app.library.note = match task {
+                library::Task::List => "Чтение индекса…",
+                library::Task::Scan => "Сканирование…",
+                library::Task::Preview(_) => "Проверка улучшений…",
+                library::Task::Apply(..) => "Обновление файлов…",
+            }
+            .into();
+            Some(Work::Library(Box::new(app.config.clone()), task))
+        }
         Action::Manage(op) => {
             match (op, worker.manage(op)) {
                 #[cfg(target_os = "linux")]
@@ -1946,6 +1988,9 @@ impl App {
         }
         if !self.deferred.is_empty() {
             phases.push(format!("Загрузки: ждут ответа ({})", self.deferred.len()));
+        }
+        if self.library.job.is_some() {
+            phases.push(self.library.note.clone());
         }
         if self.sources_job.is_some() {
             phases.push("источники…".to_string());
@@ -2128,6 +2173,13 @@ impl App {
             self.container_job = None;
             matched = true;
         }
+        if self.library.job == Some(id) {
+            self.library.job = None;
+            if let Some(error) = failure.as_ref() {
+                self.library.note.clone_from(error);
+            }
+            matched = true;
+        }
         if self.sources_job == Some(id) {
             self.sources_job = None;
             matched = true;
@@ -2213,6 +2265,7 @@ impl App {
             self.expand_job.as_ref().map(|job| job.0),
             self.container_job.as_ref().map(|job| job.0),
             self.sources_job,
+            self.library.job,
         ];
         for id in jobs.into_iter().flatten() {
             self.finish_job(id, Terminal::Failed(error.clone()));
@@ -2454,6 +2507,13 @@ impl App {
             } => {
                 self.apply_download(job, row, attempt, source, result);
             }
+            WorkerEvent::Library(id, result) if self.library.job == Some(id) => match result {
+                Ok(snapshot) => {
+                    self.library_result(snapshot);
+                    self.finish_job(id, Terminal::Done);
+                }
+                Err(error) => self.finish_job(id, Terminal::Failed(error)),
+            },
             WorkerEvent::Statuses(id, statuses) if self.sources_job == Some(id) => {
                 self.set_statuses(statuses);
                 self.finish_job(id, Terminal::Done);

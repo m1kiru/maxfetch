@@ -55,6 +55,7 @@ pub(super) enum Work {
     /// Resolves the track list of an album or playlist container.
     ExpandContainer(ReleaseGroup, SourcesConfig),
     Downloads(Vec<DownloadRequest>, PathBuf),
+    Library(Box<Config>, super::library::Task),
     CheckSources,
 }
 
@@ -138,6 +139,7 @@ pub(super) enum WorkerEvent {
         source: SourceId,
         result: Result<DownloadResult, String>,
     },
+    Library(JobId, Result<super::library::Snapshot, String>),
     Statuses(JobId, Vec<SourceStatus>),
     Finished(JobId),
     Cancelled(JobId),
@@ -636,6 +638,15 @@ async fn perform(pipeline: &mut Pipeline, id: JobId, work: Work, tx: &mpsc::Send
                     .await
                     .map_err(|err| format!("{err:#}")),
             )
+        }
+        Work::Library(config, task) => {
+            let db = pipeline.db().for_worker();
+            let result = tokio::task::spawn_blocking(move || task.execute(&db?, &config))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .map_err(|error| format!("{error:#}"));
+            WorkerEvent::Library(id, result)
         }
         Work::CheckSources => WorkerEvent::Statuses(id, pipeline.source_statuses()),
         Work::Downloads(..) => unreachable!("downloads have a separate queue"),

@@ -3,6 +3,7 @@
 pub mod candidates;
 mod dashboard;
 pub mod downloads;
+pub mod library;
 pub mod log;
 pub mod results;
 pub mod search;

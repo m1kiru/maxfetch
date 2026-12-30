@@ -176,7 +176,7 @@ fn adaptive_results_keep_the_selected_record() {
             assert!(!text.contains("FLAC"));
         }
         if width < 72 {
-            assert!(rows[0].contains("2/7"), "{text}");
+            assert!(rows[0].contains("2/8"), "{text}");
         }
     }
 }
@@ -451,7 +451,7 @@ fn switching_tabs_keeps_ranking_in_the_background() {
     app.apply_worker_event(WorkerEvent::Expand(7, Ok(report)));
     assert_eq!(app.screen, Screen::Settings);
     assert_eq!(app.selected, 1);
-    for _ in 0..3 {
+    for _ in 0..4 {
         key(&mut app, KeyCode::BackTab);
     }
     assert_eq!(app.screen, Screen::Candidates);
